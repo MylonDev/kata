@@ -1,7 +1,6 @@
 package main
 
 import (
-	"context"
 	"encoding/json"
 	"strings"
 	"testing"
@@ -22,7 +21,7 @@ func execBatch(
 	args := append([]string{"--workspace", dir}, globalArgs...)
 	args = append(args, "batch")
 	args = append(args, batchArgs...)
-	return executeRootCaptureWithInput(contextWithBaseURL(context.Background(), env.URL), t, stdin, args...)
+	return executeRootCaptureWithInput(contextWithBaseURL(t.Context(), env.URL), t, stdin, args...)
 }
 
 func batchInput(t *testing.T, args ...string) string {
@@ -308,7 +307,7 @@ func TestBatch_RerunDoesNotDuplicateACreate(t *testing.T) {
 
 func TestBatch_LineCanTargetAnotherProject(t *testing.T) {
 	env, dir, pid := setupCLIWorkspace(t)
-	other, err := env.DB.CreateProject(context.Background(), "other-project")
+	other, err := env.DB.CreateProject(t.Context(), "other-project")
 	require.NoError(t, err)
 	stdin := batchInput(t, "create", "filed elsewhere", "--project", "other-project",
 		"--idempotency-key", "batch-other-1")
@@ -323,7 +322,7 @@ func TestBatch_LineCanTargetAnotherProject(t *testing.T) {
 
 func TestBatch_BatchLevelProjectAppliesAndQualifiesRefs(t *testing.T) {
 	env, dir, pid := setupCLIWorkspace(t)
-	other, err := env.DB.CreateProject(context.Background(), "other-project")
+	other, err := env.DB.CreateProject(t.Context(), "other-project")
 	require.NoError(t, err)
 	stdin := batchInput(t, "create", "filed elsewhere", "--idempotency-key", "batch-level-project-1")
 
