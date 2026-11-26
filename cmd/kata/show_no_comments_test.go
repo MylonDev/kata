@@ -2,7 +2,6 @@ package main
 
 import (
 	"bytes"
-	"context"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -96,7 +95,7 @@ func TestShow_NoCommentsRenderedOutputRendersOnlyDescription(t *testing.T) {
 	var out bytes.Buffer
 
 	require.NoError(t, renderAndPrintShowHuman(
-		context.Background(), &out, response, "example-project", renderer, 80,
+		t.Context(), &out, response, "example-project", renderer, 80,
 	))
 
 	require.Len(t, renderer.calls, 1)

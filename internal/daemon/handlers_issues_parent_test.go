@@ -1,7 +1,6 @@
 package daemon_test
 
 import (
-	"context"
 	"io"
 	"net/http"
 	"net/url"
@@ -16,7 +15,7 @@ import (
 
 func TestListIssuesParentUID(t *testing.T) {
 	env := testenv.New(t)
-	ctx := context.Background()
+	ctx := t.Context()
 	home, err := env.DB.CreateProject(ctx, "list-parent-home")
 	require.NoError(t, err)
 	other, err := env.DB.CreateProject(ctx, "list-parent-other")

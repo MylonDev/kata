@@ -1,7 +1,6 @@
 package dbtest
 
 import (
-	"context"
 	"fmt"
 	"testing"
 
@@ -11,7 +10,7 @@ import (
 
 func checkListParentFilter(t *testing.T, store db.Storage) error {
 	t.Helper()
-	ctx := context.Background()
+	ctx := t.Context()
 	home, err := store.CreateProject(ctx, "list-parent-home")
 	if err != nil {
 		return fmt.Errorf("create home project: %w", err)
