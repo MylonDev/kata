@@ -3,6 +3,8 @@
 package generated
 
 import (
+	"uuid"
+
 	"github.com/doordash-oss/oapi-codegen-dd/v3/pkg/runtime"
 )
 
@@ -62,6 +64,22 @@ type DisconnectFederationBridgePath struct {
 
 func (d DisconnectFederationBridgePath) Validate() error {
 	return runtime.ConvertValidatorError(typesValidator.Struct(d))
+}
+
+type ClearFederationSpokeNamePath struct {
+	SpokeInstanceUID string `json:"spoke_instance_uid" validate:"required"`
+}
+
+func (c ClearFederationSpokeNamePath) Validate() error {
+	return runtime.ConvertValidatorError(typesValidator.Struct(c))
+}
+
+type SetFederationSpokeNamePath struct {
+	SpokeInstanceUID string `json:"spoke_instance_uid" validate:"required"`
+}
+
+func (s SetFederationSpokeNamePath) Validate() error {
+	return runtime.ConvertValidatorError(typesValidator.Struct(s))
 }
 
 type RevokeFederationEnrollmentPath struct {
@@ -259,6 +277,46 @@ type GetProjectFederationPath struct {
 	ProjectID int64 `json:"project_id"`
 }
 
+type FederatedDocbankCapabilitiesPath struct {
+	ProjectID int64 `json:"project_id"`
+}
+
+type LinkFederatedDocbankPath struct {
+	ProjectID int64  `json:"project_id"`
+	Ref       string `json:"ref" validate:"required"`
+}
+
+func (l LinkFederatedDocbankPath) Validate() error {
+	return runtime.ConvertValidatorError(typesValidator.Struct(l))
+}
+
+type UploadFederatedDocbankPath struct {
+	ProjectID int64  `json:"project_id"`
+	Ref       string `json:"ref" validate:"required"`
+}
+
+func (u UploadFederatedDocbankPath) Validate() error {
+	return runtime.ConvertValidatorError(typesValidator.Struct(u))
+}
+
+type FederatedDocbankContentPath struct {
+	ProjectID int64     `json:"project_id"`
+	VersionID uuid.UUID `json:"version_id" validate:"required"`
+}
+
+func (f FederatedDocbankContentPath) Validate() error {
+	var errors runtime.ValidationErrors
+	if v, ok := any(f.VersionID).(runtime.Validator); ok {
+		if err := v.Validate(); err != nil {
+			errors = errors.Append("VersionID", err)
+		}
+	}
+	if len(errors) == 0 {
+		return nil
+	}
+	return errors
+}
+
 type EnableProjectFederationPath struct {
 	ProjectID int64 `json:"project_id"`
 }
@@ -268,6 +326,10 @@ type PollFederationProjectEventsPath struct {
 }
 
 type IngestFederationProjectEventsPath struct {
+	ProjectID int64 `json:"project_id"`
+}
+
+type WatchFederationProjectEventsPath struct {
 	ProjectID int64 `json:"project_id"`
 }
 
@@ -302,6 +364,10 @@ type AckRelayDeliveriesPath struct {
 }
 
 type DisconnectRelayEnrollmentPath struct {
+	ProjectID int64 `json:"project_id"`
+}
+
+type SearchFederationProjectPath struct {
 	ProjectID int64 `json:"project_id"`
 }
 
@@ -471,6 +537,34 @@ func (u UnassignIssuePath) Validate() error {
 	return runtime.ConvertValidatorError(typesValidator.Struct(u))
 }
 
+type AddAttachmentPath struct {
+	ProjectID int64  `json:"project_id"`
+	Ref       string `json:"ref" validate:"required"`
+}
+
+func (a AddAttachmentPath) Validate() error {
+	return runtime.ConvertValidatorError(typesValidator.Struct(a))
+}
+
+type LinkAttachmentPath struct {
+	ProjectID int64  `json:"project_id"`
+	Ref       string `json:"ref" validate:"required"`
+}
+
+func (l LinkAttachmentPath) Validate() error {
+	return runtime.ConvertValidatorError(typesValidator.Struct(l))
+}
+
+type AttachmentContentPath struct {
+	ProjectID    int64  `json:"project_id"`
+	Ref          string `json:"ref" validate:"required"`
+	AttachmentID string `json:"attachment_id" validate:"required"`
+}
+
+func (a AttachmentContentPath) Validate() error {
+	return runtime.ConvertValidatorError(typesValidator.Struct(a))
+}
+
 type UnbindExternalRootPath struct {
 	ProjectID int64  `json:"project_id"`
 	Ref       string `json:"ref" validate:"required"`
@@ -570,6 +664,16 @@ type ReachableIssueGraphPath struct {
 
 func (r ReachableIssueGraphPath) Validate() error {
 	return runtime.ConvertValidatorError(typesValidator.Struct(r))
+}
+
+type UpdateLabelsPath struct {
+	// ProjectID Numeric project ID or name:<project name>; name: alone requires an alias
+	ProjectID string `json:"project_id" validate:"required"`
+	Ref       string `json:"ref" validate:"required"`
+}
+
+func (u UpdateLabelsPath) Validate() error {
+	return runtime.ConvertValidatorError(typesValidator.Struct(u))
 }
 
 type AddLabelPath struct {
@@ -672,6 +776,16 @@ type PatchIssueMetadataPath struct {
 
 func (p PatchIssueMetadataPath) Validate() error {
 	return runtime.ConvertValidatorError(typesValidator.Struct(p))
+}
+
+type NotifyIssuePath struct {
+	// ProjectID Numeric project ID or name:<project name>; name: alone requires an alias
+	ProjectID string `json:"project_id" validate:"required"`
+	Ref       string `json:"ref" validate:"required"`
+}
+
+func (n NotifyIssuePath) Validate() error {
+	return runtime.ConvertValidatorError(typesValidator.Struct(n))
 }
 
 type IssuePlanningDatesPath struct {

@@ -2,9 +2,12 @@ package tui
 
 import (
 	"context"
+	"slices"
 	"time"
 
 	"go.kenn.io/kata/internal/commentref"
+	"go.kenn.io/kata/internal/metadata"
+	"go.kenn.io/kata/internal/recurrence/recurrenceclient"
 
 	tea "charm.land/bubbletea/v2"
 )
@@ -44,16 +47,13 @@ const (
 // detailAPI is the subset of *Client the detail view needs. Mirrors
 // listAPI so detail_test.go can drive Update with a fake. ref is a
 // short_id, qualified short_id, or 26-char ULID — the daemon's path
-// resolver accepts all three; ListEvents reads the issue_short_id
-// embedded in each event row to filter the project-wide poll
-// response.
+// resolver and issue-filtered history query accept all three.
 type detailAPI interface {
 	GetIssueDetail(ctx context.Context, projectID int64, ref string) (*IssueDetail, error)
 	ListComments(ctx context.Context, projectID int64, ref string) ([]CommentEntry, error)
 	ListEvents(ctx context.Context, projectID int64, ref string) ([]EventLogEntry, error)
 	ListLinks(ctx context.Context, projectID int64, ref string) ([]LinkEntry, error)
 	Close(ctx context.Context, projectID int64, ref, actor string) (*MutationResp, error)
-	Reopen(ctx context.Context, projectID int64, ref, actor string) (*MutationResp, error)
 	AddLabel(
 		ctx context.Context, projectID int64, ref, label, actor string,
 	) (*MutationResp, error)
@@ -73,7 +73,7 @@ type detailAPI interface {
 		ctx context.Context, projectID int64, ref string, body LinkBody, actor string,
 	) (*MutationResp, error)
 	EditBody(
-		ctx context.Context, projectID int64, ref, body, actor string,
+		ctx context.Context, projectID int64, ref, body, actor string, expectedContentRevision *int64,
 	) (*MutationResp, error)
 	AddComment(
 		ctx context.Context, projectID int64, ref, body, actor string,
@@ -99,9 +99,15 @@ type detailAPI interface {
 // "comments: <err>") so the user can tell whether an empty tab is the
 // daemon still working or a real failure they should react to.
 type detailModel struct {
+	reads *detailReadBatch
+	// readRef is the ref the current reads target. It lets a pane restart
+	// reads before its first issue response, such as a pending link jump.
+	readRef            string
 	issue              *Issue
 	parent             *IssueRef
 	children           []Issue
+	recurrence         *recurrenceclient.View
+	recurrenceErr      error
 	detailFocus        detailFocus
 	loading            bool
 	err                error
@@ -162,13 +168,14 @@ type detailFetchSequences struct {
 }
 
 // newDetailModel returns a zeroed detailModel.
-func newDetailModel() detailModel { return detailModel{} }
+func newDetailModel() detailModel { return detailModel{reads: &detailReadBatch{}} }
 
 // cloneDetailModel returns a snapshot that shares no mutable issue, slice, or
 // event-payload state with dm. Error values are retained by interface because
 // detail errors are immutable once installed.
 func cloneDetailModel(dm detailModel) detailModel {
 	cloned := dm
+	cloned.reads = &detailReadBatch{canceled: dm.reads != nil && dm.reads.canceled}
 	cloned.issue = cloneIssue(dm.issue)
 	if dm.parent != nil {
 		parent := *dm.parent
@@ -185,6 +192,17 @@ func cloneDetailModel(dm detailModel) detailModel {
 		}
 	}
 	return cloned
+}
+
+// invalidated retains navigation state while fetched relations wait for a refetch.
+func (dm detailModel) invalidated() detailModel {
+	if dm.issue == nil {
+		return dm
+	}
+	dm.cancelReads()
+	dm.parent, dm.children, dm.comments, dm.events, dm.links = nil, nil, nil, nil, nil
+	dm.loading, dm.commentsLoading, dm.eventsLoading, dm.linksLoading = true, true, true, true
+	return dm
 }
 
 func cloneIssue(issue *Issue) *Issue {
@@ -322,6 +340,9 @@ func (dm detailModel) applyFetched(msg tea.Msg) detailModel {
 // internal messages and focused model tests that do not represent overlapping
 // requests.
 func (dm detailModel) applyFetchedIfFresh(msg tea.Msg) (detailModel, bool) {
+	if !dm.acceptReadResult(msg) {
+		return dm, false
+	}
 	switch m := msg.(type) {
 	case detailFetchedMsg:
 		if m.gen != dm.gen || detailFetchResultIsOlder(m.requestSeq, dm.fetchSeq.issue) {
@@ -331,6 +352,8 @@ func (dm detailModel) applyFetchedIfFresh(msg tea.Msg) (detailModel, bool) {
 		dm.loading = false
 		if m.issue != nil {
 			dm.issue = m.issue
+			dm.recurrence = m.recurrence
+			dm.recurrenceErr = m.recurrenceErr
 		}
 		dm.parent = m.parent
 		dm.children = m.children
@@ -342,9 +365,30 @@ func (dm detailModel) applyFetchedIfFresh(msg tea.Msg) (detailModel, bool) {
 		}
 		dm.fetchSeq.comments = newestDetailFetchSeq(dm.fetchSeq.comments, m.requestSeq)
 		dm.commentsLoading = false
-		dm.comments = m.comments
+		selectedUID := ""
+		if dm.activeTab == tabComments && dm.tabCursor >= 0 && dm.tabCursor < len(dm.comments) {
+			selectedUID = dm.comments[dm.tabCursor].UID
+		}
+		wasVisible := false
+		if dm.issue != nil && selectedUID != "" && dm.detailFocus == focusActivity && dm.selectedCommentUID == "" {
+			if width, visible, ok := dm.viewportDims(); ok {
+				_, anchors := dm.detailDocumentLines(width, dm.scrollChrome())
+				wasVisible = anchors.tabCursor >= dm.scroll && anchors.tabCursor < dm.scroll+visible
+			}
+		}
+		dm.comments = threadOrder(m.comments)
+		selectedFound := false
+		if selectedUID != "" && m.err == nil {
+			if index := slices.IndexFunc(dm.comments, func(c CommentEntry) bool { return c.UID == selectedUID }); index >= 0 {
+				dm.tabCursor = index
+				selectedFound = true
+			}
+		}
 		dm.commentsErr = m.err
 		dm = dm.autoSelectActivityTab()
+		if wasVisible && selectedFound {
+			dm = dm.revealCursor()
+		}
 	case eventsFetchedMsg:
 		if m.gen != dm.gen || detailFetchResultIsOlder(m.requestSeq, dm.fetchSeq.events) {
 			return dm, false
@@ -510,6 +554,9 @@ func (dm detailModel) handleNavKey(
 		return next, cmd, true
 	case km.Back.matches(msg):
 		next, cmd := dm.handleBack()
+		if next.gen != dm.gen && api != nil {
+			cmd = next.refetch(api)
+		}
 		return next, cmd, true
 	default:
 		return dm, nil, false
@@ -685,7 +732,8 @@ func (dm detailModel) handleBack() (detailModel, tea.Cmd) {
 	if len(dm.navStack) == 0 {
 		return dm, popDetailCmd()
 	}
-	prev := dm.navStack[len(dm.navStack)-1]
+	dm.cancelReads()
+	prev := cloneDetailModel(dm.navStack[len(dm.navStack)-1])
 	prev.navStack = dm.navStack[:len(dm.navStack)-1]
 	return prev, nil
 }
@@ -892,7 +940,7 @@ func (dm detailModel) activeChunks(width int) []entryChunk {
 			tabState{loading: dm.commentsLoading, err: dm.commentsErr, commentLinkCursor: dm.commentLinkCursor})
 	case tabEvents:
 		return eventChunks(dm.events, width, dm.tabCursor,
-			tabState{loading: dm.eventsLoading, err: dm.eventsErr})
+			tabState{loading: dm.eventsLoading, err: dm.eventsErr, attachments: dm.currentAttachments()})
 	case tabLinks:
 		return linkChunks(dm.links, width, dm.tabCursor,
 			tabState{loading: dm.linksLoading, err: dm.linksErr})
@@ -933,4 +981,13 @@ func (dm detailModel) commentLinks() []commentref.Link {
 		}
 	}
 	return links
+}
+
+// currentAttachments is the open issue's attachment references by ID, nil
+// while the issue is not loaded.
+func (dm detailModel) currentAttachments() map[string]metadata.Attachment {
+	if dm.issue == nil {
+		return nil
+	}
+	return dm.issue.attachmentRefs()
 }

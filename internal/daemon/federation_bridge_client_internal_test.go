@@ -2,6 +2,7 @@ package daemon
 
 import (
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"strings"
@@ -9,6 +10,7 @@ import (
 
 	"github.com/stretchr/testify/require"
 	"go.kenn.io/kata/internal/api"
+	"go.kenn.io/kata/internal/db"
 )
 
 type bridgeTrackedResponseBody struct {
@@ -41,13 +43,18 @@ func TestFederationBridgeGeneratedTransportBounds(t *testing.T) {
 		{"oversized", 200, strings.Repeat("x", (1<<20)+1), "invalid_hub_response", 502},
 		{"unauthenticated", 401, `{}`, "hub_credential_rejected", 502},
 		{"forbidden", 403, `{}`, "hub_credential_rejected", 502},
+		{"signing required", 428, `{}`, "hub_credential_rejected", 502},
 		{"missing", 404, `{}`, "hub_request_rejected", 502},
 		{"conflict", 409, `{}`, "hub_request_rejected", 502},
+		{"oversized relay conflict", 409, fmt.Sprintf(`{"error":{"code":"relay_cross_project_links","message":"%s"}}`, strings.Repeat("x", (1<<20)+1)), "hub_request_rejected", 502},
+		{"relay private diagnostics", 409, `{"error":{"code":"relay_cross_project_links","message":"private diagnostic","hint":"private remedy","data":{"token":"private-token"}}}`, "relay_cross_project_links", 409},
+		{"untrusted conflict", 409, `{"error":{"code":"private_diagnostic","message":"secret"}}`, "hub_request_rejected", 502},
 		{"redirect", 302, `{}`, "hub_request_rejected", 502},
 		{"unavailable", 503, `{}`, "hub_request_rejected", 503},
 	} {
 		t.Run(test.name, func(t *testing.T) {
-			body := &bridgeTrackedResponseBody{Reader: strings.NewReader(test.body)}
+			reader := strings.NewReader(test.body)
+			body := &bridgeTrackedResponseBody{Reader: reader}
 			transport := &bridgeResponseTransport{body: body, status: test.status}
 			client, err := newFederationBridgeAPIClient(&http.Client{Transport: transport}, "https://hub.example")
 			require.NoError(t, err)
@@ -60,12 +67,32 @@ func TestFederationBridgeGeneratedTransportBounds(t *testing.T) {
 				require.True(t, ok, "error=%v", err)
 				require.Equal(t, test.code, failure.Code)
 				require.Equal(t, test.localStatus, failure.Status, "a hub rejection must not look like a local authorization failure")
+				if test.code == "relay_cross_project_links" {
+					require.Contains(t, failure.Message, "on the hub")
+					require.Contains(t, failure.Hint, "on the hub")
+					require.Contains(t, failure.Hint, "remove")
+					require.NotContains(t, failure.Message, "private")
+					require.NotContains(t, failure.Hint, "private")
+					require.NotContains(t, failure.Data, "token")
+				}
 				if test.status != 200 {
 					require.Equal(t, test.status, failure.Data["hub_status"], "callers decide from the hub's own status")
 				}
 			}
+			require.LessOrEqual(t, len(test.body)-reader.Len(), (1<<20)+1, "response reads must stop after the size limit plus one detection byte")
 			require.Equal(t, 1, transport.attempts)
 			require.True(t, body.closed, "the original response body must close after bounded capture")
 		})
 	}
+}
+
+func TestRelayCrossProjectLinksErrorMapping(t *testing.T) {
+	err := errors.Join(db.ErrFederatedReadOnly, db.ErrFederationCrossProjectBoundary)
+	mapped := federationReplicaAPIError(err)
+	failure, ok := errors.AsType[*api.APIError](mapped)
+	require.True(t, ok)
+	require.Equal(t, http.StatusConflict, failure.Status)
+	require.Equal(t, "relay_cross_project_links", failure.Code)
+	require.Contains(t, failure.Hint, "remove")
+	require.NotContains(t, failure.Hint, "on the hub", "local relay setup may be the source of this error")
 }

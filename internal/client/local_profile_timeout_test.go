@@ -14,7 +14,7 @@ import (
 
 	"github.com/stretchr/testify/require"
 	"go.kenn.io/kata/internal/config"
-	"go.kenn.io/kata/internal/daemon"
+	"go.kenn.io/kata/internal/daemonruntime"
 	kitdaemon "go.kenn.io/kit/daemon"
 )
 
@@ -45,7 +45,7 @@ func TestLocalProfileIdentityProbeHonorsTimeout(t *testing.T) {
 
 func TestNamedReadOnlyProfileDiscoveryDefersIdentityProbe(t *testing.T) {
 	profile, _ := localProfileFixture(t)
-	ns, err := daemon.NewNamespaceForHome(profile.Home, profile.StorageID)
+	ns, err := daemonruntime.NewNamespaceForHome(profile.Home, profile.StorageID)
 	require.NoError(t, err)
 	require.NoError(t, ns.EnsureDirs())
 
@@ -68,7 +68,7 @@ func TestNamedReadOnlyProfileDiscoveryDefersIdentityProbe(t *testing.T) {
 	require.NoError(t, err)
 	t.Setenv("KATA_HTTP_TIMEOUT", "50ms")
 
-	resolved, err := resolveNamedDaemonMode(t.Context(), "work", namedDiscoverTargetReadOnly)
+	resolved, _, err := DiscoverSelected(t.Context(), DiscoverRequest{Name: "work", ReadOnly: true})
 	require.NoError(t, err, "read-only named discovery defers profile identity checks to the caller's bounded client")
 	require.Equal(t, profile.InstanceUID, resolved.LocalProfile.InstanceUID)
 	require.Equal(t, server.URL, resolved.BaseURL)
@@ -77,7 +77,7 @@ func TestNamedReadOnlyProfileDiscoveryDefersIdentityProbe(t *testing.T) {
 
 func TestLocalProfileStorageProbeHonorsTimeout(t *testing.T) {
 	t.Setenv("KATA_HTTP_TIMEOUT", "50ms")
-	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	listener, err := new(net.ListenConfig).Listen(t.Context(), "tcp", "127.0.0.1:0")
 	require.NoError(t, err)
 	release := make(chan struct{})
 	defer close(release)

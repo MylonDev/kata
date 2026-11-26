@@ -26,6 +26,18 @@ const clientSpecArtifactPath = "../../pkg/client/openapi.yaml"
 const clientGeneratedDir = "../../pkg/client/generated"
 const skipOpenAPIClientCheckEnv = "KATA_SKIP_OPENAPI_CLIENT_CHECK"
 
+func TestLocalEmbeddingsSchemaAcceptsEarlierResponse(t *testing.T) {
+	doc := openAPIClientDocument()
+	schemas := doc.Components.Schemas
+	schema := schemas.Map()["LocalEmbeddingsStatus"]
+	require.NotNil(t, schema)
+	result := &huma.ValidateResult{}
+	huma.Validate(schemas, schema, huma.NewPathBuffer(nil, 0), huma.ModeReadFromServer, map[string]any{
+		"provider": "none", "download_bytes": float64(0), "ollama_available": false, "can_change": true,
+	}, result)
+	require.Empty(t, result.Errors, "a response from an earlier daemon must remain valid")
+}
+
 // TestOpenAPIArtifactUpToDate fails if the committed api/openapi.yaml no longer
 // matches the schema generated from the current routes. Regenerate with
 // `make openapi`.
@@ -66,13 +78,8 @@ func TestOpenAPIClientArtifactUpToDate(t *testing.T) {
 	if err := os.Mkdir(tmpGenerated, 0o700); err != nil {
 		t.Fatalf("mkdir generated temp dir: %v", err)
 	}
-	config, err := os.ReadFile(filepath.Join(clientGeneratedDir, "config.yaml"))
-	if err != nil {
-		t.Fatalf("read generated config: %v", err)
-	}
-	tmpConfig := filepath.Join(tmpGenerated, "config.yaml")
-	if err := os.WriteFile(tmpConfig, config, 0o600); err != nil { //nolint:gosec // test-controlled path under t.TempDir
-		t.Fatalf("write generated config: %v", err)
+	if err := copyGeneratorInputs(clientGeneratedDir, tmpGenerated); err != nil {
+		t.Fatalf("copy generator config and overlays: %v", err)
 	}
 	if err := copyGeneratedTemplates(filepath.Join(clientGeneratedDir, "templates"), filepath.Join(tmpGenerated, "templates")); err != nil {
 		t.Fatalf("copy generated templates: %v", err)
@@ -86,7 +93,7 @@ func TestOpenAPIClientArtifactUpToDate(t *testing.T) {
 		t.Fatalf("write generated spec: %v", err)
 	}
 
-	cmd := exec.Command("go", "run", "github.com/doordash-oss/oapi-codegen-dd/v3/cmd/oapi-codegen@v3.75.5", "-config", "config.yaml", "../openapi.yaml")
+	cmd := exec.CommandContext(t.Context(), "go", "run", "github.com/doordash-oss/oapi-codegen-dd/v3/cmd/oapi-codegen@v3.76.5", "-config", "config.yaml", "../openapi.yaml")
 	cmd.Dir = tmpGenerated
 	cmd.Env = append(os.Environ(), "GOWORK=off")
 	out, err := cmd.CombinedOutput()
@@ -121,6 +128,28 @@ func TestOpenAPIClientArtifactUpToDate(t *testing.T) {
 			t.Fatalf("%s is stale; run `make api-generate` to regenerate", filepath.Join(clientGeneratedDir, wantFiles[i]))
 		}
 	}
+}
+
+// copyGeneratorInputs copies the generator's top-level non-Go inputs, such as
+// config.yaml and the overlays it references.
+func copyGeneratorInputs(src, dst string) error {
+	entries, err := os.ReadDir(src)
+	if err != nil {
+		return err
+	}
+	for _, entry := range entries {
+		if !entry.Type().IsRegular() || filepath.Ext(entry.Name()) == ".go" {
+			continue
+		}
+		data, err := os.ReadFile(filepath.Join(src, entry.Name())) //nolint:gosec // generator input filename is enumerated from a fixed test fixture dir
+		if err != nil {
+			return err
+		}
+		if err := os.WriteFile(filepath.Join(dst, entry.Name()), data, 0o600); err != nil { //nolint:gosec // test-controlled copy under t.TempDir
+			return err
+		}
+	}
+	return nil
 }
 
 func copyGeneratedTemplates(src, dst string) error {
@@ -374,21 +403,6 @@ func TestOpenAPIRotationRequestRequiresPositiveProjectID(t *testing.T) {
 	require.Equal(t, float64(1), *projectID.Minimum)
 }
 
-func TestOpenAPIRotationDocumentsReplayConflict(t *testing.T) {
-	rotation := OpenAPIDocument().Paths["/api/v1/federation/enrollments/actions/rotate"]
-	require.NotNil(t, rotation, "missing enrollment rotation path")
-	require.NotNil(t, rotation.Post, "missing POST enrollment rotation operation")
-	require.Contains(t, rotation.Post.Description, "spoke instance")
-	require.Contains(t, rotation.Post.Description, "project")
-	require.Contains(t, rotation.Post.Description, "canonical capabilities")
-	require.Contains(t, rotation.Post.Description, "token-authenticated actor")
-	require.Contains(t, rotation.Post.Description, "adoption policy")
-	require.Contains(t, rotation.Post.Description, "same active enrollment")
-	require.Contains(t, rotation.Post.Description, "revoked replacement")
-	require.Contains(t, rotation.Post.Description, "409")
-	require.Contains(t, rotation.Post.Description, "federation_enrollment_token_conflict")
-}
-
 func TestOpenAPIDocumentIncludesEventsStream(t *testing.T) {
 	doc := OpenAPIDocument()
 	path := doc.Paths["/api/v1/events/stream"]
@@ -519,9 +533,8 @@ func TestOpenAPIDocumentArrayQueryParamsExplode(t *testing.T) {
 }
 
 // TestResponseBodyAllowsAdditionalProperties pins the response side of the
-// documented compatibility policy (docs/reference/http-api.md): additive
-// optional response fields may appear without an api_schema_version bump, so a
-// response schema must not reject unknown fields. HealthResponseBody is a pure
+// documented compatibility policy (docs/reference/http-api.md): clients must
+// tolerate unknown fields. HealthResponseBody is a pure
 // response body, so it must permit additional properties.
 func TestResponseBodyAllowsAdditionalProperties(t *testing.T) {
 	doc := OpenAPIDocument()

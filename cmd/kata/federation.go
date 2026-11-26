@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"crypto/rand"
 	"encoding/json/jsontext"
 	"encoding/json/v2"
 	"errors"
@@ -18,14 +19,16 @@ import (
 
 	"github.com/spf13/cobra"
 	"go.kenn.io/kata/internal/api"
+	"go.kenn.io/kata/internal/authorname"
 	clientpkg "go.kenn.io/kata/internal/client"
 	"go.kenn.io/kata/internal/config"
 	"go.kenn.io/kata/internal/db"
 	hubclient "go.kenn.io/kata/internal/federation"
 	"go.kenn.io/kata/internal/federation/joincommand"
-	"go.kenn.io/kata/internal/federationsigning"
+	"go.kenn.io/kata/internal/federationsigning/signingpolicy"
 	"go.kenn.io/kata/internal/httpurl"
 	"go.kenn.io/kata/internal/textsafe"
+	katauid "go.kenn.io/kata/internal/uid"
 	kataclient "go.kenn.io/kata/pkg/client"
 	"go.kenn.io/kata/pkg/client/generated"
 	"go.kenn.io/kata/pkg/federationprovider"
@@ -131,6 +134,7 @@ func federationEnableCmd() *cobra.Command {
 }
 
 func federationEnrollCmd() *cobra.Command {
+	var spokeName string
 	var spokeInstance string
 	var hubURL string
 	var capabilities string
@@ -146,6 +150,13 @@ func federationEnrollCmd() *cobra.Command {
 		RunE: func(cmd *cobra.Command, args []string) error {
 			if strings.TrimSpace(spokeInstance) == "" {
 				return &cliError{Message: "--spoke-instance is required", Kind: kindValidation, ExitCode: ExitValidation}
+			}
+			var requestedSpokeName *string
+			if cmd.Flags().Changed("spoke-name") {
+				requestedSpokeName = &spokeName
+				if err := db.ValidateFederationSpokeName(spokeInstance, spokeName); err != nil {
+					return &cliError{Message: err.Error(), Kind: kindValidation, ExitCode: ExitValidation}
+				}
 			}
 			if strings.TrimSpace(hubURL) == "" {
 				return &cliError{Message: "--hub-url is required", Kind: kindValidation, ExitCode: ExitValidation}
@@ -204,7 +215,7 @@ func federationEnrollCmd() *cobra.Command {
 			if err != nil {
 				return err
 			}
-			callResp, callErr := apiClient.CreateFederationEnrollmentWithResponse(hub.ctx, &generated.CreateFederationEnrollmentRequestOptions{Body: &generated.CreateFederationEnrollmentBody{SpokeInstanceUID: spokeInstance, ProjectID: project.ID, Capabilities: internalCaps, Token: &token, Actor: &requestActor, AllowAdoptionSnapshotAuthors: &adoptExisting}})
+			callResp, callErr := apiClient.CreateFederationEnrollmentWithResponse(hub.ctx, &generated.CreateFederationEnrollmentRequestOptions{Body: &generated.CreateFederationEnrollmentBody{SpokeInstanceUID: spokeInstance, SpokeName: requestedSpokeName, ProjectID: project.ID, Capabilities: internalCaps, Token: &token, Actor: &requestActor, AllowAdoptionSnapshotAuthors: &adoptExisting}})
 			if err := externalCLITransportError(callResp, callErr); err != nil {
 				return federationEnrollHTTPClientError(err)
 			}
@@ -234,8 +245,9 @@ func federationEnrollCmd() *cobra.Command {
 			return printFederationEnrollment(cmd, project.Name, spokeInstance, enrollment, bundle)
 		},
 	}
+	cmd.Flags().StringVar(&spokeName, "spoke-name", "", "unique hub-local name for this spoke instance")
 	cmd.Flags().StringVar(&spokeInstance, "spoke-instance", "", "spoke instance UID from `kata federation identity`")
-	cmd.Flags().StringVar(&hubURL, "hub-url", "", "hub URL reachable by the spoke")
+	cmd.Flags().StringVar(&hubURL, "hub-url", "", "hub API URL for enrollment; signing hubs use external_url for join")
 	cmd.Flags().StringVar(&capabilities, "capabilities", "pull,push,lease", "comma-separated capabilities: pull,push,lease (claim is the API name for lease)")
 	cmd.Flags().StringVar(&token, "token", "", "explicit enrollment token (default: generated)")
 	cmd.Flags().StringVar(&hubTokenEnv, "hub-token-env", "", "environment variable containing the hub admin token (highest precedence)")
@@ -408,7 +420,7 @@ func federationSpokeHTTPClient(ctx context.Context, spokeURL string) (*http.Clie
 		}
 		return clientpkg.NewHTTPClientForTarget(ctx, spokeURL, auth, opts)
 	}
-	cfg, err := config.ReadDaemonConfig()
+	cfg, err := config.ReadDaemonCatalogAndAuthPolicy()
 	if err != nil {
 		return nil, err
 	}
@@ -446,11 +458,11 @@ func federationImplicitSpokeTargetAuth(ctx context.Context, spokeURL string) (cl
 	if err != nil {
 		return clientpkg.TargetAuth{}, err
 	}
-	targetAuth.AllowInsecure = clientpkg.RemoteAllowInsecureForBaseURL(spokeURL, workspaceStart) //nolint:staticcheck // URL-only compatibility caller awaits resolved-target migration.
+	targetAuth.AllowInsecure = clientpkg.RemoteAllowInsecureForBaseURL(ctx, spokeURL, workspaceStart) //nolint:staticcheck // URL-only compatibility caller awaits resolved-target migration.
 	if os.Getenv("KATA_SERVER") != "" {
 		return targetAuth, nil
 	}
-	cfg, err := config.ReadDaemonConfig()
+	cfg, err := config.ReadDaemonCatalogAndAuthPolicy()
 	if err != nil {
 		return clientpkg.TargetAuth{}, err
 	}
@@ -555,6 +567,7 @@ func federationEnrollmentsCmd() *cobra.Command {
 		Use:   "enrollments",
 		Short: "audit hub federation enrollments",
 	}
+	cmd.AddCommand(federationSpokeNameCmd())
 	cmd.AddCommand(&cobra.Command{
 		Use:   "list",
 		Short: "list hub federation enrollments",
@@ -582,6 +595,79 @@ func federationEnrollmentsCmd() *cobra.Command {
 			return printFederationEnrollments(cmd, bs)
 		},
 	})
+	return cmd
+}
+
+func federationSpokeNameCmd() *cobra.Command {
+	var clearName bool
+	cmd := &cobra.Command{
+		Use: "name <spoke-instance-uid> [name]", Short: "set or clear a spoke's hub-local name",
+		Args: cobra.RangeArgs(1, 2),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			if clearName && len(args) != 1 {
+				return &cliError{Message: "--clear does not take a name", Kind: kindValidation, ExitCode: ExitValidation}
+			}
+			if !clearName && len(args) != 2 {
+				return &cliError{Message: "provide a name or --clear", Kind: kindValidation, ExitCode: ExitValidation}
+			}
+			name := ""
+			if !clearName {
+				name = args[1]
+			}
+			if !katauid.Valid(args[0]) {
+				return &cliError{Message: "spoke-instance-uid must be a valid instance UID", Kind: kindValidation, ExitCode: ExitValidation}
+			}
+			if !clearName {
+				if err := db.ValidateFederationSpokeName(args[0], name); err != nil {
+					return &cliError{Message: err.Error(), Kind: kindValidation, ExitCode: ExitValidation}
+				}
+			}
+			a, err := dialDaemon(cmd.Context())
+			if err != nil {
+				return err
+			}
+			apiClient, err := kataclient.NewWithHTTPClient(a.baseURL, a.client)
+			if err != nil {
+				return err
+			}
+			var body []byte
+			if clearName {
+				resp, callErr := apiClient.ClearFederationSpokeNameWithResponse(a.ctx, &generated.ClearFederationSpokeNameRequestOptions{PathParams: &generated.ClearFederationSpokeNamePath{SpokeInstanceUID: args[0]}})
+				if err := externalCLITransportError(resp, callErr); err != nil {
+					return err
+				}
+				body = resp.Body
+				err = externalCLIResponseError(resp.StatusCode, body, callErr)
+			} else {
+				resp, callErr := apiClient.SetFederationSpokeNameWithResponse(a.ctx, &generated.SetFederationSpokeNameRequestOptions{PathParams: &generated.SetFederationSpokeNamePath{SpokeInstanceUID: args[0]}, Body: &generated.SetFederationSpokeNameBody{Name: name}})
+				if err := externalCLITransportError(resp, callErr); err != nil {
+					return err
+				}
+				body = resp.Body
+				err = externalCLIResponseError(resp.StatusCode, body, callErr)
+			}
+			if err != nil {
+				return err
+			}
+			_, emitted, err := emitPassthrough(cmd, body)
+			if err != nil || emitted {
+				return err
+			}
+			if currentOutputMode() == outputAgent {
+				return writeAgentKVRow(cmd.OutOrStdout(), agentRowField("spoke_instance", args[0]), agentRowField("spoke_name", name))
+			}
+			if flags.Quiet {
+				return nil
+			}
+			if clearName {
+				_, err = fmt.Fprintf(cmd.OutOrStdout(), "cleared name for spoke %s\n", args[0])
+			} else {
+				_, err = fmt.Fprintf(cmd.OutOrStdout(), "spoke %s name: %s\n", args[0], name)
+			}
+			return err
+		},
+	}
+	cmd.Flags().BoolVar(&clearName, "clear", false, "clear this spoke's hub-local name")
 	return cmd
 }
 
@@ -777,7 +863,7 @@ func federationLeaveCmd() *cobra.Command {
 		Use:   "leave [project]",
 		Short: "leave a hub federation as a spoke (revoke + local teardown)",
 		Args:  cobra.MaximumNArgs(1),
-		RunE: func(cmd *cobra.Command, args []string) error {
+		RunE: func(cmd *cobra.Command, args []string) (runErr error) {
 			if force && !deleteFlag {
 				return &cliError{Message: "--force requires --delete", Kind: kindValidation, ExitCode: ExitValidation}
 			}
@@ -786,6 +872,16 @@ func federationLeaveCmd() *cobra.Command {
 			if err != nil {
 				return err
 			}
+			// releasePrepared is set while this command holds a prepared leave
+			// that has not reached local teardown. Any failure in that window,
+			// such as an unreachable hub, releases it so rebind and join keep
+			// working without a daemon restart.
+			var releasePrepared func()
+			defer func() {
+				if runErr != nil && releasePrepared != nil {
+					releasePrepared()
+				}
+			}()
 			target, err := resolveSpokeForLeave(a, args)
 			if err != nil {
 				return err
@@ -857,7 +953,15 @@ func federationLeaveCmd() *cobra.Command {
 				if err != nil {
 					return err
 				}
-				callResp, callErr := apiClient.LeaveFederationReplicaWithResponse(a.ctx, &generated.LeaveFederationReplicaRequestOptions{PathParams: &generated.LeaveFederationReplicaPath{ProjectID: target.projectID}, Body: &generated.LeaveFederationReplicaBody{Disposition: &disposition, Force: &force, Actor: &actor, Prepare: new(true)}})
+				// Name the preparation before asking for it, so a failure
+				// after the daemon prepared, such as a lost response, still
+				// releases it. Aborting a preparation the daemon never made
+				// changes nothing.
+				preparationID := rand.Text()
+				releasePrepared = func() {
+					abortFederationLeave(cmd, a, target.projectID, disposition, actor, preparationID)
+				}
+				callResp, callErr := apiClient.LeaveFederationReplicaWithResponse(a.ctx, &generated.LeaveFederationReplicaRequestOptions{PathParams: &generated.LeaveFederationReplicaPath{ProjectID: target.projectID}, Body: &generated.LeaveFederationReplicaBody{Disposition: &disposition, Force: &force, Actor: &actor, Prepare: new(true), PreparationID: &preparationID}})
 				if err := externalCLITransportError(callResp, callErr); err != nil {
 					return err
 				}
@@ -912,6 +1016,9 @@ func federationLeaveCmd() *cobra.Command {
 			if err != nil {
 				return err
 			}
+			// The teardown call may archive or detach before it fails; from
+			// here only finishing the leave clears its pending state.
+			releasePrepared = nil
 			callResp, callErr := apiClient.LeaveFederationReplicaWithResponse(a.ctx, &generated.LeaveFederationReplicaRequestOptions{PathParams: &generated.LeaveFederationReplicaPath{ProjectID: target.projectID}, Body: &generated.LeaveFederationReplicaBody{Disposition: &disposition, Force: &force, Actor: &actor}})
 			if err := externalCLITransportError(callResp, callErr); err != nil {
 				return err
@@ -1103,6 +1210,31 @@ func formatEnrollmentIDList(ids []int64) string {
 	return strings.Join(parts, ", ")
 }
 
+// abortFederationLeave releases a leave this command prepared and then could
+// not carry to local teardown. It reports a failed release as a warning so the
+// original error stays the command's result. The release runs even after an
+// interrupt, under its own short deadline.
+func abortFederationLeave(cmd *cobra.Command, a daemonAPI, projectID int64, disposition, actor, preparationID string) {
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(a.ctx), 10*time.Second)
+	defer cancel()
+	err := func() error {
+		apiClient, err := kataclient.NewWithHTTPClient(a.baseURL, a.client)
+		if err != nil {
+			return err
+		}
+		callResp, callErr := apiClient.LeaveFederationReplicaWithResponse(ctx, &generated.LeaveFederationReplicaRequestOptions{PathParams: &generated.LeaveFederationReplicaPath{ProjectID: projectID}, Body: &generated.LeaveFederationReplicaBody{Disposition: &disposition, Actor: &actor, Abort: new(true), PreparationID: &preparationID}})
+		if err := externalCLITransportError(callResp, callErr); err != nil {
+			return err
+		}
+		return externalCLIResponseError(callResp.StatusCode, callResp.Body, callErr)
+	}()
+	if err != nil {
+		_, _ = fmt.Fprintf(cmd.ErrOrStderr(),
+			"warning: the daemon kept this leave pending, so rebind and join stay blocked until the leave finishes: %s\n",
+			textsafe.Line(err.Error()))
+	}
+}
+
 // federationLeaveHubError wraps a hub-side failure with guidance to retry the
 // leave with --local-only, since the local teardown is intentionally not
 // attempted when the hub revoke cannot complete.
@@ -1217,12 +1349,50 @@ func federationStatusCmd() *cobra.Command {
 			if err != nil {
 				return err
 			}
-			callResp, callErr := apiClient.GetFederationStatusWithResponse(a.ctx, &generated.GetFederationStatusRequestOptions{})
+			var callResp *generated.GetFederationStatusResp
+			var callErr error
+			var versionErr error
+			if flags.Project != "" {
+				err := requireDaemonAPIVersion(a.ctx, a.client, a.baseURL, apiVersionFederationProjectLookup, "project federation status")
+				if err != nil {
+					var cliErr *cliError
+					if errors.As(err, &cliErr) && cliErr.Code == "daemon_api_too_old" {
+						versionErr = err
+					} else {
+						return err
+					}
+				}
+				if versionErr == nil {
+					project, err := readFederationProjectByName(a, flags.Project)
+					if err != nil {
+						return err
+					}
+					resp, err := apiClient.GetProjectFederationStatusWithResponse(a.ctx, &generated.GetProjectFederationStatusRequestOptions{PathParams: &generated.GetProjectFederationStatusPath{ProjectID: project.ID}})
+					callErr = err
+					if resp != nil {
+						callResp = &generated.GetFederationStatusResp{HTTPResponse: resp.HTTPResponse, StatusCode: resp.StatusCode, Body: resp.Body}
+					}
+				}
+			}
+			// Remove the old-daemon branch and its dedicated tests when the CLI's
+			// documented minimum daemon API reaches 0.49.0.
+			if flags.Project == "" || versionErr != nil {
+				callResp, callErr = apiClient.GetFederationStatusWithResponse(a.ctx, &generated.GetFederationStatusRequestOptions{})
+			}
 			if err := externalCLITransportError(callResp, callErr); err != nil {
 				return err
 			}
 			if err := externalCLIResponseError(callResp.StatusCode, callResp.Body, callErr); err != nil {
+				if versionErr != nil && (callResp.StatusCode == http.StatusForbidden || callResp.StatusCode == http.StatusNotFound) {
+					return versionErr
+				}
 				return err
+			}
+			if flags.Project != "" {
+				callResp.Body, err = filterFederationStatusProject(callResp.Body, flags.Project, versionErr != nil)
+				if err != nil {
+					return err
+				}
 			}
 			bs, emitted, err := emitPassthrough(cmd, callResp.Body)
 			if err != nil || emitted {
@@ -1241,22 +1411,54 @@ func federationStatusCmd() *cobra.Command {
 	}
 }
 
+func filterFederationStatusProject(body []byte, name string, filterByName bool) ([]byte, error) {
+	response := make(map[string]jsontext.Value)
+	if err := json.Unmarshal(body, &response); err != nil {
+		return nil, err
+	}
+	var statuses []jsontext.Value
+	if err := json.Unmarshal(response["statuses"], &statuses); err != nil {
+		return nil, err
+	}
+	filtered := make([]jsontext.Value, 0, 1)
+	for _, status := range statuses {
+		var project struct {
+			Name string `json:"project_name"`
+		}
+		if err := json.Unmarshal(status, &project); err != nil {
+			return nil, err
+		}
+		if !filterByName || project.Name == name {
+			filtered = append(filtered, status)
+		}
+	}
+	if len(filtered) == 0 {
+		return nil, &cliError{Message: fmt.Sprintf("no federation status for project %q", name), Kind: kindNotFound, ExitCode: ExitNotFound}
+	}
+	var err error
+	response["statuses"], err = json.Marshal(filtered)
+	if err != nil {
+		return nil, err
+	}
+	return json.Marshal(response)
+}
+
 type federationJoinBundle struct {
-	HubURL                 string                    `json:"hub_url"`
-	HubProjectID           int64                     `json:"hub_project_id"`
-	HubProjectUID          string                    `json:"hub_project_uid"`
-	ProjectName            string                    `json:"project_name"`
-	ReplayHorizonEventID   int64                     `json:"replay_horizon_event_id"`
-	BaselineThroughEventID int64                     `json:"baseline_through_event_id"`
-	Token                  string                    `json:"token"`
-	Capabilities           string                    `json:"capabilities,omitempty"`
-	DisplayCapabilities    string                    `json:"-"`
-	JoinCommand            string                    `json:"join_command"`
-	Actor                  string                    `json:"actor,omitempty"`
-	AllowInsecure          bool                      `json:"allow_insecure,omitzero"`
-	PushEnabled            bool                      `json:"push_enabled,omitzero"`
-	AdoptExisting          bool                      `json:"adopt_existing,omitzero"`
-	Signing                *federationsigning.Source `json:"-"`
+	HubURL                 string                `json:"hub_url"`
+	HubProjectID           int64                 `json:"hub_project_id"`
+	HubProjectUID          string                `json:"hub_project_uid"`
+	ProjectName            string                `json:"project_name"`
+	ReplayHorizonEventID   int64                 `json:"replay_horizon_event_id"`
+	BaselineThroughEventID int64                 `json:"baseline_through_event_id"`
+	Token                  string                `json:"token"`
+	Capabilities           string                `json:"capabilities,omitempty"`
+	DisplayCapabilities    string                `json:"-"`
+	JoinCommand            string                `json:"join_command"`
+	Actor                  string                `json:"actor,omitempty"`
+	AllowInsecure          bool                  `json:"allow_insecure,omitzero"`
+	PushEnabled            bool                  `json:"push_enabled,omitzero"`
+	AdoptExisting          bool                  `json:"adopt_existing,omitzero"`
+	Signing                *signingpolicy.Source `json:"-"`
 }
 
 var fetchFederationJoinMetadata = func(ctx context.Context, bundle federationJoinBundle) (api.ProjectFederationBody, error) {
@@ -1298,8 +1500,10 @@ func resolveFederationProject(
 		return resolveProjectSelector(a, args[0])
 	}
 	if projectName := strings.TrimSpace(flags.Project); projectName != "" {
-		if !createMissing {
-			return resolveFederationProjectByName(a, projectName)
+		project, err := resolveFederationProjectByName(a, projectName)
+		var cliErr *cliError
+		if !createMissing || !errors.As(err, &cliErr) || cliErr.HTTPStatus != http.StatusNotFound || cliErr.Code != "project_not_initialized" {
+			return project, err
 		}
 		return ensureFederationProjectByName(a, projectName, actor)
 	}
@@ -1336,6 +1540,24 @@ func resolveFederationProjectByName(a daemonAPI, name string) (projectRef, error
 		return projectRef{}, err
 	}
 	return projectRef{ID: resp.Project.ID, Name: resp.Project.Name}, nil
+}
+
+func readFederationProjectByName(a daemonAPI, name string) (projectRef, error) {
+	apiClient, err := kataclient.NewWithHTTPClient(a.baseURL, a.client)
+	if err != nil {
+		return projectRef{}, err
+	}
+	callResp, callErr := apiClient.ReadProjectByNameWithResponse(a.ctx, &generated.ReadProjectByNameRequestOptions{Query: &generated.ReadProjectByNameQuery{Name: name}})
+	if callResp == nil {
+		return projectRef{}, externalCLITransportError(callResp, callErr)
+	}
+	if err := externalCLIResponseError(callResp.StatusCode, callResp.Body, callErr); err != nil {
+		return projectRef{}, err
+	}
+	if callResp.JSON200 == nil {
+		return projectRef{}, errors.New("missing project lookup response")
+	}
+	return projectRef{ID: callResp.JSON200.Project.ID, Name: callResp.JSON200.Project.Name}, nil
 }
 
 func ensureFederationProjectByName(
@@ -1410,7 +1632,13 @@ func printFederationEnrollment(
 	enrollment api.FederationEnrollmentOut,
 	bundle federationJoinBundle,
 ) error {
-	bundle.JoinCommand = federationJoinCommand(bundle)
+	if enrollment.Join != nil && enrollment.Join.JoinCommand != "" {
+		bundle.HubURL = enrollment.Join.HubURL
+		bundle.AllowInsecure = enrollment.Join.AllowInsecure
+		bundle.JoinCommand = joinCommandWithInvokedBinary(enrollment.Join.JoinCommand)
+	} else {
+		bundle.JoinCommand = federationJoinCommand(bundle)
+	}
 	enrollment.Join = nil // The CLI exposes its own join bundle with the invoked binary name.
 	if currentOutputMode() == outputJSON {
 		return emitJSON(cmd.OutOrStdout(), struct {
@@ -1482,6 +1710,7 @@ func printFederationEnrollments(cmd *cobra.Command, bs []byte) error {
 			if err := writeAgentKVRow(cmd.OutOrStdout(),
 				agentRowField("id", strconv.FormatInt(enrollment.ID, 10)),
 				agentRowField("spoke_instance", enrollment.SpokeInstanceUID),
+				agentRowField("spoke_name", enrollment.SpokeName),
 				agentRowField("project", project),
 				agentRowField("capabilities", displayCaps),
 				agentRowField("state", state),
@@ -1507,8 +1736,12 @@ func printFederationEnrollments(cmd *cobra.Command, bs []byte) error {
 		if err != nil {
 			return err
 		}
+		spoke := textsafe.Line(enrollment.SpokeInstanceUID)
+		if enrollment.SpokeName != "" {
+			spoke += " (" + textsafe.Line(enrollment.SpokeName) + ")"
+		}
 		if _, err := fmt.Fprintf(cmd.OutOrStdout(), "#%d %s project: %s capabilities: %s %s\n",
-			enrollment.ID, textsafe.Line(enrollment.SpokeInstanceUID), project, displayCaps, state); err != nil {
+			enrollment.ID, spoke, project, displayCaps, state); err != nil {
 			return err
 		}
 	}
@@ -1623,10 +1856,14 @@ func federationJoinCommand(bundle federationJoinBundle) string {
 		BaselineThroughEventID: bundle.BaselineThroughEventID, Token: bundle.Token, Actor: bundle.Actor,
 		Capabilities: bundle.Capabilities, PushEnabled: bundle.PushEnabled,
 		AdoptExisting: bundle.AdoptExisting, AllowInsecure: bundle.AllowInsecure,
-	})
+	}, false)
 	if command == "" {
 		return ""
 	}
+	return joinCommandWithInvokedBinary(command)
+}
+
+func joinCommandWithInvokedBinary(command string) string {
 	return shellQuote(invokedKataCommand()) + strings.TrimPrefix(command, "kata")
 }
 
@@ -2096,6 +2333,9 @@ func printFederationStatus(cmd *cobra.Command, body api.FederationStatusBody) er
 		if status.CredentialExpiresAt != nil {
 			lines = append(lines, "access expires: "+formatFederationStatusTime(status.CredentialExpiresAt))
 		}
+		if status.SyncRetry != nil {
+			lines = append(lines, "sync retry: "+formatFederationSyncRetry(*status.SyncRetry, status.ProviderStatus != ""))
+		}
 		for _, line := range lines {
 			if _, err := fmt.Fprintf(out, "  %s\n", line); err != nil {
 				return err
@@ -2105,7 +2345,7 @@ func printFederationStatus(cmd *cobra.Command, body api.FederationStatusBody) er
 			if _, err := fmt.Fprintf(out, "  recent violation: %s %s by %s on spoke %s at %s (%s)\n",
 				textsafe.Line(violation.ShortID),
 				textsafe.Line(violation.OffendingEventType),
-				textsafe.Line(violation.Actor),
+				textsafe.Line(authorname.Display(violation.Actor)),
 				textsafe.Line(violation.OffendingOriginInstanceUID),
 				violation.At.UTC().Format(time.RFC3339),
 				textsafe.Line(violation.Reason)); err != nil {
@@ -2125,6 +2365,33 @@ func printFederationStatus(cmd *cobra.Command, body api.FederationStatusBody) er
 		}
 	}
 	return nil
+}
+
+// formatFederationSyncRetry describes a binding's retry schedule. A refused
+// manually joined spoke also learns how to retry at once; a provider-managed
+// spoke's provider line already says what to do.
+func formatFederationSyncRetry(retry api.FederationSyncRetry, providerManaged bool) string {
+	reason := textsafe.Line(retry.Reason)
+	switch retry.Reason {
+	case "refused":
+		reason = "hub refused the credential"
+	case "unavailable":
+		reason = "hub unavailable"
+	case "relay_cross_project_links":
+		reason = "relay hub refused cross-project links"
+	}
+	attempts := "attempts"
+	if retry.Failures == 1 {
+		attempts = "attempt"
+	}
+	line := fmt.Sprintf("%s (%d) on %d %s; next attempt %s",
+		reason, retry.HTTPStatus, retry.Failures, attempts, retry.NextAttemptAt.UTC().Format(time.RFC3339))
+	if retry.Reason == "refused" && !providerManaged {
+		// A new credential resets the schedule; a hub-side grant waits for
+		// the next attempt.
+		line += "; to retry now, enroll again on the hub and run the join command it prints"
+	}
+	return line
 }
 
 func formatProviderStatus(status string) string {
@@ -2202,6 +2469,11 @@ func printFederationStatusAgent(cmd *cobra.Command, body api.FederationStatusBod
 			checkpointCapacity = strconv.FormatInt(status.RelayCheckpointCapacity, 10)
 		}
 		checkpointError := status.RelayCheckpointError
+		var retryReason, retryStatus, retryFailures, retryNext string
+		if retry := status.SyncRetry; retry != nil {
+			retryReason, retryStatus, retryFailures = retry.Reason, strconv.Itoa(retry.HTTPStatus), strconv.Itoa(retry.Failures)
+			retryNext = retry.NextAttemptAt.UTC().Format(time.RFC3339)
+		}
 		if err := writeAgentKVRow(out,
 			agentRowField("project", status.ProjectName),
 			agentRowField("role", status.Role),
@@ -2219,6 +2491,10 @@ func printFederationStatusAgent(cmd *cobra.Command, body api.FederationStatusBod
 			agentRowField("enrollments", strconv.FormatInt(status.EnrollmentCount, 10)),
 			agentRowField("active_quarantine", strconv.FormatInt(status.ActiveQuarantineCount, 10)),
 			agentRowField("reset_blocker", formatFederationResetBlocker(status.ResetBlocker)),
+			agentOptionalRowField("sync_retry", &retryReason),
+			agentOptionalRowField("sync_retry_status", &retryStatus),
+			agentOptionalRowField("sync_retry_failures", &retryFailures),
+			agentOptionalRowField("sync_retry_next_attempt", &retryNext),
 			agentOptionalRowField("root_signing_key", &status.RootSigningKey),
 			agentOptionalRowField("relay_checkpoint_bytes", &checkpointBytes),
 			agentOptionalRowField("relay_checkpoint_capacity_bytes", &checkpointCapacity),
@@ -2256,7 +2532,7 @@ func printFederationStatusAgent(cmd *cobra.Command, body api.FederationStatusBod
 			if err := writeAgentKVRow(out,
 				agentRowField("violation_issue", violation.ShortID),
 				agentRowField("event", violation.OffendingEventType),
-				agentRowField("actor", violation.Actor),
+				agentRowField("actor", authorname.Display(violation.Actor)),
 				agentRowField("offending_instance", violation.OffendingOriginInstanceUID),
 				agentRowField("at", violation.At.UTC().Format(time.RFC3339)),
 				agentRowField("reason", violation.Reason),

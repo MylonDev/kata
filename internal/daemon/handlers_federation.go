@@ -10,14 +10,15 @@ import (
 	"time"
 
 	"go.kenn.io/kata/internal/federation/joincommand"
+	"go.kenn.io/kata/internal/federationsigning/signingpolicy"
 	"go.kenn.io/kata/internal/httpurl"
+	"go.kenn.io/kata/internal/shellquote"
 
 	"github.com/danielgtaylor/huma/v2"
 
 	"go.kenn.io/kata/internal/api"
 	"go.kenn.io/kata/internal/config"
 	"go.kenn.io/kata/internal/db"
-	"go.kenn.io/kata/internal/federationsigning"
 	katauid "go.kenn.io/kata/internal/uid"
 )
 
@@ -48,6 +49,69 @@ func requireLegacyFederationEnrollmentAuthority(ctx context.Context) error {
 	return nil
 }
 
+// directFederationEnrollmentActor separates owner credential administration
+// from attributed writes. An account token must use a relay so revocation and
+// expiry cannot leave an independent grant behind. Bootstrap chooses an
+// existing account explicitly; historical unscoped tokens identify the account.
+func directFederationEnrollmentActor(ctx context.Context, store db.Storage, requestedActor string) (string, error) {
+	principal, _ := PrincipalFromContext(ctx)
+	if principal.Kind == PrincipalBootstrap {
+		actor := strings.TrimSpace(requestedActor)
+		if err := db.ValidateTokenActor(actor); err != nil {
+			return "", api.NewError(http.StatusBadRequest, "validation", "actor must name an existing hub account", "create an account token before enrolling this actor", nil)
+		}
+		tokens, err := store.ListAPITokens(ctx)
+		if err != nil {
+			return "", internalAPIError(err)
+		}
+		for _, token := range tokens {
+			if token.Actor == actor && token.Scope == nil {
+				return actor, nil
+			}
+		}
+		return "", api.NewError(http.StatusBadRequest, "validation", "actor must name an existing hub account", "create an account token before enrolling this actor", nil)
+	}
+	// Preserve attributed-write errors such as actor_header_required before
+	// checking whether this principal may administer legacy enrollments.
+	actor, err := attributedActor(ctx, requestedActor)
+	if err != nil {
+		return "", err
+	}
+	if err := db.ValidateTokenActor(actor); err != nil {
+		return "", api.NewError(http.StatusBadRequest, "validation", err.Error(), "", nil)
+	}
+	if err := requireLegacyFederationEnrollmentAuthority(ctx); err != nil {
+		return "", err
+	}
+	return actor, nil
+}
+
+// requireEnrollmentActorProjectAccess rejects a project-scoped direct grant
+// whose actor cannot see the project. Federation requests apply the same
+// boundary, so such a grant could never be used, and rotating to it would
+// revoke the spoke's working grant.
+func requireEnrollmentActorProjectAccess(ctx context.Context, store db.Storage, projectID *int64, actor string) error {
+	if projectID == nil {
+		return nil
+	}
+	project, err := store.ProjectByID(ctx, *projectID)
+	if errors.Is(err, db.ErrNotFound) {
+		return nil
+	}
+	if err != nil {
+		return internalAPIError(err)
+	}
+	allowed, err := store.AccessibleProjectUIDs(ctx, actor)
+	if err != nil {
+		return internalAPIError(err)
+	}
+	if !slices.Contains(allowed, project.UID) {
+		return api.NewError(http.StatusBadRequest, "validation", "actor cannot access this project",
+			"give the account access to the project before enrolling it", nil)
+	}
+	return nil
+}
+
 func rejectRelayCredentialOnLegacyEvents(principal federationPrincipal) error {
 	if principal.RelayBindingUID == "" {
 		return nil
@@ -57,6 +121,47 @@ func rejectRelayCredentialOnLegacyEvents(principal federationPrincipal) error {
 }
 
 func registerFederationHandlers(humaAPI huma.API, cfg ServerConfig) {
+	huma.Register(humaAPI, huma.Operation{OperationID: "searchFederationProject", Method: http.MethodGet, Path: "/api/v1/projects/{project_id}/federation/search"}, func(ctx context.Context, in *api.FederationSearchRequest) (*api.FederationSearchResponse, error) {
+		ctx, principal, err := authorizeFederationRequest(ctx, cfg, in.Authorization, in.ProjectID, "pull", federationTransportOperation("searchFederationProject"))
+		if err != nil {
+			return nil, err
+		}
+		if err := rejectRelayCredentialOnLegacyEvents(principal); err != nil {
+			return nil, err
+		}
+		if strings.TrimSpace(in.Query) == "" {
+			return nil, api.NewError(400, "validation", "query parameter q must be non-empty", "", nil)
+		}
+		limit := in.Limit
+		if limit <= 0 {
+			limit = 20
+		}
+		limit = min(limit, fetchCap)
+		mode := "semantic"
+		if in.Auto {
+			mode = "auto"
+		}
+		res, err := hybridSearch(ctx, cfg.DB, cfg.VectorIndex, cfg.Embedder, hybridParams{ProjectID: in.ProjectID, Query: in.Query, ProbeLimit: limit, Requested: mode, Status: in.Status, Labels: in.Labels, ExcludeLabels: in.ExcludeLabels, EmbeddingProjectAllowed: cfg.EmbeddingProjectAllowed})
+		if err != nil {
+			if me, ok := errors.AsType[*modeError](err); ok {
+				return nil, api.NewError(me.Status(), "unavailable", me.Error(), "", nil)
+			}
+			return nil, internalAPIError(err)
+		}
+		markEmbeddingUnavailable(&res, cfg.EmbeddingUnavailableReason, mode)
+		out := &api.FederationSearchResponse{}
+		out.Body.Hits = make([]api.FederationSearchHit, 0, len(res.Hits))
+		for _, hit := range res.Hits {
+			out.Body.Hits = append(out.Body.Hits, api.FederationSearchHit{Issue: hit.Issue, Score: hit.Score, WebURL: issueWebURL(cfg, hit.Issue.UID), MatchedIn: hit.MatchedIn})
+		}
+		out.Body.Mode = string(res.Mode)
+		out.Body.DegradedReason = res.DegradedReason
+		if mode == "auto" && res.Mode == modeLexical && !res.Degraded {
+			out.Body.DegradedReason = "semantic search is unavailable; results are keyword-only"
+		}
+		out.Body.Bounded = res.DegradedReason == filterCeilingReason
+		return out, nil
+	})
 	registerFederationSigningHandlers(humaAPI, cfg)
 	registerRelayHandlers(humaAPI, cfg)
 	registerFederationBridgeConnect(humaAPI, cfg)
@@ -74,6 +179,24 @@ func registerFederationHandlers(humaAPI huma.API, cfg ServerConfig) {
 		}
 		actor, err := attributedActor(ctx, requestedActor)
 		if err != nil {
+			principal, _ := PrincipalFromContext(ctx)
+			if principal.Kind == PrincipalBootstrap {
+				body, metadataErr := enabledHubFederationBody(ctx, cfg.DB, in.ProjectID)
+				if metadataErr == nil {
+					return &api.ProjectFederationResponse{Body: body}, nil
+				}
+				if _, err := activeProjectByID(ctx, cfg.DB, in.ProjectID); err != nil {
+					return nil, err
+				}
+				// Only a missing binding can be fixed by an account-token enable;
+				// it leaves disabled hubs and spoke bindings unchanged.
+				if failure, ok := errors.AsType[*api.APIError](metadataErr); !ok || failure.Code != "federation_not_found" {
+					return nil, metadataErr
+				}
+				return nil, api.NewError(http.StatusForbidden, "bootstrap_token_write_forbidden",
+					"bootstrap token cannot perform attributed writes; use a user token",
+					"enable federation on the hub with an account token first: kata federation enable", nil)
+			}
 			return nil, err
 		}
 		if _, err := cfg.DB.EnableProjectFederation(ctx, in.ProjectID, actor); err != nil {
@@ -94,6 +217,12 @@ func registerFederationHandlers(humaAPI huma.API, cfg ServerConfig) {
 		body, err := projectFederationBody(ctx, cfg.DB, in.ProjectID)
 		if err != nil {
 			return nil, err
+		}
+		if in.RelayProtocolVersion != 0 {
+			if err := cfg.DB.CheckRelayProjectLinks(ctx, in.ProjectID); err != nil {
+				return nil, relayProjectLinksCheckError(err)
+			}
+			body.RelayLinksChecked = true
 		}
 		return &api.ProjectFederationResponse{Body: body}, nil
 	})
@@ -116,6 +245,7 @@ func registerFederationHandlers(humaAPI huma.API, cfg ServerConfig) {
 		if err := addFederationRelayCapacityStatus(ctx, cfg, &body); err != nil {
 			return nil, err
 		}
+		addFederationSyncRetryStatus(cfg, &body)
 		return &api.FederationStatusResponse{Body: body}, nil
 	})
 
@@ -134,7 +264,7 @@ func registerFederationHandlers(humaAPI huma.API, cfg ServerConfig) {
 		if err := addFederationRootSigningStatus(ctx, cfg, &body); err != nil {
 			return nil, err
 		}
-		if err := addFederationRelayCapacityStatus(ctx, cfg, &body); err != nil {
+		if err := finishFederationProjectStatus(ctx, cfg, &body, in.Compact, in.OmitErrors); err != nil {
 			return nil, err
 		}
 		return &api.FederationStatusResponse{Body: body}, nil
@@ -237,13 +367,13 @@ func registerFederationHandlers(humaAPI huma.API, cfg ServerConfig) {
 			}
 			handshake.PendingArtifactOffers = len(pendingArtifacts) > 0
 			body.Relay = handshake
-			return &api.ProjectFederationResponse{Body: body}, nil
+			return &api.ProjectFederationResponse{Body: body, EventFeatures: db.SupportedEventFeatures}, nil
 		}
 		result, err := cfg.DB.ReadFederation(ctx, db.FederationReadParams{ProjectID: in.ProjectID, Features: in.EventFeatures, Metadata: true})
 		if err != nil {
 			return nil, federationFeatureError(err)
 		}
-		body := api.ProjectFederationBody{ProjectID: result.Project.ID, ProjectUID: result.Project.UID, ProjectName: result.Project.Name, ReplayHorizonEventID: result.Binding.ReplayHorizonEventID, BaselineThroughEventID: result.BaselineThroughEventID}
+		body := api.ProjectFederationBody{NativeCronWrites: result.Binding.Role == db.FederationRoleHub && result.Binding.Enabled, ProjectID: result.Project.ID, ProjectUID: result.Project.UID, ProjectName: result.Project.Name, ReplayHorizonEventID: result.Binding.ReplayHorizonEventID, BaselineThroughEventID: result.BaselineThroughEventID}
 		return &api.ProjectFederationResponse{Body: body, EventFeatures: db.SupportedEventFeatures, RequiredEventFeatures: result.RequiredFeatures}, nil
 	})
 
@@ -252,7 +382,7 @@ func registerFederationHandlers(humaAPI huma.API, cfg ServerConfig) {
 		Method:      "POST",
 		Path:        "/api/v1/federation/enrollments",
 		Summary:     "Create a federation enrollment",
-		Description: "Creates a hub-side transport grant. Database account tokens must include relay configuration so the grant remains bound to the account credential; legacy grants require daemon-owner authorization. When the request includes a caller-supplied token, an exact retry returns the same active enrollment; reusing that token for different attributes or after revocation returns 409.",
+		Description: "Creates a hub-side transport grant. When signing is required, the join command uses the configured external URL and ignores hub_url. Database account tokens must include relay configuration so the grant remains bound to the account credential; legacy grants require daemon-owner authorization. In identity mode, bootstrap credentials require actor to name an existing hub account with an unscoped API token, including expired or revoked tokens. The actor must be able to see a project-scoped grant's project. Direct grants remain valid after account tokens expire or are revoked. When the request includes a caller-supplied token, an exact retry returns the same active enrollment; reusing that token for different attributes or after enrollment revocation returns 409.",
 	}, func(ctx context.Context, in *api.CreateFederationEnrollmentRequest) (*api.CreateFederationEnrollmentResponse, error) {
 		if in.Body.Relay != nil {
 			return createRelayEnrollment(ctx, cfg, in)
@@ -279,23 +409,26 @@ func registerFederationHandlers(humaAPI huma.API, cfg ServerConfig) {
 			projectIDs = []int64{*in.Body.ProjectID}
 		}
 		var err error
-		ctx, err = authorizeHostProjectScope(ctx, projectIDs, nil, in.Body.ProjectID == nil)
+		// A name belongs to the instance across every project, so naming
+		// also requires a global host decision for a project-scoped grant.
+		ctx, err = authorizeHostProjectScope(ctx, projectIDs, nil, in.Body.ProjectID == nil || in.Body.SpokeName != "")
 		if err != nil {
 			return nil, err
 		}
-		actor, err := attributedActor(ctx, in.Body.Actor)
+		actor, err := directFederationEnrollmentActor(ctx, cfg.DB, in.Body.Actor)
 		if err != nil {
 			return nil, err
 		}
-		if err := db.ValidateTokenActor(actor); err != nil {
-			return nil, api.NewError(http.StatusBadRequest, "validation", err.Error(), "", nil)
-		}
-		if err := requireLegacyFederationEnrollmentAuthority(ctx); err != nil {
+		if err := requireEnrollmentActorProjectAccess(ctx, cfg.DB, in.Body.ProjectID, actor); err != nil {
 			return nil, err
 		}
 		hubURL := in.Body.HubURL
 		allowInsecure := in.Body.AllowInsecure
-		if hubURL != "" {
+		signingTemplate := cfg.FederationSigningRequired && cfg.FederationSigning != nil
+		if signingTemplate {
+			hubURL = cfg.FederationSigning.Base()
+			allowInsecure = false
+		} else if hubURL != "" {
 			baseURL, err := httpurl.CanonicalHTTPBaseURL(hubURL)
 			if err != nil {
 				return nil, api.NewError(http.StatusBadRequest, "validation", "hub_url must be an HTTP(S) base URL allowed by transport policy", "", nil)
@@ -331,11 +464,15 @@ func registerFederationHandlers(humaAPI huma.API, cfg ServerConfig) {
 		created, err := cfg.DB.CreateFederationEnrollment(ctx, db.CreateFederationEnrollmentParams{
 			Token:                        in.Body.Token,
 			SpokeInstanceUID:             in.Body.SpokeInstanceUID,
+			SpokeName:                    in.Body.SpokeName,
 			ProjectID:                    in.Body.ProjectID,
 			Capabilities:                 in.Body.Capabilities,
 			Actor:                        actor,
 			AllowAdoptionSnapshotAuthors: in.Body.AllowAdoptionSnapshotAuthors,
 		})
+		if err := federationSpokeNameAPIError(err); err != nil {
+			return nil, err
+		}
 		if errors.Is(err, db.ErrFederationEnrollmentTokenConflict) {
 			return nil, api.NewError(http.StatusConflict, "federation_enrollment_token_conflict",
 				"federation enrollment token conflicts with an existing enrollment", "", nil)
@@ -344,10 +481,11 @@ func registerFederationHandlers(humaAPI huma.API, cfg ServerConfig) {
 			return nil, internalAPIError(err)
 		}
 		out := federationEnrollmentToOut(created.Enrollment, created.Token)
+		out.SpokeName = federationSpokeNameForCredentialResponse(ctx, cfg.DB, created.Enrollment.SpokeInstanceUID)
 		if join != nil {
 			join.Token, join.Actor, join.Capabilities = created.Token, created.Enrollment.Actor, created.Enrollment.Capabilities
 			join.PushEnabled = slices.Contains(strings.Split(created.Enrollment.Capabilities, ","), "push")
-			join.JoinCommand = joincommand.Build(*join)
+			join.JoinCommand = joincommand.Build(*join, signingTemplate)
 			out.Join = join
 		}
 		return &api.CreateFederationEnrollmentResponse{Body: out}, nil
@@ -358,7 +496,7 @@ func registerFederationHandlers(humaAPI huma.API, cfg ServerConfig) {
 		Method:      "POST",
 		Path:        "/api/v1/federation/enrollments/actions/rotate",
 		Summary:     "Rotate a federation enrollment",
-		Description: "Transactionally revokes active project-scoped grants for the spoke and installs the caller-supplied replacement token. Database account tokens cannot rotate legacy grants; use relay enrollment credentials so issuer expiry and revocation remain enforced. After canonical capability normalization and token-authenticated actor resolution, an exact replay with the same replacement token, spoke instance, project, canonical capabilities, resolved actor, and adoption policy returns the same active enrollment. An attribute mismatch or revoked replacement enrollment returns 409 with code federation_enrollment_token_conflict.",
+		Description: "Transactionally revokes active project-scoped grants for the spoke and installs the caller-supplied replacement token. Database account tokens cannot rotate legacy grants; use relay enrollment credentials so issuer expiry and revocation remain enforced. In identity mode, bootstrap credentials require actor to name an existing hub account with an unscoped API token, including expired or revoked tokens. The actor must be able to see a project-scoped grant's project. Direct grants remain valid after account tokens expire or are revoked. After canonical capability normalization and actor resolution, an exact replay with the same replacement token, spoke instance, project, canonical capabilities, resolved actor, and adoption policy returns the same active enrollment. An attribute mismatch or revoked replacement enrollment returns 409 with code federation_enrollment_token_conflict.",
 	}, func(ctx context.Context, in *api.RotateFederationEnrollmentRequest) (*api.RotateFederationEnrollmentResponse, error) {
 		if !katauid.Valid(in.Body.SpokeInstanceUID) {
 			return nil, api.NewError(http.StatusBadRequest, "validation", "spoke_instance_uid must be a valid instance UID", "", nil)
@@ -379,17 +517,14 @@ func registerFederationHandlers(humaAPI huma.API, cfg ServerConfig) {
 		if err != nil {
 			return nil, err
 		}
-		actor, err := attributedActor(ctx, in.Body.Actor)
+		actor, err := directFederationEnrollmentActor(ctx, cfg.DB, in.Body.Actor)
 		if err != nil {
 			return nil, err
 		}
-		if err := db.ValidateTokenActor(actor); err != nil {
-			return nil, api.NewError(http.StatusBadRequest, "validation", err.Error(), "", nil)
-		}
-		if err := requireLegacyFederationEnrollmentAuthority(ctx); err != nil {
+		projectID := in.Body.ProjectID
+		if err := requireEnrollmentActorProjectAccess(ctx, cfg.DB, &projectID, actor); err != nil {
 			return nil, err
 		}
-		projectID := in.Body.ProjectID
 		created, err := cfg.DB.RotateFederationEnrollment(ctx, db.CreateFederationEnrollmentParams{
 			Token:                        in.Body.Token,
 			SpokeInstanceUID:             in.Body.SpokeInstanceUID,
@@ -405,9 +540,9 @@ func registerFederationHandlers(humaAPI huma.API, cfg ServerConfig) {
 		if err != nil {
 			return nil, internalAPIError(err)
 		}
-		return &api.RotateFederationEnrollmentResponse{
-			Body: federationEnrollmentToOut(created.Enrollment, created.Token),
-		}, nil
+		out := federationEnrollmentToOut(created.Enrollment, created.Token)
+		out.SpokeName = federationSpokeNameForCredentialResponse(ctx, cfg.DB, created.Enrollment.SpokeInstanceUID)
+		return &api.RotateFederationEnrollmentResponse{Body: out}, nil
 	})
 
 	huma.Register(humaAPI, huma.Operation{
@@ -419,13 +554,39 @@ func registerFederationHandlers(humaAPI huma.API, cfg ServerConfig) {
 		if err != nil {
 			return nil, internalAPIError(err)
 		}
+		names, err := cfg.DB.ListFederationSpokeNames(ctx)
+		if err != nil {
+			return nil, internalAPIError(err)
+		}
 		out := make([]api.FederationEnrollmentOut, 0, len(enrollments))
 		for _, enrollment := range enrollments {
-			out = append(out, federationEnrollmentToOut(enrollment, ""))
+			row := federationEnrollmentToOut(enrollment, "")
+			row.SpokeName = names[enrollment.SpokeInstanceUID]
+			out = append(out, row)
 		}
 		return &api.ListFederationEnrollmentsResponse{
 			Body: api.ListFederationEnrollmentsBody{Enrollments: out},
 		}, nil
+	})
+
+	spokeNamePath := "/api/v1/federation/enrollments/spokes/{spoke_instance_uid}/name"
+	huma.Register(humaAPI, huma.Operation{
+		OperationID: "setFederationSpokeName", Method: http.MethodPut, Path: spokeNamePath,
+		Summary: "Set an enrolled spoke's hub-local name",
+	}, func(ctx context.Context, in *api.SetFederationSpokeNameRequest) (*api.SetFederationSpokeNameResponse, error) {
+		if err := setFederationSpokeName(ctx, cfg.DB, in.SpokeInstanceUID, in.Body.Name); err != nil {
+			return nil, err
+		}
+		return &api.SetFederationSpokeNameResponse{Body: api.FederationSpokeNameOut{SpokeInstanceUID: in.SpokeInstanceUID, SpokeName: in.Body.Name}}, nil
+	})
+	huma.Register(humaAPI, huma.Operation{
+		OperationID: "clearFederationSpokeName", Method: http.MethodDelete, Path: spokeNamePath,
+		Summary: "Clear an enrolled spoke's hub-local name",
+	}, func(ctx context.Context, in *api.ClearFederationSpokeNameRequest) (*api.SetFederationSpokeNameResponse, error) {
+		if err := setFederationSpokeName(ctx, cfg.DB, in.SpokeInstanceUID, ""); err != nil {
+			return nil, err
+		}
+		return &api.SetFederationSpokeNameResponse{Body: api.FederationSpokeNameOut{SpokeInstanceUID: in.SpokeInstanceUID}}, nil
 	})
 
 	huma.Register(humaAPI, huma.Operation{
@@ -449,7 +610,7 @@ func registerFederationHandlers(humaAPI huma.API, cfg ServerConfig) {
 		Method:      "POST",
 		Path:        "/api/v1/federation/replicas",
 	}, func(ctx context.Context, in *api.CreateFederationReplicaRequest) (*api.CreateFederationReplicaResponse, error) {
-		var signing *federationsigning.Source
+		var signing *signingpolicy.Source
 		if in.Body.SigningKeyID != "" || in.Body.SigningKeyFile != "" || in.Body.SigningKeyEnv != "" {
 			if err := requireSigningSourceAuthority(ctx); err != nil {
 				return nil, err
@@ -458,8 +619,8 @@ func registerFederationHandlers(humaAPI huma.API, cfg ServerConfig) {
 			if err != nil {
 				return nil, api.NewError(400, "validation", "invalid signing hub URL", "", nil)
 			}
-			source := federationsigning.Source{KeyID: in.Body.SigningKeyID, KeyFile: in.Body.SigningKeyFile, KeyEnv: in.Body.SigningKeyEnv, HubURL: canonical}
-			if err := federationsigning.ValidatePolicy(source.HubURL, []federationsigning.Key{{Source: source, EnrollmentID: 1}}); err != nil {
+			source := signingpolicy.Source{KeyID: in.Body.SigningKeyID, KeyFile: in.Body.SigningKeyFile, KeyEnv: in.Body.SigningKeyEnv, HubURL: canonical}
+			if err := signingpolicy.ValidatePolicy(source.HubURL, []signingpolicy.Key{{Source: source, EnrollmentID: 1}}); err != nil {
 				return nil, api.NewError(400, "validation", "invalid or unavailable federation signing source", "", nil)
 			}
 			signing = &source
@@ -494,6 +655,7 @@ func registerFederationHandlers(humaAPI huma.API, cfg ServerConfig) {
 				ProjectEventSink: func(event db.Event) {
 					deliverProjectMutation(cfg, &event)
 				},
+				ProjectResetSink: cfg.Publish().Reset,
 			},
 		)
 		if result.CreatedEvent != nil {
@@ -588,6 +750,22 @@ func registerFederationHandlers(humaAPI huma.API, cfg ServerConfig) {
 		if err != nil {
 			return nil, err
 		}
+		preparationID := strings.TrimSpace(in.Body.PreparationID)
+		if in.Body.Abort {
+			if in.Body.Preflight || in.Body.Prepare {
+				return nil, api.NewError(http.StatusBadRequest, "validation",
+					"abort cannot be combined with preflight or prepare", "", nil)
+			}
+			if preparationID == "" {
+				return nil, api.NewError(http.StatusBadRequest, "validation",
+					"abort requires the preparation_id that prepare returned", "", nil)
+			}
+			return abortFederationReplicaLeave(ctx, cfg, in.ProjectID, disposition, preparationID)
+		}
+		if preparationID != "" && !in.Body.Prepare {
+			return nil, api.NewError(http.StatusBadRequest, "validation",
+				"preparation_id is accepted only with prepare or abort", "", nil)
+		}
 		// Refuse a non-spoke before any teardown so an archive-leave on a hub
 		// project does not archive it and then fail to detach. A project with no
 		// binding is the idempotent resume case and is allowed (RemoveProject and
@@ -597,7 +775,7 @@ func registerFederationHandlers(humaAPI huma.API, cfg ServerConfig) {
 				return nil, api.NewError(http.StatusConflict, "not_a_spoke", "federation binding is not a spoke", "", nil)
 			}
 			if lifecycle, ok := cfg.DB.(db.RelayLifecycleStore); ok {
-				if err := lifecycle.ValidateRelayLifecycle(ctx, in.ProjectID); err != nil {
+				if err := validateFederationLeaveDisposition(ctx, lifecycle, in.ProjectID, disposition == "detach"); err != nil {
 					return nil, federationRelayLeaveAPIError(ctx, cfg.DB, binding, err)
 				}
 			} else if binding.RelayConfig != nil {
@@ -654,15 +832,11 @@ func registerFederationHandlers(humaAPI huma.API, cfg ServerConfig) {
 					findErr error
 				)
 				if in.Body.Prepare {
-					prepared, prepareErr := PrepareFederationReplicaLeave(
-						ctx,
-						cfg.DB,
-						cfg.federationCredentialStore(),
-						in.ProjectID,
-					)
+					prepared, prepareErr := prepareFederationReplicaLeave(ctx, cfg.DB, managed, project, preparationID, disposition == "detach")
 					match = prepared.ManagedReservation
 					found = prepared.ManagedReservationFound
 					findErr = prepareErr
+					body.PreparationID = prepared.PreparationID
 				} else {
 					match, found, findErr = config.FindProjectManagedCredential(ctx, managed, project.UID, project.Name)
 				}
@@ -783,15 +957,18 @@ func registerFederationHandlers(humaAPI huma.API, cfg ServerConfig) {
 		return &api.LeaveFederationReplicaResponse{Body: body}, nil
 	})
 
+	registerFederationWatch(humaAPI, cfg)
+
 	huma.Register(humaAPI, huma.Operation{
 		OperationID: "pollFederationProjectEvents",
 		Method:      "GET",
 		Path:        "/api/v1/projects/{project_id}/federation/events",
-	}, func(ctx context.Context, in *api.FederationPollEventsRequest) (*api.PollEventsResponse, error) {
+	}, func(ctx context.Context, in *api.FederationPollEventsRequest) (*api.FederationPollEventsResponse, error) {
+		requestCtx := ctx
+		operation := federationTransportOperation("pollFederationProjectEvents")
 		var err error
 		var principal federationPrincipal
-		ctx, principal, err = authorizeFederationRequest(ctx, cfg, in.Authorization, in.ProjectID, "pull",
-			federationTransportOperation("pollFederationProjectEvents"))
+		ctx, principal, err = authorizeFederationRequest(ctx, cfg, in.Authorization, in.ProjectID, "pull", operation)
 		if err != nil {
 			return nil, err
 		}
@@ -801,7 +978,8 @@ func registerFederationHandlers(humaAPI huma.API, cfg ServerConfig) {
 		if in.ProjectID <= 0 {
 			return nil, api.NewError(http.StatusBadRequest, "validation", "project_id must be a positive integer", "", nil)
 		}
-		if _, err := activeProjectByID(ctx, cfg.DB, in.ProjectID); err != nil {
+		project, err := activeProjectByID(ctx, cfg.DB, in.ProjectID)
+		if err != nil {
 			return nil, err
 		}
 		ctx = db.WithFederationEventStream(ctx)
@@ -812,11 +990,52 @@ func registerFederationHandlers(humaAPI huma.API, cfg ServerConfig) {
 		if err != nil {
 			return nil, err
 		}
-		result, err := cfg.DB.ReadFederation(ctx, db.FederationReadParams{ProjectID: in.ProjectID, Features: in.EventFeatures, AfterID: in.AfterID, Limit: limit})
+		wait, err := federationPollWait(requestCtx, in.Wait)
 		if err != nil {
-			return nil, federationFeatureError(err)
+			return nil, err
 		}
-		return &api.PollEventsResponse{EventFeatures: db.SupportedEventFeatures, RequiredEventFeatures: result.RequiredFeatures, Body: api.PollEventsBody{Events: toEnvelopes(result.Events), NextAfterID: result.NextAfterID, ResetRequired: result.ResetAfterID > 0, ResetAfterID: result.ResetAfterID}}, nil
+		holdUntil := time.Now().Add(wait)
+		read := func(readCtx context.Context) (db.FederationReadResult, error) {
+			result, err := cfg.DB.ReadFederation(readCtx, db.FederationReadParams{ProjectID: in.ProjectID, Features: in.EventFeatures, AfterID: in.AfterID, IssueUID: in.IssueUID, Limit: limit})
+			if err != nil {
+				return result, federationFeatureError(err)
+			}
+			return result, nil
+		}
+		var waiter *federationPollWaiter
+		if wait > 0 && in.IssueUID == "" && heldFederationPollAllowed(requestCtx) {
+			var admitted bool
+			if waiter, admitted = cfg.federationPollWaits.admit(cfg.Broadcaster, principal.EnrollmentID, project); admitted {
+				defer waiter.release()
+			}
+		}
+		reauthorize := func() (context.Context, error) {
+			readCtx, _, err := reauthorizeFederationPoll(requestCtx, cfg, in.Authorization, in.ProjectID, operation)
+			return readCtx, err
+		}
+		result, err := read(ctx)
+		if err != nil {
+			return nil, err
+		}
+		timedOut := false
+		if waiter != nil {
+			result, timedOut, err = holdFederationPoll(requestCtx, waiter, holdUntil, result, reauthorize, read)
+			if err != nil {
+				return nil, err
+			}
+		}
+		if timedOut {
+			releaseProjectAccess(requestCtx)
+		} else {
+			if _, err := reauthorize(); err != nil {
+				return nil, err
+			}
+		}
+		return &api.FederationPollEventsResponse{
+			EventFeatures: db.SupportedEventFeatures, RequiredEventFeatures: result.RequiredFeatures,
+			PollWaitMax: int(federationPollWaitMax / time.Second), WatchMax: federationWatchAdvertised(cfg),
+			Body: api.PollEventsBody{Events: toEnvelopes(result.Events), NextAfterID: result.NextAfterID, ResetRequired: result.ResetAfterID > 0, ResetAfterID: result.ResetAfterID},
+		}, nil
 	})
 
 	huma.Register(humaAPI, huma.Operation{
@@ -854,7 +1073,15 @@ func registerFederationHandlers(humaAPI huma.API, cfg ServerConfig) {
 		if err := validateFederationAdoptionBaseline(in.Body.AdoptionBaseline, in.Body.AdoptionBaselineEndEventID); err != nil {
 			return nil, err
 		}
-		result, err := cfg.DB.IngestFederationEvents(ctx, db.FederationIngestParams{
+		moveSources, hasReference, err := authenticateFederationMoveSources(ctx, cfg, principal, in.Body.MoveSourceTokens)
+		if err != nil {
+			return nil, err
+		}
+		params := db.FederationIngestParams{
+			MoveSourceEnrollmentIDs: moveSources,
+			AuthorizeMove: func(ctx context.Context, transaction db.Transaction, sourceGrant db.FederationEnrollment, source db.Project) error {
+				return authorizeFederationMoveSource(ctx, cfg, transaction, sourceGrant, source)
+			},
 			EventFeatures:                    in.EventFeatures,
 			ProjectID:                        in.ProjectID,
 			FederationEnrollmentID:           principal.EnrollmentID,
@@ -864,18 +1091,28 @@ func registerFederationHandlers(humaAPI huma.API, cfg ServerConfig) {
 			AdoptionBaseline:                 in.Body.AdoptionBaseline,
 			AdoptionBaselineEndSourceEventID: in.Body.AdoptionBaselineEndEventID,
 			Events:                           federationIngestEventsToDB(in.Body.Events),
-		})
+		}
+		if hasReference {
+			params.AuthorizeReference = func(ctx context.Context, tx db.Transaction, grant db.FederationEnrollment, project db.Project) error {
+				return authorizeFederationReference(ctx, cfg, principal, tx, grant, project)
+			}
+		}
+		result, err := cfg.DB.IngestFederationEvents(ctx, params)
 		if err != nil {
 			return nil, federationIngestError(err)
+		}
+		for _, reset := range result.Resets {
+			cfg.Publish().Reset(reset.ProjectID, reset.EventID)
 		}
 		if err := federationFailpoint("after_federation_ingest_commit_before_broadcast"); err != nil {
 			return nil, api.NewError(http.StatusInternalServerError, "federation_failpoint", err.Error(), "", nil)
 		}
 		cfg.Publish().EventsByProject(result.Events)
 		return &api.FederationIngestEventsResponse{EventFeatures: db.SupportedEventFeatures, RequiredEventFeatures: result.RequiredEventFeatures, Body: api.FederationIngestEventsBody{
-			Accepted:          result.Accepted,
-			Duplicates:        result.Duplicates,
-			PushCursorEventID: result.PushCursorEventID,
+			Accepted:            result.Accepted,
+			Duplicates:          result.Duplicates,
+			PushCursorEventID:   result.PushCursorEventID,
+			SupersededEventUIDs: result.SupersededEventUIDs,
 		}}, nil
 	})
 }
@@ -945,8 +1182,19 @@ func federationIngestError(err error) error {
 	switch {
 	case errors.Is(err, db.ErrTransactionFinalizationFailed):
 		return internalAPIError(err)
+	case errors.As(err, new(*db.FederationProjectNotEnrolledError)):
+		// Stays 403 so a spoke still pulls after the rejected push and learns
+		// where the issue went.
+		return api.NewError(http.StatusForbidden, db.FederationProjectNotEnrolledCode, err.Error(),
+			"ask the hub operator which project holds this issue, join it from this spoke with push access and the same actor, then sync again", nil)
+	case errors.Is(err, db.ErrFederationMoveSourceUnauthorized):
+		return federationCredentialDenied()
 	case errors.Is(err, ErrHostAccessDenied):
 		return federationCredentialDenied()
+	case errors.Is(err, ErrHostFederationAdmissionLimited):
+		return api.NewError(http.StatusTooManyRequests, "admission_limited", "federation request admission is full", "", nil)
+	case errors.Is(err, errHostFederationAccessUnavailable):
+		return api.NewError(http.StatusServiceUnavailable, "access_unavailable", "federation transaction access decision unavailable", "", nil)
 	case errors.Is(err, db.ErrRemoteEventConflict):
 		return api.NewError(http.StatusConflict, "remote_event_conflict", err.Error(), "", nil)
 	case errors.Is(err, db.ErrRemoteEventHashMismatch), errors.Is(err, db.ErrFederationIngestValidation):
@@ -969,7 +1217,7 @@ func federationRelayLeaveAPIError(ctx context.Context, store db.Storage, binding
 	if lookupErr != nil {
 		return federationReplicaAPIError(err)
 	}
-	hint := fmt.Sprintf("let the bridge sync its retained deliveries, or detach a bridge whose hub is gone with `kata federation bridge disconnect --project %s --local-only`", joincommand.ShellQuote(project.Name))
+	hint := fmt.Sprintf("let the bridge sync its retained deliveries, or detach a bridge whose hub is gone with `kata federation bridge disconnect --project %s --local-only`", shellquote.Quote(project.Name))
 	if errors.Is(err, db.ErrFederationResetBlockedByDownstream) {
 		hint = "revoke or detach the downstream relay enrollments with `kata federation revoke <id>`, then retry"
 	}
@@ -999,7 +1247,44 @@ func requireFederatedProjectForArchiveLeave(ctx context.Context, store db.Storag
 	return nil
 }
 
+// abortFederationReplicaLeave serves the leave route's abort phase: a client
+// whose hub revoke failed releases the leave it prepared.
+func abortFederationReplicaLeave(
+	ctx context.Context, cfg ServerConfig, projectID int64, disposition, preparationID string,
+) (*api.LeaveFederationReplicaResponse, error) {
+	if err := AbortFederationReplicaLeave(ctx, cfg.DB, cfg.federationCredentialStore(), projectID, preparationID); err != nil {
+		switch {
+		case errors.Is(err, db.ErrNotFound):
+			return nil, api.NewError(http.StatusNotFound, "project_not_found", "project not found", "", nil)
+		case errors.Is(err, ErrFederationReplicaLeaveStarted):
+			return nil, api.NewError(http.StatusConflict, "federation_leave_started", err.Error(),
+				"finish the leave with kata federation leave, or kata federation leave --local-only", nil)
+		case errors.Is(err, config.ErrFederationCredentialConflict):
+			return nil, api.NewError(http.StatusConflict, "federation_credential_conflict",
+				"managed federation credential reservations conflict",
+				"resolve the conflicting credentials, then retry leave", nil)
+		default:
+			return nil, federationReplicaAPIError(err)
+		}
+	}
+	project, err := cfg.DB.ProjectByID(ctx, projectID)
+	if err != nil {
+		return nil, internalAPIError(err)
+	}
+	return &api.LeaveFederationReplicaResponse{Body: api.LeaveFederationReplicaResultBody{
+		Disposition: disposition,
+		Project:     dbProjectToOut(project),
+	}}, nil
+}
+
 func federationReplicaAPIError(err error) error {
+	if apiErr := relayCrossProjectLinksAPIError(err); apiErr != nil {
+		return apiErr
+	}
+	if errors.Is(err, db.ErrFederationProjectIdentityRequired) {
+		return api.NewError(http.StatusConflict, "federation_project_identity_required", db.ErrFederationProjectIdentityRequired.Error(),
+			"leave the joined projects still replaying this history before adopting this former project under a different UID", nil)
+	}
 	if errors.Is(err, db.ErrFederationResetBlockedByPendingPush) || errors.Is(err, db.ErrFederationResetBlockedByDownstream) {
 		return api.NewError(http.StatusConflict, "federation_lifecycle_blocked", "federation change requires resolved deliveries and detached downstream enrollments", "sync retained work through root acceptance and explicitly revoke or detach descendants, then retry", nil)
 	}
@@ -1115,6 +1400,51 @@ func federationBindingToOut(binding db.FederationBinding) api.FederationBindingO
 	}
 }
 
+// setFederationSpokeName sets a label, or clears it when name is empty.
+func setFederationSpokeName(ctx context.Context, store db.Storage, uid, name string) error {
+	err := store.SetFederationSpokeName(ctx, uid, name)
+	if apiErr := federationSpokeNameAPIError(err); apiErr != nil {
+		return apiErr
+	}
+	if errors.Is(err, db.ErrNotFound) {
+		return api.NewError(http.StatusNotFound, "federation_enrollment_not_found", "spoke has no enrollment", "", nil)
+	}
+	if err != nil {
+		return internalAPIError(err)
+	}
+	return nil
+}
+
+// federationSpokeNameAPIError maps label failures; nil means err is not one.
+func federationSpokeNameAPIError(err error) error {
+	if errors.Is(err, db.ErrFederationSpokeNameConflict) {
+		return api.NewError(http.StatusConflict, "federation_spoke_name_conflict", err.Error(), "", nil)
+	}
+	if errors.Is(err, db.ErrFederationSpokeNameValidation) {
+		return api.NewError(http.StatusBadRequest, "validation", err.Error(), "", nil)
+	}
+	return nil
+}
+
+// federationSpokeName reads one instance's current label for a response.
+func federationSpokeName(ctx context.Context, store db.Storage, uid string) (string, error) {
+	names, err := store.ListFederationSpokeNames(ctx)
+	if err != nil {
+		return "", internalAPIError(err)
+	}
+	return names[uid], nil
+}
+
+// federationSpokeNameForCredentialResponse keeps optional metadata lookup
+// failures from hiding a token after the enrollment or rotation has committed.
+func federationSpokeNameForCredentialResponse(ctx context.Context, store db.Storage, uid string) string {
+	name, err := federationSpokeName(ctx, store, uid)
+	if err != nil {
+		return ""
+	}
+	return name
+}
+
 func federationEnrollmentToOut(enrollment db.FederationEnrollment, token string) api.FederationEnrollmentOut {
 	return api.FederationEnrollmentOut{
 		ID:               enrollment.ID,
@@ -1225,6 +1555,56 @@ func federationStatusBindings(ctx context.Context, store db.Storage, projectID *
 		return nil, internalAPIError(err)
 	}
 	return []db.FederationBinding{binding}, nil
+}
+
+// finishFederationProjectStatus completes a project status. Compact reads skip
+// relay checkpoint measurement; omitErrors then removes error text, which the
+// browser must not receive.
+func finishFederationProjectStatus(ctx context.Context, cfg ServerConfig, body *api.FederationStatusBody, compact, omitErrors bool) error {
+	addFederationSyncRetryStatus(cfg, body)
+	if !compact {
+		if err := addFederationRelayCapacityStatus(ctx, cfg, body); err != nil {
+			return err
+		}
+	}
+	if omitErrors {
+		omitFederationStatusErrors(body.Statuses)
+	}
+	return nil
+}
+
+// addFederationSyncRetryStatus attaches the runner's retry schedule to each
+// spoke binding it is holding back.
+func addFederationSyncRetryStatus(cfg ServerConfig, body *api.FederationStatusBody) {
+	if cfg.FederationSyncRetry == nil {
+		return
+	}
+	for i := range body.Statuses {
+		status := &body.Statuses[i]
+		if status.Role != string(db.FederationRoleSpoke) {
+			continue
+		}
+		if retry, ok := cfg.FederationSyncRetry(status.ProjectID); ok {
+			status.SyncRetry = &retry
+		}
+	}
+}
+
+// omitFederationStatusErrors clears every error text in statuses and flags a
+// removed sync error so readers can still show that attention is needed.
+func omitFederationStatusErrors(statuses []api.FederationProjectStatus) {
+	for i := range statuses {
+		s := &statuses[i]
+		s.HasSyncError = s.LastError != nil && *s.LastError != ""
+		s.LastError = nil
+		s.RelayCheckpointError = ""
+		if s.Embedding != nil {
+			s.Embedding.LastError = ""
+		}
+		for j := range s.ActiveQuarantines {
+			s.ActiveQuarantines[j].Error = ""
+		}
+	}
 }
 
 func federationProjectStatus(
@@ -1473,6 +1853,7 @@ func buildProjectFederationBody(ctx context.Context, store db.Storage, projectID
 		through = maxSnapshot
 	}
 	return api.ProjectFederationBody{
+		NativeCronWrites:       binding.Role == db.FederationRoleHub && binding.Enabled,
 		ProjectID:              project.ID,
 		ProjectUID:             project.UID,
 		ProjectName:            project.Name,
@@ -1506,4 +1887,11 @@ func federationFeatureError(err error) error {
 		return api.NewError(http.StatusConflict, "unsupported_event_features", err.Error(), "Upgrade the peer to support the required event features listed in this error", nil)
 	}
 	return federationError(err)
+}
+
+func validateFederationLeaveDisposition(ctx context.Context, lifecycle db.RelayLifecycleStore, projectID int64, detach bool) error {
+	if detach {
+		return lifecycle.ValidateFederationLeave(ctx, projectID)
+	}
+	return lifecycle.ValidateRelayLifecycle(ctx, projectID)
 }

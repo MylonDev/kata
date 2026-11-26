@@ -3,6 +3,7 @@ package daemon
 import (
 	"context"
 	"encoding/json/v2"
+	"errors"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -84,7 +85,7 @@ func newAgentUseGate(path string, now func() time.Time) *agentUseGate {
 	return g
 }
 
-func (g *agentUseGate) capture(reporter TelemetryReporter) error {
+func (g *agentUseGate) capture(reporter TelemetryReporter) (bool, error) {
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	previous := g.state
@@ -120,7 +121,16 @@ func (g *agentUseGate) capture(reporter TelemetryReporter) error {
 			}
 		}
 	}
-	return err
+	return err == nil && g.state.Sent == 101, err
+}
+
+// captureError reports a rejected required property as the client's mistake.
+func captureError(err error) error {
+	if errors.Is(err, telemetry.ErrInvalidProperty) {
+		return api.NewError(http.StatusBadRequest, "invalid_telemetry_property", err.Error(), "", nil)
+	}
+	return api.NewError(http.StatusInternalServerError, "telemetry_capture_failed",
+		"capture telemetry event failed", "", nil)
 }
 
 // registerTelemetryHandlers lets UI clients report allowlisted events through
@@ -149,7 +159,7 @@ func registerTelemetryHandlers(humaAPI huma.API, cfg ServerConfig) {
 		if principal, ok := PrincipalFromContext(ctx); ok && principal.Scope != nil && event != "agent_active" {
 			return nil, api.NewError(http.StatusForbidden, "scoped_operation_forbidden", "issue-scoped credentials may report only agent activity", "", nil)
 		}
-		if event == "agent_call_count" || event == "issue_created" || event == "issue_closed" || !reporter.EventAllowed(event) {
+		if event == "sync_failed" || event == "setup_finished" || event == "agent_call_count" || event == "issue_created" || event == "issue_closed" || !reporter.EventAllowed(event) {
 			return nil, api.NewError(http.StatusBadRequest, "unsupported_telemetry_event",
 				"unsupported telemetry event", "", nil)
 		}
@@ -159,13 +169,14 @@ func registerTelemetryHandlers(humaAPI huma.API, cfg ServerConfig) {
 			return out, nil
 		}
 		var err error
+		var full bool
 		capture := func() bool {
 			err = reporter.Capture(in.Body.Event, in.Body.Properties)
 			return err == nil
 		}
 		switch event {
 		case "agent_active":
-			err = agentGate.capture(reporter)
+			full, err = agentGate.capture(reporter)
 		case "app_opened":
 			gate.capture(telemetry.AppOpenedSurface(in.Body.Properties), capture)
 		case "screen_viewed":
@@ -189,10 +200,12 @@ func registerTelemetryHandlers(humaAPI huma.API, cfg ServerConfig) {
 			capture()
 		}
 		if err != nil {
-			return nil, api.NewError(http.StatusInternalServerError, "telemetry_capture_failed",
-				"capture telemetry event failed", "", nil)
+			return nil, captureError(err)
 		}
 		out.Body.Status = "queued"
+		if full {
+			out.Body.Status = "full"
+		}
 		return out, nil
 	})
 }

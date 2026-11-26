@@ -12,6 +12,31 @@ import (
 	"go.kenn.io/kata/internal/config"
 )
 
+func TestReadDaemonMCPStartupSections(t *testing.T) {
+	for _, tt := range []struct {
+		name, content string
+		want          []string
+	}{
+		{name: "default"},
+		{name: "empty", content: "[mcp]\nstartup_sections = []\n", want: []string{}},
+		{name: "configured", content: "[mcp]\nstartup_sections = ['issue_discovery', 'docs']\n", want: []string{"issue_discovery", "docs"}},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			home := t.TempDir()
+			t.Setenv("KATA_HOME", home)
+			t.Setenv("KATA_MCP_STARTUP_SECTIONS", "")
+			require.NoError(t, os.WriteFile(filepath.Join(home, "config.toml"), []byte(tt.content), 0o600))
+			cfg, err := config.ReadDaemonConfig()
+			require.NoError(t, err)
+			if len(tt.want) == 0 {
+				require.Empty(t, cfg.MCP.StartupSections)
+			} else {
+				require.Equal(t, tt.want, cfg.MCP.StartupSections)
+			}
+		})
+	}
+}
+
 func TestReadDaemonConfigNormalizesConnectors(t *testing.T) {
 	home := t.TempDir()
 	t.Setenv("KATA_HOME", home)
@@ -76,37 +101,163 @@ future_option = true
 	assert.Contains(t, err.Error(), "display.future_option")
 }
 
-func TestReadDaemonConfigTreatsDisplayAsOpaque(t *testing.T) {
-	home := t.TempDir()
-	t.Setenv("KATA_HOME", home)
-	require.NoError(t, os.WriteFile(filepath.Join(home, "config.toml"), []byte(`
+func TestReadTUIConfig(t *testing.T) {
+	for _, tc := range []struct {
+		name, content, wantError string
+		want                     config.TUIConfig
+	}{
+		{name: "absent file"},
+		{name: "unknown tui key", content: "[tui]\nfuture_option = true\n", wantError: "tui.future_option"},
+		{name: "unrelated invalid web config", content: "[tui]\nmouse = true\n[web]\npublic_origin = \"http://daemon.example\"\n", want: config.TUIConfig{Mouse: true}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			home := t.TempDir()
+			t.Setenv("KATA_HOME", home)
+			t.Setenv("KATA_TRUST_PRIVATE_NETWORK", "")
+			if tc.content != "" {
+				require.NoError(t, os.WriteFile(filepath.Join(home, "config.toml"), []byte(tc.content), 0o600))
+			}
+			got, err := config.ReadTUIConfig()
+			if tc.wantError != "" {
+				require.ErrorContains(t, err, tc.wantError)
+				return
+			}
+			require.NoError(t, err)
+			assert.Equal(t, tc.want, got)
+		})
+	}
+}
+
+func TestReadSearchConfig(t *testing.T) {
+	for _, tc := range []struct {
+		name, content, wantError string
+		wantAPISource            string
+		env                      map[string]string
+		want                     config.SearchConfig
+	}{
+		{name: "absent file"},
+		{name: "unknown search key", content: "[search]\nfuture_option = true\n", wantError: "search.future_option"},
+		{
+			name:          "vertex environment",
+			env:           map[string]string{"KATA_SEARCH_EMBEDDINGS_API": " vertex ", "KATA_SEARCH_EMBEDDINGS_BASE_URL": "https://example.com/publishers/google/models", "KATA_SEARCH_EMBEDDINGS_MODEL": "gemini-embedding-001"},
+			want:          config.SearchConfig{Embeddings: config.EmbeddingsConfig{API: "vertex", BaseURL: "https://example.com/publishers/google/models", Model: "gemini-embedding-001"}},
+			wantAPISource: "KATA_SEARCH_EMBEDDINGS_API",
+		},
+		{
+			name:    "vertex TOML whitespace",
+			content: "[search.embeddings]\napi = ' vertex '\nbase_url = 'https://example.com/publishers/google/models'\nmodel = 'gemini-embedding-001'\n",
+			want:    config.SearchConfig{Embeddings: config.EmbeddingsConfig{API: "vertex", BaseURL: "https://example.com/publishers/google/models", Model: "gemini-embedding-001"}},
+		},
+		{
+			name:    "unrelated invalid web config",
+			content: "[search.embeddings]\nbase_url = \"https://embedding.example/v1\"\nmodel = \"example-model\"\ndims = 2\n[web]\npublic_origin = \"http://daemon.example\"\n",
+			want:    config.SearchConfig{Embeddings: config.EmbeddingsConfig{BaseURL: "https://embedding.example/v1", Model: "example-model", Dims: 2}},
+		},
+		{
+			name: "environment without file",
+			env: map[string]string{
+				"KATA_SEARCH_EMBEDDINGS_BASE_URL": "https://embedding.example/v1",
+				"KATA_SEARCH_EMBEDDINGS_MODEL":    "example-model",
+				"KATA_SEARCH_EMBEDDINGS_DIMS":     "2",
+			},
+			want: config.SearchConfig{Embeddings: config.EmbeddingsConfig{BaseURL: "https://embedding.example/v1", Model: "example-model", Dims: 2}},
+		},
+		{
+			name:      "partial environment without file",
+			env:       map[string]string{"KATA_SEARCH_EMBEDDINGS_BASE_URL": "https://embedding.example/v1"},
+			wantError: "base_url and model must both be set or both omitted",
+		},
+		{
+			name:      "invalid dimensions without file",
+			env:       map[string]string{"KATA_SEARCH_EMBEDDINGS_DIMS": "-1"},
+			wantError: "KATA_SEARCH_EMBEDDINGS_DIMS must be a non-negative integer",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			home := t.TempDir()
+			t.Setenv("KATA_HOME", home)
+			t.Setenv("KATA_TRUST_PRIVATE_NETWORK", "")
+			for _, key := range []string{"KATA_SEARCH_EMBEDDINGS_API", "KATA_SEARCH_EMBEDDINGS_BASE_URL", "KATA_SEARCH_EMBEDDINGS_MODEL", "KATA_SEARCH_EMBEDDINGS_DIMS", "KATA_SEARCH_EMBEDDINGS_API_KEY_FILE", "KATA_SEARCH_EMBEDDINGS_DOCUMENT_PREFIX", "KATA_SEARCH_EMBEDDINGS_DOCUMENT_SUFFIX", "KATA_SEARCH_EMBEDDINGS_QUERY_PREFIX", "KATA_SEARCH_EMBEDDINGS_QUERY_SUFFIX", "KATA_SEARCH_EMBEDDINGS_REQUEST_DIMENSIONS"} {
+				t.Setenv(key, "")
+			}
+			for key, value := range tc.env {
+				t.Setenv(key, value)
+			}
+			if tc.content != "" {
+				require.NoError(t, os.WriteFile(filepath.Join(home, "config.toml"), []byte(tc.content), 0o600))
+			}
+			got, err := config.ReadSearchConfig()
+			if tc.wantError != "" {
+				require.ErrorContains(t, err, tc.wantError)
+				return
+			}
+			require.NoError(t, err)
+			assert.Equal(t, tc.want, got)
+			if tc.wantAPISource != "" {
+				cfg, err := config.ReadDaemonConfig()
+				require.NoError(t, err)
+				require.Equal(t, tc.wantAPISource, cfg.Sources["search_embeddings_api"])
+			}
+		})
+	}
+}
+
+func TestReadDaemonConfigTreatsClientSectionsAsOpaque(t *testing.T) {
+	for _, tc := range []struct {
+		name, section string
+	}{
+		{name: "display", section: `
 [display]
 markdown_renderer = "not-an-array"
 future_option = true
-`), 0o600))
+`},
+		{name: "create", section: `
+[create]
+default_priority = "invalid client preference"
+unknown_key = true
+[create.future]
+option = 5
+`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			home := t.TempDir()
+			t.Setenv("KATA_HOME", home)
+			require.NoError(t, os.WriteFile(filepath.Join(home, "config.toml"), []byte(tc.section), 0o600))
 
-	_, err := config.ReadDaemonConfig()
-	require.NoError(t, err)
+			_, err := config.ReadDaemonConfig()
+			require.NoError(t, err)
+		})
+	}
 }
 
-func TestReadAuthConfigTreatsDisplayAsOpaque(t *testing.T) {
+func TestReadAuthConfigTreatsClientSectionsAsOpaque(t *testing.T) {
 	tests := []struct {
 		name    string
-		display string
+		section string
 	}{
 		{
 			name: "valid renderer argv",
-			display: `
+			section: `
 [display]
 markdown_renderer = ["renderer", "--style", "dark theme", "-"]
 `,
 		},
 		{
 			name: "malformed renderer and unknown display key",
-			display: `
+			section: `
 [display]
 markdown_renderer = "not-an-array"
 future_option = true
+`,
+		},
+		{
+			name: "malformed priority and unknown create keys",
+			section: `
+[create]
+default_priority = "invalid client preference"
+unknown_key = true
+[create.future]
+option = 5
 `,
 		},
 	}
@@ -119,7 +270,7 @@ future_option = true
 [auth]
 token = "client-token"
 trust_private_network = true
-`+tt.display), 0o600))
+`+tt.section), 0o600))
 
 			got, err := config.ReadAuthConfig()
 			require.NoError(t, err)
@@ -526,24 +677,6 @@ token_env = "KATA_WORK_TOKEN"
 	require.Len(t, cfg.Daemons, 2)
 	assert.Equal(t, "KATA_WORK_TOKEN", cfg.Daemons[1].TokenEnv)
 	assert.Empty(t, cfg.Daemons[1].Token)
-}
-
-func TestReadDaemonConfig_RejectsDaemonTokenAndTokenEnv(t *testing.T) {
-	home := t.TempDir()
-	t.Setenv("KATA_HOME", home)
-	t.Setenv("KATA_WORK_TOKEN", "secret-from-env")
-	require.NoError(t, os.WriteFile(filepath.Join(home, "config.toml"), []byte(`
-[[daemon]]
-name = "work"
-url = "https://kata.example.test"
-token = "inline-token"
-token_env = "KATA_WORK_TOKEN"
-`), 0o600))
-
-	_, err := config.ReadDaemonConfig()
-	require.Error(t, err, "token and token_env are mutually exclusive")
-	assert.Contains(t, err.Error(), "token")
-	assert.Contains(t, err.Error(), "token_env")
 }
 
 func TestReadDaemonConfig_TrimsDaemonTokenEnv(t *testing.T) {

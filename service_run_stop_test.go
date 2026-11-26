@@ -2,6 +2,8 @@ package kata
 
 import (
 	"context"
+	"database/sql"
+	"database/sql/driver"
 	"errors"
 	"fmt"
 	"path/filepath"
@@ -20,7 +22,7 @@ func TestServiceRunTreatsCallerDeadlineAsCleanShutdown(t *testing.T) {
 	require.NoError(t, err)
 	t.Cleanup(func() { require.NoError(t, service.Close()) })
 
-	runCtx, cancel := context.WithTimeout(t.Context(), 10*time.Millisecond) //nolint:kennlint // the deadline is the expected result; Run serves until the caller deadline ends it
+	runCtx, cancel := context.WithTimeout(t.Context(), 10*time.Millisecond) //nolint:kennlint // deadlinetest: the deadline is the expected result; Run serves until the caller deadline ends it
 	defer cancel()
 
 	require.NoError(t, service.Run(runCtx))
@@ -137,8 +139,9 @@ func TestRunResultAppliesShutdownPolicy(t *testing.T) {
 }
 
 // TestNamedWorkerResultAttributesOnlyRealFailures pins the other half of the
-// policy: cancellation is how a worker reports a clean stop, and anything else
-// is named after the worker that produced it.
+// policy: cancellation is how a worker reports a clean stop. A transaction
+// rollback from shutdown counts as a clean stop only alongside the terminal
+// error. Anything else is named after the worker that produced it.
 func TestNamedWorkerResultAttributesOnlyRealFailures(t *testing.T) {
 	worker := namedWorker{name: "github-sync"}
 
@@ -149,6 +152,15 @@ func TestNamedWorkerResultAttributesOnlyRealFailures(t *testing.T) {
 	assert.NoError(t, worker.result(errors.Join(
 		context.Canceled, fmt.Errorf("stopping: %w", context.Canceled)), context.Canceled))
 	assert.NoError(t, worker.result(context.DeadlineExceeded, context.DeadlineExceeded))
+	assert.NoError(t, worker.result(errors.Join(sql.ErrTxDone, context.Canceled), context.Canceled))
+	require.ErrorIs(t, worker.result(sql.ErrTxDone, context.Canceled), sql.ErrTxDone)
+	assert.NoError(t, worker.result(errors.Join(
+		fmt.Errorf("store scheduled reached floor: %w", driver.ErrBadConn),
+		fmt.Errorf("list due notification issues: %w", context.Canceled),
+		context.Canceled,
+	), context.Canceled))
+	require.ErrorIs(t, worker.result(driver.ErrBadConn, context.Canceled), driver.ErrBadConn)
+	require.ErrorIs(t, worker.result(driver.ErrBadConn, nil), driver.ErrBadConn)
 
 	failure := errors.New("boom")
 	err := worker.result(failure, nil)
@@ -158,6 +170,14 @@ func TestNamedWorkerResultAttributesOnlyRealFailures(t *testing.T) {
 	joinedErr := worker.result(errors.Join(context.DeadlineExceeded, failure), context.DeadlineExceeded)
 	require.ErrorIs(t, joinedErr, failure)
 	assert.ErrorContains(t, joinedErr, "github-sync worker")
+
+	rollbackErr := worker.result(errors.Join(sql.ErrTxDone, context.Canceled, failure), context.Canceled)
+	require.ErrorIs(t, rollbackErr, failure)
+	assert.ErrorContains(t, rollbackErr, "github-sync worker")
+
+	badConnErr := worker.result(errors.Join(driver.ErrBadConn, context.Canceled, failure), context.Canceled)
+	require.ErrorIs(t, badConnErr, failure)
+	assert.ErrorContains(t, badConnErr, "github-sync worker")
 }
 
 // TestFenceRecorderPreservesStopPriorityAcrossInternalUnwind pins the boundary

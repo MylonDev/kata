@@ -15,7 +15,7 @@ import (
 	"time"
 
 	"github.com/stretchr/testify/require"
-	"go.kenn.io/kata/internal/daemon"
+	"go.kenn.io/kata/internal/daemonruntime"
 	"go.kenn.io/kata/internal/db"
 	"go.kenn.io/kata/internal/telemetry"
 	kitdaemon "go.kenn.io/kit/daemon"
@@ -27,12 +27,12 @@ func TestDaemonStartsWithPinnedProjectAndMissingRootKey(t *testing.T) {
 	resetFlags(t)
 	home := setupKataEnv(t)
 	t.Setenv("PORT", "")
-	t.Setenv(daemon.AutoStartMarkerEnv, "1")
+	t.Setenv(daemonruntime.AutoStartMarkerEnv, "1")
 	orig := newTelemetryReporter
 	newTelemetryReporter = func(telemetry.Options) telemetry.Client { return &fakeTelemetryReporter{} }
 	t.Cleanup(func() { newTelemetryReporter = orig })
 
-	ctx := context.Background()
+	ctx := t.Context()
 	store := openKataTestDB(t, filepath.Join(home, "kata.db"))
 	hub, err := store.CreateProject(ctx, "hub-project")
 	require.NoError(t, err)
@@ -59,12 +59,12 @@ func TestDaemonStartsWithPinnedProjectAndMissingRootKey(t *testing.T) {
 			t.Error("daemon did not stop after context cancellation")
 		}
 	})
-	ns, err := daemon.NewNamespace()
+	ns, err := daemonruntime.NewNamespace()
 	require.NoError(t, err)
 	runtimePath, err := (kitdaemon.RuntimeStore{Dir: ns.DataDir}).Path(os.Getpid())
 	require.NoError(t, err)
 	var record daemonRuntimeRecordJSON
-	require.Eventually(t, func() bool { //nolint:kennlint // daemon startup publishes readiness only through its runtime record file
+	require.Eventually(t, func() bool { //nolint:kennlint // sleeptest: daemon startup publishes readiness only through its runtime record file
 		select {
 		case err := <-done:
 			t.Fatalf("daemon exited during startup: %v", err)
@@ -77,7 +77,9 @@ func TestDaemonStartsWithPinnedProjectAndMissingRootKey(t *testing.T) {
 	require.ErrorIs(t, err, os.ErrNotExist, "a pinned instance never generates a replacement key at startup")
 
 	client := &http.Client{Timeout: 2 * time.Second}
-	resp, err := client.Get("http://" + record.Address + "/api/v1/health") //nolint:noctx // bounded test client
+	req, reqErr := http.NewRequestWithContext(t.Context(), http.MethodGet, "http://"+record.Address+"/api/v1/health", nil)
+	require.NoError(t, reqErr)
+	resp, err := client.Do(req)
 	require.NoError(t, err)
 	var health struct {
 		RootSigning struct {

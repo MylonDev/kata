@@ -1,14 +1,42 @@
 package tui
 
 import (
+	"context"
 	"errors"
+	"fmt"
 	"strings"
 	"testing"
 
 	tea "charm.land/bubbletea/v2"
+	"github.com/charmbracelet/x/ansi"
 	"github.com/stretchr/testify/require"
 	"go.kenn.io/kit/tui/splitlayout"
 )
+
+type splitSearchRestoreAPI struct {
+	KataAPI
+	issue        *Issue
+	issueCalls   int
+	lastIssueRef string
+}
+
+func (a *splitSearchRestoreAPI) GetIssueDetail(_ context.Context, _ int64, ref string) (*IssueDetail, error) {
+	a.issueCalls++
+	a.lastIssueRef = ref
+	return &IssueDetail{Issue: a.issue}, nil
+}
+
+func (*splitSearchRestoreAPI) ListComments(context.Context, int64, string) ([]CommentEntry, error) {
+	return nil, nil
+}
+
+func (*splitSearchRestoreAPI) ListEvents(context.Context, int64, string) ([]EventLogEntry, error) {
+	return nil, nil
+}
+
+func (*splitSearchRestoreAPI) ListLinks(context.Context, int64, string) ([]LinkEntry, error) {
+	return nil, nil
+}
 
 // In split Inbox detail, Esc goes back one level in task navigation
 // before leaving Inbox.
@@ -37,7 +65,7 @@ func TestSplit_InboxDetailNavEscPopsNavStack(t *testing.T) {
 	require.NotNil(t, out.detail.issue, "the prior nav issue is restored")
 	require.Equal(t, "old9", out.detail.issue.ShortID)
 	require.Equal(t, int64(2), out.detail.scopePID)
-	require.Nil(t, cmd, "popping the nav stack is pure state")
+	require.NotNil(t, cmd, "restored detail needs fresh reads after its prior batch was canceled")
 }
 
 // splitTestSetup boots a Model into split layout (160x40) with the
@@ -51,7 +79,7 @@ func splitTestSetup(t *testing.T) (Model, func()) {
 	t.Setenv("NO_COLOR", "")
 	applyDefaultColorMode()
 	m := initialModel(Options{})
-	m.api = &Client{}
+	m.api = NewClient("http://daemon.example", nil)
 	m.scope = scope{projectID: 7, projectName: "kata"}
 	m.list.loading = false
 	m.list.issues = snapListFixture()
@@ -292,9 +320,7 @@ func TestSplit_SearchEnterWithNoResultsClearsDetail(t *testing.T) {
 	startFollowGen := m.nextDetailFollowGen
 
 	m, cmd := stepModel(m, tea.KeyPressMsg{Code: tea.KeyEnter})
-	if cmd != nil {
-		t.Fatalf("empty results transition returned unexpected command %T", cmd)
-	}
+	require.NotNil(t, cmd, "Enter submits the empty search")
 	if m.input.searchFocus != searchFocusResults {
 		t.Fatalf("searchFocus = %v, want results", m.input.searchFocus)
 	}
@@ -1457,9 +1483,18 @@ func TestSplit_SearchCancelConvergesSnapshotWithSameGenerationMutation(t *testin
 	}
 }
 
-func TestSplit_SearchRetargetMutationRefetchesSavedDetail(t *testing.T) {
+func TestSplit_SearchRetargetMutationDefersReadsUntilRestore(t *testing.T) {
 	m, cleanup := splitSearchTransitionFixture(t)
 	defer cleanup()
+	closed := Issue{
+		ProjectID: 7,
+		UID:       "01TEST-aaa1",
+		ShortID:   "aaa1",
+		Title:     "other row",
+		Status:    "closed",
+	}
+	api := &splitSearchRestoreAPI{KataAPI: m.api, issue: &closed}
+	m.api = api
 	m.detail.gen = 41
 	m.nextGen = 41
 	m.input.preSplitDetail.gen = 41
@@ -1485,26 +1520,23 @@ func TestSplit_SearchRetargetMutationRefetchesSavedDetail(t *testing.T) {
 	if mutationCmd == nil {
 		t.Fatal("snapshot-only mutation returned no refresh commands")
 	}
-	batch, ok := mutationCmd().(tea.BatchMsg)
-	if !ok || len(batch) != 2 {
-		t.Fatalf("mutation refresh = %T len %d, want list debounce plus detail batch", batch, len(batch))
+	if msg := mutationCmd(); isDetailFetchMsg(msg) {
+		t.Fatalf("off-pane mutation dispatched a detail read: %T", msg)
+	} else if batch, ok := msg.(tea.BatchMsg); ok {
+		t.Fatalf("off-pane mutation dispatched unexpected batch of %d", len(batch))
 	}
 	if !m.pendingRefetch {
 		t.Fatal("snapshot-only mutation did not schedule list refetch")
 	}
 
-	closed := Issue{
-		ProjectID: 7,
-		UID:       "01TEST-aaa1",
-		ShortID:   "aaa1",
-		Title:     "other row",
-		Status:    "closed",
-	}
-	m, _ = stepModel(m, detailFetchedMsg{gen: 41, issue: &closed})
 	m, _ = stepModel(m, tea.KeyPressMsg{Code: tea.KeyEsc})
 	m, cancelCmd := stepModel(m, tea.KeyPressMsg{Code: tea.KeyEsc})
 	if cancelCmd == nil {
 		t.Fatal("snapshot cancel returned no freshness refetch")
+	}
+	m = runInboxRestoreCmd(m, cancelCmd)
+	if api.issueCalls != 1 || api.lastIssueRef != "aaa1" {
+		t.Fatalf("restoration detail reads = %d calls for %q, want one call for aaa1", api.issueCalls, api.lastIssueRef)
 	}
 	if m.detail.issue == nil || m.detail.issue.UID != "01TEST-aaa1" || m.detail.issue.Status != "closed" {
 		t.Fatalf("restored detail = %+v, want refreshed closed aaa1", m.detail.issue)
@@ -1583,11 +1615,11 @@ func TestSplit_SearchCancelRejectsOlderSameGenerationFetchResults(t *testing.T) 
 		t.Errorf("restored issue = %+v, want newer response", m.detail.issue)
 	}
 	if len(m.detail.comments) != 1 || m.detail.comments[0].Body != "newer comment response" {
-		t.Errorf("restored comments = %+v, want newer response", m.detail.comments)
+		t.Errorf("restored comments=%+v, want newer response", m.detail.comments)
 	}
 }
 
-func TestSplit_SearchSnapshotRejectsOlderFetchAfterLiveRetarget(t *testing.T) {
+func TestSplit_SearchSnapshotRejectsAllDepartedFetches(t *testing.T) {
 	m, cleanup := splitTestSetup(t)
 	defer cleanup()
 	m.list.issues = []Issue{
@@ -1626,8 +1658,8 @@ func TestSplit_SearchSnapshotRejectsOlderFetchAfterLiveRetarget(t *testing.T) {
 	m, _ = stepModel(m, newIssueCmd())
 	m, _ = stepModel(m, newCommentsCmd())
 	if m.input.preSplitDetail == nil || m.input.preSplitDetail.issue == nil ||
-		m.input.preSplitDetail.issue.Title != "newer issue response" {
-		t.Fatalf("newer snapshot-only responses did not update saved detail: %+v", m.input.preSplitDetail)
+		m.input.preSplitDetail.issue.Title != "initial detail" {
+		t.Fatalf("departed responses changed saved detail: %+v", m.input.preSplitDetail)
 	}
 	m, _ = stepModel(m, oldIssueCmd())
 	m, _ = stepModel(m, oldCommentsCmd())
@@ -1637,11 +1669,11 @@ func TestSplit_SearchSnapshotRejectsOlderFetchAfterLiveRetarget(t *testing.T) {
 	if cancelCmd == nil {
 		t.Fatal("snapshot cancel returned no freshness refetch")
 	}
-	if m.detail.issue == nil || m.detail.issue.Title != "newer issue response" {
-		t.Errorf("restored issue = %+v, want newer response", m.detail.issue)
+	if m.detail.issue == nil || m.detail.issue.Title != "initial detail" {
+		t.Errorf("restored issue = %+v, want pre-search snapshot awaiting fresh reads", m.detail.issue)
 	}
-	if len(m.detail.comments) != 1 || m.detail.comments[0].Body != "newer comment response" {
-		t.Errorf("restored comments = %+v, want newer response", m.detail.comments)
+	if len(m.detail.comments) != 0 {
+		t.Errorf("departed comments entered restored snapshot: %+v", m.detail.comments)
 	}
 }
 
@@ -1652,7 +1684,7 @@ func stackedSearchTransitionFixture(t *testing.T) (Model, func()) {
 	applyDefaultColorMode()
 
 	m := initialModel(Options{})
-	m.api = &Client{}
+	m.api = NewClient("http://daemon.example", nil)
 	m.scope = scope{projectID: 7, projectName: "example-project"}
 	m.list.loading = false
 	m.list.issues = []Issue{
@@ -1741,7 +1773,7 @@ func TestStacked_SearchResizeIntoSplitRetargetsInheritedDetail(t *testing.T) {
 	defer applyDefaultColorMode()
 
 	m := initialModel(Options{})
-	m.api = &Client{}
+	m.api = NewClient("http://daemon.example", nil)
 	m.scope = scope{projectID: 7, projectName: "example-project"}
 	m.list.loading = false
 	m.list.issues = []Issue{
@@ -1846,7 +1878,7 @@ func TestSplit_InitialFetchBootstrapsDetailPane(t *testing.T) {
 	applyDefaultColorMode()
 	defer applyDefaultColorMode()
 	m := initialModel(Options{})
-	m.api = &Client{}
+	m.api = NewClient("http://daemon.example", nil)
 	m.scope = scope{projectID: 7, projectName: "kata"}
 	m, _ = updateModel(m, tea.WindowSizeMsg{Width: 160, Height: 40})
 	if m.layout != splitlayout.Split {
@@ -1884,7 +1916,7 @@ func TestSplit_StackedToSplitResizeBootstrapsDetailPane(t *testing.T) {
 	applyDefaultColorMode()
 	defer applyDefaultColorMode()
 	m := initialModel(Options{})
-	m.api = &Client{}
+	m.api = NewClient("http://daemon.example", nil)
 	m.scope = scope{projectID: 7, projectName: "kata"}
 	// Boot stacked, then deliver the list payload while still stacked.
 	m, _ = updateModel(m, tea.WindowSizeMsg{Width: 100, Height: 40})
@@ -1927,7 +1959,7 @@ func TestSplit_InitialFetchSkipsBootstrapInStacked(t *testing.T) {
 	applyDefaultColorMode()
 	defer applyDefaultColorMode()
 	m := initialModel(Options{})
-	m.api = &Client{}
+	m.api = NewClient("http://daemon.example", nil)
 	m.scope = scope{projectID: 7, projectName: "kata"}
 	m, _ = updateModel(m, tea.WindowSizeMsg{Width: 100, Height: 40})
 	if m.layout != splitlayout.Stacked {
@@ -2369,5 +2401,44 @@ func TestSplit_CursorFollow_RetargetsOnSameShortIDDifferentProject(t *testing.T)
 	if m.nextDetailFollowGen <= startGen {
 		t.Errorf("nextDetailFollowGen did not advance; debounce tick not scheduled "+
 			"(gen=%d, start=%d)", m.nextDetailFollowGen, startGen)
+	}
+}
+
+func TestSearchRenderedRowsMatchPagingAndClicks(t *testing.T) {
+	defer snapshotInit(t)()
+	for _, size := range [][2]int{{80, 1}, {80, 2}, {80, 3}, {80, 4}, {80, 9}, {160, 40}} {
+		m := resizeModel(newTestModel(), size[0], size[1])
+		m.authCapabilitiesRequired, m.authCapabilitiesReady = true, true
+		m.activeAuth = AuthInfo{Kind: "none"}
+		m.opts.Mouse = true
+		m.list.issues = makeTestIssues(60)
+		m = m.applyListViewportCache()
+		lines := strings.Split(stripANSI(m.viewContent()), "\n")
+		if len(lines) > size[1] {
+			t.Fatalf("%v: frame has %d rows", size, len(lines))
+		}
+		count := 0
+		for y, line := range lines {
+			if m.layout == splitlayout.Split {
+				line = ansi.Truncate(line, splitConfig.ListWidth(m.width), "")
+			}
+			for i, issue := range m.list.issues {
+				ref := fmt.Sprintf("r%03d", i+1)
+				if !strings.Contains(line, ref) {
+					continue
+				}
+				clicked, _ := updateModel(m, mouseLeftClick(4, y))
+				if clicked.list.selectedUID != issue.UID {
+					t.Errorf("%v row %d shows %s but selected %s", size, y, ref, clicked.list.selectedUID)
+				}
+				count++
+			}
+		}
+		if m.list.pageRows != count {
+			t.Errorf("%v: page rows=%d rendered=%d", size, m.list.pageRows, count)
+		}
+		if size[0] == 80 && count != max(0, size[1]-3) {
+			t.Errorf("%v: compact rows=%d", size, count)
+		}
 	}
 }

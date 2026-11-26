@@ -19,7 +19,7 @@ func TestValidateCloseInput_DoneRequiresImplementationEvidence(t *testing.T) {
 		"Fixed the bug and ran tests on Safari and Chrome.", nil)
 	assert.Error(t, err)
 	assert.Contains(t, err.Error(), "evidence required")
-	assert.Contains(t, err.Error(), `kata label add <ref> needs-review --comment "<what remains>"`)
+	assert.Contains(t, err.Error(), "update work.attention and work.attention_msg, and add the needs-review label")
 	assert.NotContains(t, err.Error(), "edit <ref> --label")
 }
 
@@ -125,7 +125,7 @@ func TestValidateCloseInput_MessageTrivialDenied(t *testing.T) {
 		[]api.Evidence{{Type: api.EvidenceCommit, SHA: "abc1234"}})
 	assert.Error(t, err)
 	assert.Contains(t, err.Error(), "trivial")
-	assert.Contains(t, err.Error(), `kata label add <ref> needs-review --comment "<what remains>"`)
+	assert.Contains(t, err.Error(), "update work.attention and work.attention_msg, and add the needs-review label")
 	assert.NotContains(t, err.Error(), "edit <ref> --label")
 }
 
@@ -241,4 +241,20 @@ func TestValidateCloseInput_SupersededByWithEmptyRefRejected(t *testing.T) {
 	assert.Error(t, err)
 	assert.Contains(t, err.Error(), "superseded-by")
 	assert.Contains(t, err.Error(), "issue_ref")
+}
+
+func TestValidateCloseAttachmentEvidence(t *testing.T) {
+	const message = "Delivered the requested report and checked its final contents carefully."
+	evidence := api.Evidence{Type: api.EvidenceAttachment, AttachmentID: "01K7E222222222222222222222"}
+	assert.NoError(t, ValidateCloseInput("done", message, []api.Evidence{evidence}))
+	for _, reason := range []string{"wontfix", "duplicate", "superseded", "audit-no-change"} {
+		assert.Error(t, ValidateCloseInput(reason, message, []api.Evidence{evidence}), reason)
+	}
+	for _, id := range []string{"", "  "} {
+		evidence.AttachmentID = id
+		assert.Error(t, ValidateCloseInput("done", message, []api.Evidence{evidence}))
+	}
+	evidence.AttachmentID = "01K7E222222222222222222222"
+	evidence.SHA = "abc1234"
+	assert.Error(t, ValidateCloseInput("done", message, []api.Evidence{evidence}), "attachment evidence carries only attachment_id")
 }

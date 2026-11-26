@@ -15,7 +15,7 @@ import (
 // includes public authority pins needed to restore retained federation bindings.
 func RunArchivedFederationPinExport(t *testing.T, store db.Storage) {
 	t.Helper()
-	ctx := context.Background()
+	ctx := t.Context()
 	project, err := store.CreateProject(ctx, "spoke-project")
 	require.NoError(t, err)
 	_, err = store.UpsertFederationBinding(ctx, db.FederationBinding{
@@ -51,7 +51,7 @@ func RunArchivedFederationPinExport(t *testing.T, store db.Storage) {
 // selected-issue history continue to omit events that cannot be projected.
 func RunEventReferenceProjectScope(t *testing.T, store db.Storage) {
 	t.Helper()
-	ctx := context.Background()
+	ctx := t.Context()
 	visibleProject, err := store.CreateProject(ctx, "spoke-project")
 	require.NoError(t, err)
 	hiddenProject, err := store.CreateProject(ctx, "hub-project")
@@ -88,9 +88,9 @@ func RunEventReferenceProjectScope(t *testing.T, store db.Storage) {
 
 	hiddenSnapshot := newRemoteEvent(t, visibleProject, &createdWithHiddenLink.UID,
 		"issue.snapshot", "member", store.InstanceUID(), 700,
-		jsontext.Value(`{"uid":"`+createdWithHiddenLink.UID+`","short_id":"`+
+		IssueDocument(t, createdWithHiddenLink.UID, jsontext.Value(`{"uid":"`+createdWithHiddenLink.UID+`","short_id":"`+
 			createdWithHiddenLink.ShortID+`","title":"Linked task","links":[{"type":"related","to_issue_uid":"`+
-			hiddenPeer.UID+`","to_short_id":"`+hiddenPeer.ShortID+`"}]}`))
+			hiddenPeer.UID+`","to_short_id":"`+hiddenPeer.ShortID+`"}]}`)))
 	_, err = store.InsertRemoteEvent(ctx, visibleProject.ID, hiddenSnapshot)
 	require.NoError(t, err)
 	hiddenSnapshotRows, err := store.EventsByUIDs(ctx, visibleProject.ID, []string{hiddenSnapshot.EventUID})
@@ -98,9 +98,9 @@ func RunEventReferenceProjectScope(t *testing.T, store db.Storage) {
 	require.Len(t, hiddenSnapshotRows, 1)
 	visibleSnapshot := newRemoteEvent(t, visibleProject, &createdWithVisibleLink.UID,
 		"issue.snapshot", "member", store.InstanceUID(), 701,
-		jsontext.Value(`{"uid":"`+createdWithVisibleLink.UID+`","short_id":"`+
+		IssueDocument(t, createdWithVisibleLink.UID, jsontext.Value(`{"uid":"`+createdWithVisibleLink.UID+`","short_id":"`+
 			createdWithVisibleLink.ShortID+`","title":"Visible linked task","links":[{"type":"related","to_issue_uid":"`+
-			visiblePeer.UID+`","to_short_id":"`+visiblePeer.ShortID+`"}]}`))
+			visiblePeer.UID+`","to_short_id":"`+visiblePeer.ShortID+`"}]}`)))
 	_, err = store.InsertRemoteEvent(ctx, visibleProject.ID, visibleSnapshot)
 	require.NoError(t, err)
 
@@ -305,7 +305,7 @@ func assertVisibleEventUIDs(t *testing.T, events []db.Event, hiddenUIDs, visible
 // no issue and registers nothing.
 func RunEventReleaseExposure(t *testing.T, store db.Storage) {
 	t.Helper()
-	ctx := context.Background()
+	ctx := t.Context()
 	visibleProject, err := store.CreateProject(ctx, "spoke-project")
 	require.NoError(t, err)
 	hiddenProject, err := store.CreateProject(ctx, "hub-project")
@@ -332,8 +332,8 @@ func RunEventReleaseExposure(t *testing.T, store db.Storage) {
 	})
 	require.NoError(t, err)
 	snapshot := newRemoteEvent(t, visibleProject, &relayed.UID, "issue.snapshot", "member",
-		store.InstanceUID(), 801, jsontext.Value(`{"uid":"`+relayed.UID+`","short_id":"`+
-			relayed.ShortID+`","title":"Relayed subject"}`))
+		store.InstanceUID(), 801, IssueDocument(t, relayed.UID, jsontext.Value(`{"uid":"`+relayed.UID+`","short_id":"`+
+			relayed.ShortID+`","title":"Relayed subject"}`)))
 	_, err = store.InsertRemoteEvent(ctx, visibleProject.ID, snapshot)
 	require.NoError(t, err)
 	departed, _, err := store.CreateIssue(ctx, db.CreateIssueParams{
@@ -384,7 +384,7 @@ func RunEventReleaseExposure(t *testing.T, store db.Storage) {
 func RunUIDOnlyEventSubjectOutOfReach(t *testing.T, store db.Storage, backend Backend) {
 	t.Helper()
 	require.NotNil(t, backend.DetachEventIssueID, "backend must detach event issue IDs")
-	ctx := context.Background()
+	ctx := t.Context()
 	source, err := store.CreateProject(ctx, "spoke-project")
 	require.NoError(t, err)
 	target, err := store.CreateProject(ctx, "example-workspace")

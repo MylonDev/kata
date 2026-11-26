@@ -15,6 +15,7 @@ import (
 	"go.kenn.io/kata/internal/daemon"
 	"go.kenn.io/kata/internal/db"
 	"go.kenn.io/kata/internal/federationsigning"
+	"go.kenn.io/kata/internal/federationsigning/signingpolicy"
 )
 
 type revokeFederationProjectAccessOnRead struct {
@@ -58,7 +59,7 @@ func TestFederationPollDiscardsEventsReadAfterProjectMembershipRevocation(t *tes
 // restricted project's events, since the poll is a read and not a mutation.
 func runFederationPollRevocation(t *testing.T, afterRead bool) {
 	t.Setenv("TEST_FEDERATION_PROJECT_ACCESS_KEY", strings.Repeat("k", 64))
-	source := federationsigning.Source{KeyID: "key-a", KeyEnv: "TEST_FEDERATION_PROJECT_ACCESS_KEY"}
+	source := signingpolicy.Source{KeyID: "key-a", KeyEnv: "TEST_FEDERATION_PROJECT_ACCESS_KEY"}
 	projectAccessBackends(t, func(t *testing.T, store db.Storage) {
 		ctx := t.Context()
 		project, err := store.CreateProject(ctx, "spoke-project")
@@ -88,11 +89,11 @@ func runFederationPollRevocation(t *testing.T, afterRead bool) {
 		var revoked bool
 		raceStore := &revokeFederationProjectAccessOnRead{Storage: store}
 		revoke := func() error {
-			_, err := store.SetTeamMembership(context.Background(), team.UID, "example-actor", false, "admin")
+			_, err := store.SetTeamMembership(t.Context(), team.UID, "example-actor", false, "admin")
 			if err != nil {
 				return err
 			}
-			_, _, err = store.CreateIssue(context.Background(), db.CreateIssueParams{
+			_, _, err = store.CreateIssue(t.Context(), db.CreateIssueParams{
 				ProjectID: project.ID,
 				Title:     canary,
 				Author:    "admin",
@@ -112,7 +113,7 @@ func runFederationPollRevocation(t *testing.T, afterRead bool) {
 		synctest.Test(t, func(t *testing.T) {
 			state := filepath.Join(t.TempDir(), "replay.state")
 			require.NoError(t, federationsigning.InitializeReplayState(state))
-			verifier, err := federationsigning.NewVerifier("https://hub.example", []federationsigning.Key{
+			verifier, err := federationsigning.NewVerifier("https://hub.example", []signingpolicy.Key{
 				{Source: source, EnrollmentID: enrollment.Enrollment.ID},
 			}, state)
 			require.NoError(t, err)
@@ -124,7 +125,7 @@ func runFederationPollRevocation(t *testing.T, afterRead bool) {
 			ingress, err := server.HandlerFor(daemon.ListenerPolicy{Kind: daemon.ListenerFederation})
 			require.NoError(t, err)
 
-			request := httptest.NewRequest(http.MethodGet,
+			request := httptest.NewRequestWithContext(t.Context(), http.MethodGet,
 				"https://hub.example"+projectPath(project.ID)+"/federation/events?after_id=0&limit=10", nil)
 			request.Header.Set("Authorization", "Bearer "+enrollment.Token)
 			require.NoError(t, federationsigning.Sign(request, source))

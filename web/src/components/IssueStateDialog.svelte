@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { Button } from '@kenn-io/kit-ui'
+  import { Button, Card, RadioGroup } from '@kenn-io/kit-ui'
   import CheckIcon from '@lucide/svelte/icons/check'
   import RotateCcwIcon from '@lucide/svelte/icons/rotate-ccw'
   import type { KataTaskCloseRequest, KataTaskDetail } from '../lib/kata/types'
@@ -7,11 +7,12 @@
 
   interface Props {
     issue: KataTaskDetail
+    disabled?: boolean | undefined
     onCloseIssue: (request: KataTaskCloseRequest) => boolean | Promise<boolean>
     onReopenIssue: () => void | Promise<void>
   }
 
-  let { issue, onCloseIssue, onReopenIssue }: Props = $props()
+  let { issue, disabled = false, onCloseIssue, onReopenIssue }: Props = $props()
 
   type CloseReason = 'done' | 'wontfix' | 'duplicate' | 'superseded'
   type DoneEvidence = 'test' | 'commit' | 'pr' | 'reviewed-paths' | 'external'
@@ -26,6 +27,24 @@
     { value: 'duplicate', label: 'Duplicate', description: 'Tracked elsewhere.' },
     { value: 'superseded', label: 'Superseded', description: 'Replaced by another task.' },
   ]
+  const closeReasonOptions = closeReasons.map((reason) => ({
+    value: reason.value,
+    label: `${reason.label}. ${reason.description}`,
+  }))
+
+  const defaultWontDoMessage =
+    'Removed from active work through the web issue detail because this task is no longer intended to be completed.'
+
+  function chooseCloseReason(value: string | undefined): void {
+    if (
+      value === 'done' ||
+      value === 'wontfix' ||
+      value === 'duplicate' ||
+      value === 'superseded'
+    ) {
+      completeReason = value
+    }
+  }
 
   let completeOpen = $state(false)
   let completeReason = $state<CloseReason>('done')
@@ -36,6 +55,16 @@
   let pending = $state(false)
   let completeMessageInput: HTMLTextAreaElement | null = $state(null)
   let trackedUID = $state<string | null>(null)
+  const blockedPreview = $derived(
+    issue.links.filter(
+      (link) =>
+        link.type === 'blocks' && link.from.uid === issue.issue.uid && link.to.status === 'open',
+    ).length,
+  )
+
+  function openTasks(count: number): string {
+    return `${count} open ${count === 1 ? 'task' : 'tasks'}`
+  }
 
   $effect(() => {
     if (issue.issue.uid === trackedUID) return
@@ -50,6 +79,7 @@
   })
 
   function openCompleteDialog(): void {
+    if (disabled || pending) return
     completeReason = 'done'
     completeMessage = ''
     evidenceType = 'test'
@@ -88,8 +118,15 @@
     return 40
   }
 
+  function messageHint(): string {
+    const minimum = `at least ${messageMinimum()} characters`
+    return completeReason === 'wontfix' ? `optional; ${minimum} if written` : minimum
+  }
+
   function canComplete(): boolean {
-    if (completeMessage.trim().length < messageMinimum()) return false
+    const length = completeMessage.trim().length
+    if (completeReason === 'wontfix') return length === 0 || length >= messageMinimum()
+    if (length < messageMinimum()) return false
     if (completeReason === 'done') return evidenceValue.trim().length > 0
     if (completeReason === 'duplicate' || completeReason === 'superseded') {
       return targetIssue.trim().length > 0
@@ -131,7 +168,7 @@
                 : { type: 'test', command: value }
       return { reason: completeReason, message, evidence: [evidence] }
     }
-    return { reason: completeReason, message, evidence: [] }
+    return { reason: completeReason, message: message || defaultWontDoMessage, evidence: [] }
   }
 
   async function reopenIssue(): Promise<void> {
@@ -142,6 +179,12 @@
     } finally {
       pending = false
     }
+  }
+
+  export function activate(): void {
+    if (disabled) return
+    if (issue.issue.status === 'closed') void reopenIssue()
+    else openCompleteDialog()
   }
 
   function handleCompleteKeydown(event: KeyboardEvent): void {
@@ -157,7 +200,7 @@
     class="detail-action"
     size="sm"
     label="Reopen"
-    disabled={pending}
+    disabled={pending || disabled}
     onclick={() => void reopenIssue()}
   >
     <RotateCcwIcon size={13} strokeWidth={1.9} />
@@ -168,8 +211,8 @@
     size="sm"
     tone="info"
     surface="solid"
-    label="Complete"
-    disabled={pending}
+    label="Complete…"
+    disabled={pending || disabled}
     onclick={openCompleteDialog}
   >
     <CheckIcon size={13} strokeWidth={1.9} />
@@ -183,23 +226,14 @@
       <p class="complete-task-id">{issue.issue.qualified_id}</p>
     </div>
 
-    <fieldset class="complete-reasons" disabled={pending}>
-      <legend>Reason</legend>
-      {#each closeReasons as reason (reason.value)}
-        <label class="complete-reason">
-          <input
-            type="radio"
-            name="complete-reason"
-            value={reason.value}
-            bind:group={completeReason}
-          />
-          <span>
-            <strong>{reason.label}</strong>
-            <small>{reason.description}</small>
-          </span>
-        </label>
-      {/each}
-    </fieldset>
+    <RadioGroup
+      legend="Reason"
+      name="complete-reason"
+      disabled={pending}
+      value={completeReason}
+      onchange={chooseCloseReason}
+      options={closeReasonOptions}
+    />
 
     {#if completeReason === 'done'}
       <div class="complete-evidence">
@@ -240,7 +274,7 @@
     {/if}
 
     <label class="complete-message">
-      <span>Completion note <small>(at least {messageMinimum()} characters, markdown)</small></span>
+      <span>Completion note <small>({messageHint()}, markdown)</small></span>
       <textarea
         bind:this={completeMessageInput}
         rows="4"
@@ -249,6 +283,13 @@
         disabled={pending}
       ></textarea>
     </label>
+    <Card level="inset" padding="sm">
+      <div>Comments and links stay.</div>
+      {#if blockedPreview}<div>
+          {openTasks(blockedPreview)}
+          {blockedPreview === 1 ? 'loses' : 'lose'} this blocker.
+        </div>{/if}
+    </Card>
   </div>
 
   {#snippet footer()}
@@ -300,15 +341,6 @@
     font-size: var(--font-size-xs);
   }
 
-  .complete-reasons {
-    display: grid;
-    gap: 8px;
-    margin: 0;
-    padding: 0;
-    border: 0;
-  }
-
-  .complete-reasons legend,
   .complete-message > span,
   .complete-field > span,
   .complete-evidence label > span {
@@ -325,44 +357,11 @@
     text-transform: none;
   }
 
-  .complete-reason {
-    display: flex;
-    align-items: flex-start;
-    gap: 8px;
-    min-height: 38px;
-    border: 1px solid var(--border-default);
-    border-radius: 6px;
-    background: var(--bg-primary);
-    padding: 8px 10px;
-    color: var(--text-primary);
-    cursor: pointer;
-  }
-
-  .complete-reason:has(input:checked) {
-    border-color: var(--accent-blue);
-    background: color-mix(in srgb, var(--accent-blue) 9%, var(--bg-primary));
-  }
-
-  .complete-reason input {
-    margin-top: 2px;
-  }
-
-  .complete-reason span,
   .complete-message,
   .complete-field,
   .complete-evidence label {
     display: grid;
     gap: 2px;
-  }
-
-  .complete-reason strong {
-    font-size: var(--font-size-sm);
-    font-weight: 650;
-  }
-
-  .complete-reason small {
-    color: var(--text-muted);
-    font-size: var(--font-size-xs);
   }
 
   .complete-message textarea {

@@ -1,6 +1,7 @@
 import type { SessionCredentials } from '../auth/session'
 import { loadSessionCredentials } from '../auth/session'
 import { applicationRequest, applicationURL } from '../applicationBase'
+import { retryTransientRead } from './retry'
 
 type CredentialReader = () => SessionCredentials | undefined
 type AuthenticationRequiredHandler = () => boolean
@@ -49,19 +50,52 @@ export function setGeneratedFetch(fetcher: typeof fetch): void {
   generatedFetch = fetcher
 }
 
+async function readRawResponseBody(response: Response): Promise<string | Blob | undefined> {
+  const contentType = response.headers.get('Content-Type')
+  if (contentType && !contentType.includes('json') && !contentType.startsWith('text/')) {
+    return response.blob()
+  }
+  const text = await response.text()
+  return text || undefined
+}
+
 export async function orvalFetch<T>(
   url: string,
-  options: RequestInit,
+  options: RequestInit & { onResponse?: (response: Response) => void } & (
+      | { retry: true; signal: AbortSignal }
+      | { retry?: false }
+    ),
   fetcher: typeof fetch = generatedFetch,
 ): Promise<T> {
-  const response = await fetcher(applicationURL(url), options)
-  const text = await response.text()
-  const data = response.headers.get('Content-Type')?.includes('json') ? JSON.parse(text) : text
+  const { retry, onResponse, ...requestOptions } = options
+  const read = () => fetcher(applicationURL(url), requestOptions)
+  const result = retry
+    ? await retryTransientRead(read, options.signal, readRawResponseBody)
+    : { response: await read() }
+  const response = result.response
+  onResponse?.(response)
+  const body = 'body' in result ? result.body : await readRawResponseBody(response)
+  const data =
+    typeof body === 'string' && response.headers.get('Content-Type')?.includes('json')
+      ? JSON.parse(body)
+      : body
   return {
-    data: text ? data : undefined,
+    data,
     status: response.status,
     headers: response.headers,
   } as T
+}
+
+// Uses the active daemon transport, tab credentials, and authentication rejection path.
+export async function fetchAttachmentBlob(url: string): Promise<Blob> {
+  const response = await generatedFetch(applicationURL(url), { method: 'GET' })
+  if (!response.ok) {
+    const body = (await response.json().catch(() => undefined)) as
+      | { error?: { code?: string } }
+      | undefined
+    throw new Error(body?.error?.code ?? 'docbank_unreachable')
+  }
+  return response.blob()
 }
 
 const mutationMethods = new Set(['POST', 'PUT', 'PATCH', 'DELETE'])

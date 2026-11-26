@@ -16,7 +16,6 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
-	"sync"
 	"syscall"
 	"testing"
 	"time"
@@ -105,7 +104,7 @@ func newFederationStressFixture(t federationStressTB, spokeCount int) *federatio
 	t.Helper()
 	require.Positive(t, spokeCount)
 
-	bin := buildFederationStressKataBinary(t)
+	bin := buildKataBinary(t)
 	fx := &federationStressFixture{
 		bin:    bin,
 		hub:    startFederationStressHub(t, bin),
@@ -532,7 +531,7 @@ func (fx *federationStressFixture) drawLiveClaim(
 	label string,
 ) (federationStressLiveClaim, bool) {
 	t.Helper()
-	rows, err := node.db.QueryContext(context.Background(), `
+	rows, err := node.db.QueryContext(t.Context(), `
 		SELECT i.short_id, c.holder
 		  FROM issue_claims c
 		  JOIN issues i ON i.uid = c.issue_uid
@@ -696,7 +695,8 @@ func startFederationStressTCPDaemon(
 	addr string,
 ) *exec.Cmd {
 	t.Helper()
-	cmd := exec.Command(bin, "daemon", "start", "--foreground", "--listen", addr) //nolint:gosec // test-built binary and loopback address
+	// t.Cleanup owns this process; t.Context() would kill it before that runs.
+	cmd := exec.CommandContext(context.WithoutCancel(t.Context()), bin, "daemon", "start", "--foreground", "--listen", addr) //nolint:gosec // test-built binary and loopback address
 	cmd.Env = append(dirs.env(), federationStressPullIntervalEnv())
 	cmd.Dir = dirs.repoDir
 	cmd.Stdout = io.Discard
@@ -735,7 +735,8 @@ func startFederationStressSpoke(t federationStressTB, bin string, index int) *fe
 
 func startFederationStressUnixDaemon(t federationStressTB, bin string, dirs e2eDirs, stderr *safeBuffer) *exec.Cmd {
 	t.Helper()
-	cmd := exec.Command(bin, "daemon", "start", "--foreground") //nolint:gosec // test-built binary
+	// t.Cleanup owns this process; t.Context() would kill it before that runs.
+	cmd := exec.CommandContext(context.WithoutCancel(t.Context()), bin, "daemon", "start", "--foreground") //nolint:gosec // test-built binary
 	cmd.Env = append(dirs.env(), federationStressPullIntervalEnv())
 	cmd.Dir = dirs.repoDir
 	cmd.Stdout = io.Discard
@@ -753,7 +754,7 @@ func startFederationStressUnixDaemon(t federationStressTB, bin string, dirs e2eD
 
 func assertNoDuplicateLiveClaimsOnNode(t federationStressTB, node *federationStressNode) {
 	t.Helper()
-	rows, err := node.db.QueryContext(context.Background(), `
+	rows, err := node.db.QueryContext(t.Context(), `
 		SELECT issue_uid, COUNT(*)
 		  FROM issue_claims
 		 WHERE released_at IS NULL
@@ -769,35 +770,6 @@ func assertNoDuplicateLiveClaimsOnNode(t federationStressTB, node *federationStr
 	}
 	require.NoError(t, rows.Err())
 }
-
-func buildFederationStressKataBinary(t federationStressTB) string {
-	t.Helper()
-	federationStressBuildOnce.Do(func() {
-		dir, err := os.MkdirTemp("", "kata-federation-stress-bin-")
-		if err != nil {
-			federationStressBuildErr = err
-			return
-		}
-		bin := filepath.Join(dir, "kata")
-		build := exec.Command("go", "build", "-tags", "kit_posthog_disabled", "-o", bin, "go.kenn.io/kata/cmd/kata") //nolint:gosec // fixed args, test-only
-		var stderr bytes.Buffer
-		build.Stderr = &stderr
-		if err := build.Run(); err != nil {
-			federationStressBuildErr = fmt.Errorf("go build kata: %w: %s", err, stderr.String())
-			return
-		}
-		federationStressBuildBin = bin
-	})
-	require.NoError(t, federationStressBuildErr)
-	require.NotEmpty(t, federationStressBuildBin)
-	return federationStressBuildBin
-}
-
-var (
-	federationStressBuildOnce sync.Once
-	federationStressBuildBin  string
-	federationStressBuildErr  error
-)
 
 func federationStressPullIntervalEnv() string {
 	return "KATA_FEDERATION_PULL_INTERVAL_MS=" + strconv.FormatInt(federationStressPullInterval.Milliseconds(), 10)
@@ -856,7 +828,9 @@ func stressConnectDaemon(t federationStressTB, d e2eDirs, daemonStderr *safeBuff
 
 func stressDecodeGET(t federationStressTB, client *http.Client, url string, out any) {
 	t.Helper()
-	resp, err := client.Get(url) //nolint:gosec,noctx // test loopback
+	req, err := http.NewRequestWithContext(t.Context(), http.MethodGet, url, nil)
+	require.NoError(t, err)
+	resp, err := client.Do(req) //nolint:gosec // test loopback
 	require.NoError(t, err)
 	defer func() { _ = resp.Body.Close() }()
 	require.Equal(t, http.StatusOK, resp.StatusCode)
@@ -931,7 +905,7 @@ func stressDecodeMutationIssue(t federationStressTB, body []byte) createdIssue {
 
 func federationStressFreeTCPPort(t federationStressTB) int {
 	t.Helper()
-	l, err := net.Listen("tcp", "127.0.0.1:0")
+	l, err := new(net.ListenConfig).Listen(t.Context(), "tcp", "127.0.0.1:0")
 	require.NoError(t, err)
 	port := l.Addr().(*net.TCPAddr).Port
 	require.NoError(t, l.Close())
@@ -941,9 +915,11 @@ func federationStressFreeTCPPort(t federationStressTB) int {
 func stressWaitForPing(t federationStressTB, base string, timeout time.Duration) {
 	t.Helper()
 	deadline := time.Now().Add(timeout)
-	client := &http.Client{Timeout: 250 * time.Millisecond}
+	client := &http.Client{Timeout: time.Second}
 	for time.Now().Before(deadline) {
-		resp, err := client.Get(base + "/api/v1/ping") //nolint:noctx
+		req, err := http.NewRequestWithContext(t.Context(), http.MethodGet, base+"/api/v1/ping", nil)
+		require.NoError(t, err)
+		resp, err := client.Do(req)
 		if err == nil {
 			body, _ := io.ReadAll(resp.Body)
 			_ = resp.Body.Close()

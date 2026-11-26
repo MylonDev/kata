@@ -2,7 +2,6 @@ package main
 
 import (
 	"bytes"
-	"context"
 	"encoding/json/jsontext"
 	"encoding/json/v2"
 	"io"
@@ -46,10 +45,20 @@ func executeCronCLI(t *testing.T, base string, stdin io.Reader, args ...string) 
 	command.SetOut(&out)
 	command.SetErr(&diagnostic)
 	command.SetIn(stdin)
-	command.SetContext(contextWithBaseURL(context.Background(), base))
+	command.SetContext(contextWithBaseURL(t.Context(), base))
 	command.SetArgs(append([]string{"--project", "spoke-project", "--json", "cron"}, args...))
 	err := command.Execute()
 	return out.String(), diagnostic.String(), err
+}
+
+func TestCronCLIWorkflowMutationHelpOmitsHubFallback(t *testing.T) {
+	for _, operation := range []string{"create", "update", "delete", "restore"} {
+		t.Run(operation, func(t *testing.T) {
+			out, _, err := executeCronCLI(t, "http://daemon.example", nil, "workflow", operation, "--help")
+			require.NoError(t, err)
+			require.NotContains(t, out, "--daemon <hub-name>")
+		})
+	}
 }
 func cronCLIJob(_ *testing.T) api.PutCronJobBody {
 	return api.PutCronJobBody{Name: "Inspect", Definition: api.CronJobDefinition{Version: 1, Kind: "job", Enabled: false, Trigger: cron.Trigger{Kind: "manual"}, Action: cron.Action{Kind: "execute", Prompt: "Inspect the workspace"}, Issue: &cron.IssuePolicy{Kind: "per-run", Title: "Inspection"}, Overlap: "forbid", Catchup: "all", Options: api.JSONRawObject(`{"limit":9007199254740993}`)}}
@@ -219,6 +228,43 @@ func TestCronCLIStableCreateAfterAcceptedResponseLoss(t *testing.T) {
 	require.NoError(t, err)
 	require.NoError(t, json.Unmarshal([]byte(out), &readback))
 	require.NotNil(t, readback.Job.DeletedAt)
+}
+
+func TestCronCLIJobMutationWaitsForForwardingBudget(t *testing.T) {
+	t.Setenv("KATA_AUTHOR", "worker")
+	// Shrink the ordinary request budget so a short delay outlasts it.
+	t.Setenv("KATA_HTTP_TIMEOUT", "100ms")
+	var mutation atomic.Bool
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		if r.URL.Path == "/api/v1/projects" {
+			_, _ = io.WriteString(w, `{"projects":[{"id":7,"name":"spoke-project"}]}`)
+			return
+		}
+		if r.URL.Path == "/api/v1/projects/7" {
+			_, _ = io.WriteString(w, `{"project":{"id":7,"name":"spoke-project"}}`)
+			return
+		}
+		if r.Method == http.MethodPut && strings.Contains(r.URL.Path, "/cron/jobs/") {
+			mutation.Store(true)
+			timer := time.NewTimer(300 * time.Millisecond) //nolint:kennlint // deadlinetest: absence window; the fake holds the response past the 100ms KATA_HTTP_TIMEOUT, so only the long-running mutation client waits for it
+			defer timer.Stop()
+			select {
+			case <-timer.C:
+			case <-r.Context().Done():
+				return
+			}
+			_, _ = io.WriteString(w, `{"job":{"uid":"01J00000000000000000000001","definition_event_uid":"01J00000000000000000000002"}}`)
+			return
+		}
+		t.Errorf("unexpected cron CLI request %s %s", r.Method, r.URL.Path)
+	}))
+	t.Cleanup(server.Close)
+
+	file := cronCLIFile(t, cronCLIJob(t))
+	_, _, err := executeCronCLI(t, server.URL, nil, "job", "create", "--uid", strings.ToLower(cronCLIUID(t)), "--file", file)
+	require.NoError(t, err)
+	require.True(t, mutation.Load(), "job mutation must reach the daemon")
 }
 
 func TestCronCLICapabilitiesEmptyProject(t *testing.T) {
@@ -455,7 +501,7 @@ type cronCLIState struct {
 	maxEventID int64
 	jobs       []db.CronJob
 	workflows  []db.CronWorkflow
-	runs       []db.CronRun
+	runs       []db.CronRunView
 }
 
 func readCronCLIState(t *testing.T, store db.Storage, projectID int64) cronCLIState {
@@ -482,6 +528,11 @@ func TestCronCLIRequestValidationLeavesStateUnchanged(t *testing.T) {
 	require.NoError(t, err)
 	job, _, err := env.DB.PutCronJob(t.Context(), db.PutCronJob{ProjectID: project.ID, Name: "Review", Definition: cronCLIJob(t).Definition.Native(), Actor: "worker"})
 	require.NoError(t, err)
+	parent, _, err := env.DB.CreateIssue(t.Context(), db.CreateIssueParams{ProjectID: project.ID, Title: "Recurring review", Author: "worker"})
+	require.NoError(t, err)
+	impossible := cronCLIRecurringJob(t)
+	impossible.Definition.Trigger = cron.Trigger{Kind: "cron", Cron: "0 0 30 2 *"}
+	impossible.Definition.Issue.ParentUID = parent.UID
 	createWithEvent := cronCLIJob(t)
 	createWithEvent.ExpectedEventUID = job.DefinitionEventUID
 	observe := api.ObserveCronRunBody{JobUID: &job.UID, DefinitionEventUID: &job.DefinitionEventUID, Status: "running", Summary: cron.Summary{Version: 1}}
@@ -495,6 +546,12 @@ func TestCronCLIRequestValidationLeavesStateUnchanged(t *testing.T) {
 		body string
 		want string
 	}{
+		{
+			name: "schedule that never fires",
+			args: []string{"job", "create", "--file", "-"},
+			body: string(mustCronJSON(t, impossible)),
+			want: "never fires",
+		},
 		{
 			name: "create with expected event",
 			args: []string{"job", "create", "--file", "-"},

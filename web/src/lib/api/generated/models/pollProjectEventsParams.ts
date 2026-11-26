@@ -3,6 +3,18 @@
  */
 
 export type PollProjectEventsParams = {
+  /**
+   * Filter subject history by issue short ID, qualified ref, or UID.
+   */
+  issue?: string
   after_id?: number
   limit?: number
+  /**
+   * Include the effective native close event UID in issue history when available.
+   */
+  include_effective_close_event_uid?: boolean
+  /**
+   * Actor the caller acts as. A soft-deleted issue's history is readable when restore would accept this actor; an authenticated principal's own actor takes precedence. Used only with issue= on a soft-deleted issue; ignored otherwise.
+   */
+  actor?: string
 }

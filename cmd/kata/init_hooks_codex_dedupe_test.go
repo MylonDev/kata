@@ -28,13 +28,13 @@ func userCodexContractFixture(t *testing.T) string {
 func TestApplyCodexHooks_DeduplicatesUserContract(t *testing.T) {
 	dir := t.TempDir()
 	t.Setenv("CODEX_HOME", t.TempDir())
-	_, _, err := applyCodexHooks(dir)
+	_, _, err := applyCodexHooks(t.Context(), dir)
 	require.NoError(t, err)
 	userPath := userCodexContractFixture(t)
 	userBefore, err := os.ReadFile(userPath) //nolint:gosec // test-owned config under TempDir
 	require.NoError(t, err)
 
-	changed, notes, err := applyCodexHooks(dir)
+	changed, notes, err := applyCodexHooks(t.Context(), dir)
 	require.NoError(t, err)
 	assert.True(t, changed)
 	assert.Equal(t, []string{"removed workspace contract hook: " + userPath + " already injects it"}, notes)
@@ -61,7 +61,7 @@ func TestApplyCodexHooks_UserContractWithShortTimeoutKeepsWorkspaceDefault(t *te
 	userBefore, err := os.ReadFile(userPath) //nolint:gosec // test-owned config under TempDir
 	require.NoError(t, err)
 
-	changed, notes, err := applyCodexHooks(dir)
+	changed, notes, err := applyCodexHooks(t.Context(), dir)
 	require.NoError(t, err)
 	assert.True(t, changed)
 	assert.Empty(t, notes)
@@ -73,12 +73,12 @@ func TestApplyCodexHooks_UserContractWithShortTimeoutKeepsWorkspaceDefault(t *te
 
 func TestApplyCodexHooks_KeepsTrackedWorkspace(t *testing.T) {
 	for _, tc := range []struct {
-		name, data string
-		foreign    bool
+		name, data            string
+		foreign, legacyMarker bool
 	}{
-		{"legacy attention and contract", `{"hooks":{"SessionStart":[{"hooks":[{"type":"command","command":"kata attention-hook start","timeout":10}]},{"hooks":[{"command":"kata agent-contract-hook --source kata-agent-contract-hook","commandWindows":"kata agent-contract-hook --source kata-agent-contract-hook"}]}]}}`, false},
-		{"attention only", `{"hooks":{"SessionStart":[{"hooks":[{"type":"command","command":"kata attention-hook start","timeout":10}]}]}}`, false},
-		{"foreign only", ` { "hooks": { "SessionStart": [{"hooks":[{"command":"echo example"}]}] } } `, true},
+		{"legacy attention and contract", `{"hooks":{"SessionStart":[{"hooks":[{"type":"command","command":"kata attention-hook start","timeout":10}]},{"hooks":[{"command":"kata agent-contract-hook --source kata-agent-contract-hook","commandWindows":"kata agent-contract-hook --source kata-agent-contract-hook"}]}]}}`, false, true},
+		{"attention only", `{"hooks":{"SessionStart":[{"hooks":[{"type":"command","command":"kata attention-hook start","timeout":10}]}]}}`, false, false},
+		{"foreign only", ` { "hooks": { "SessionStart": [{"hooks":[{"command":"echo example"}]}] } } `, true, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			dir := t.TempDir()
@@ -87,12 +87,15 @@ func TestApplyCodexHooks_KeepsTrackedWorkspace(t *testing.T) {
 			writeCodexFixture(t, path, tc.data)
 			runGit(t, dir, "add", "--", ".codex/hooks.json")
 			userPath := userCodexContractFixture(t)
-			changed, notes, err := applyCodexHooks(dir)
+			changed, notes, err := applyCodexHooks(t.Context(), dir)
 			require.NoError(t, err)
 			assert.True(t, changed)
 			want := expectedCodexSessionStartGroups()
 			if tc.foreign {
 				want = append([]any{map[string]any{"hooks": []any{map[string]any{"command": "echo example"}}}}, want...)
+			}
+			if tc.legacyMarker {
+				want[1].(map[string]any)["hooks"] = []any{expectedCodexContractHandlerWithLegacyMarker()}
 			}
 			assert.Equal(t, want, readCodexHooks(t, dir)["hooks"].(map[string]any)["SessionStart"])
 			assert.Equal(t, []string{"kept workspace contract hook: .codex/hooks.json is tracked; " + userPath + " also injects it"}, notes)
@@ -110,7 +113,7 @@ func TestApplyCodexHooks_TrackedWorkspaceWarnsOnTomlHooks(t *testing.T) {
 	writeCodexFixture(t, tomlPath, "[hooks]\n")
 	userPath := userCodexContractFixture(t)
 
-	changed, notes, err := applyCodexHooks(dir)
+	changed, notes, err := applyCodexHooks(t.Context(), dir)
 	require.NoError(t, err)
 	assert.True(t, changed)
 	assert.Equal(t, expectedCodexSessionStartGroups(), readCodexHooks(t, dir)["hooks"].(map[string]any)["SessionStart"])
@@ -142,7 +145,7 @@ func TestApplyCodexHooks_UserContractDetection(t *testing.T) {
 				writeCodexFixture(t, path, tc.data)
 			}
 			dir := t.TempDir()
-			_, notes, err := applyCodexHooks(dir)
+			_, notes, err := applyCodexHooks(t.Context(), dir)
 			require.NoError(t, err)
 			assert.Empty(t, notes, "fresh workspace has no duplicate to remove")
 			groups := readCodexHooks(t, dir)["hooks"].(map[string]any)["SessionStart"].([]any)
@@ -166,7 +169,7 @@ func TestApplyCodexHooks_UserConfigError(t *testing.T) {
 			home := t.TempDir()
 			t.Setenv("CODEX_HOME", home)
 			writeCodexFixture(t, filepath.Join(home, "hooks.json"), data)
-			_, _, err := applyCodexHooks(dir)
+			_, _, err := applyCodexHooks(t.Context(), dir)
 			require.Error(t, err)
 			after, err := os.ReadFile(path) //nolint:gosec // test-owned config under TempDir
 			require.NoError(t, err)
@@ -183,7 +186,7 @@ func TestApplyCodexHooks_InstallsWorkspaceWithoutUserHome(t *testing.T) {
 		require.NoError(t, os.Unsetenv(key))
 	}
 
-	changed, notes, err := applyCodexHooks(dir)
+	changed, notes, err := applyCodexHooks(t.Context(), dir)
 	require.NoError(t, err)
 	assert.True(t, changed)
 	assert.Empty(t, notes)
@@ -198,7 +201,7 @@ func TestApplyCodexHooks_SameConfigIsNotDuplicate(t *testing.T) {
 		t.Run(kind, func(t *testing.T) {
 			dir := t.TempDir()
 			t.Setenv("CODEX_HOME", t.TempDir())
-			_, _, err := applyCodexHooks(dir)
+			_, _, err := applyCodexHooks(t.Context(), dir)
 			require.NoError(t, err)
 			workspacePath := filepath.Join(dir, ".codex", "hooks.json")
 			userHome := filepath.Join(dir, ".codex")
@@ -213,7 +216,7 @@ func TestApplyCodexHooks_SameConfigIsNotDuplicate(t *testing.T) {
 			t.Setenv("CODEX_HOME", userHome)
 			before, err := os.ReadFile(workspacePath) //nolint:gosec // test-owned config under TempDir
 			require.NoError(t, err)
-			_, notes, err := applyCodexHooks(dir)
+			_, notes, err := applyCodexHooks(t.Context(), dir)
 			require.NoError(t, err)
 			assert.Empty(t, notes)
 			after, err := os.ReadFile(workspacePath) //nolint:gosec // test-owned config under TempDir
@@ -228,7 +231,7 @@ func TestApplyCodexHooks_SelectedHomeOnly(t *testing.T) {
 	other := userCodexContractFixture(t)
 	t.Setenv("CODEX_HOME", t.TempDir())
 	dir := t.TempDir()
-	_, _, err := applyCodexHooks(dir)
+	_, _, err := applyCodexHooks(t.Context(), dir)
 	require.NoError(t, err)
 	assert.Len(t, readCodexHooks(t, dir)["hooks"].(map[string]any)["SessionStart"], 2)
 	var user map[string]any
@@ -256,10 +259,15 @@ func TestApplyCodexHooks_KeepsTrackedNestedAndLinkedWorkspace(t *testing.T) {
 				runGit(t, repo, "worktree", "add", "--quiet", "-b", "example-branch", dir)
 			}
 			userPath := userCodexContractFixture(t)
-			changed, notes, err := applyCodexHooks(dir)
+			changed, notes, err := applyCodexHooks(t.Context(), dir)
 			require.NoError(t, err)
 			assert.True(t, changed)
-			assert.Equal(t, expectedCodexSessionStartGroups(), readCodexHooks(t, dir)["hooks"].(map[string]any)["SessionStart"])
+			// The fixture starts with only the contract hook, so it stays first.
+			want := []any{
+				map[string]any{"matcher": codexContractSessionStartMatcher, "hooks": []any{expectedCodexContractHandlerWithLegacyMarker()}},
+				map[string]any{"matcher": codexSessionStartMatcher, "hooks": []any{expectedCodexHandler()}},
+			}
+			assert.Equal(t, want, readCodexHooks(t, dir)["hooks"].(map[string]any)["SessionStart"])
 			assert.Equal(t, []string{"kept workspace contract hook: .codex/hooks.json is tracked; " + userPath + " also injects it"}, notes)
 		})
 	}
@@ -280,7 +288,7 @@ func TestApplyCodexHooks_UserContractMatcherCoverage(t *testing.T) {
 		t.Run(tc.matcher, func(t *testing.T) {
 			dir := t.TempDir()
 			t.Setenv("CODEX_HOME", t.TempDir())
-			_, _, err := applyCodexHooks(dir)
+			_, _, err := applyCodexHooks(t.Context(), dir)
 			require.NoError(t, err)
 			userPath := userCodexContractFixture(t)
 			data, err := json.Marshal(map[string]any{"hooks": map[string]any{"SessionStart": []any{
@@ -289,7 +297,7 @@ func TestApplyCodexHooks_UserContractMatcherCoverage(t *testing.T) {
 			require.NoError(t, err)
 			writeCodexFixture(t, userPath, string(data))
 
-			_, notes, err := applyCodexHooks(dir)
+			_, notes, err := applyCodexHooks(t.Context(), dir)
 			require.NoError(t, err)
 			want := expectedCodexSessionStartGroups()
 			if tc.dedupe {

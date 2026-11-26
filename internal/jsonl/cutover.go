@@ -5,26 +5,88 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"path/filepath"
 	"strings"
 	"time"
 
+	"github.com/gofrs/flock"
+
 	"go.kenn.io/kata/internal/db"
 	"go.kenn.io/kata/internal/db/sqlitestore"
+	"go.kenn.io/kata/internal/linkpath"
 	"go.kenn.io/kit/atomicfile"
 )
 
-// ErrCutoverInProgress means a previous JSONL cutover left temp files behind.
-// Operators should inspect/remove those files before retrying so we do not
-// overwrite evidence from an interrupted swap.
+// ErrCutoverInProgress identifies an active cutover or unresolved swap state.
+// Interrupted imports are preserved before retrying from an intact old source.
 var ErrCutoverInProgress = errors.New("jsonl cutover in progress")
 
-// AutoCutover upgrades an older SQLite database by exporting it to JSONL,
-// importing into a fresh current-schema temp DB, then swapping the temp DB into
-// place. Databases already at the current schema are left untouched.
+var errSourceChangedDuringCutover = errors.New("source changed during cutover; stop all database users and retry; original source retained")
+
+// AutoCutover applies registered additive SQLite upgrades in place. Other
+// older schemas are exported to JSONL, imported into a fresh current-schema
+// temp DB, and swapped into place. Current-schema databases stay untouched.
 func AutoCutover(ctx context.Context, path string) error {
+	return autoCutover(ctx, path, cutoverOperations{exportCutoverSource, atomicfile.Replace})
+}
+
+type cutoverOperations struct {
+	exportSource func(context.Context, string, string) (int64, error)
+	replaceFile  func(string, string) error
+}
+
+func autoCutover(ctx context.Context, path string, ops cutoverOperations) error {
+	return WithCutoverLock(ctx, path, func() error {
+		return autoCutoverLocked(ctx, path, ops)
+	})
+}
+
+// WithCutoverLock runs fn while holding the SQLite source's cutover lock.
+// It coordinates source inspections with AutoCutover. fn must not call
+// AutoCutover or WithCutoverLock for the same path.
+func WithCutoverLock(ctx context.Context, path string, fn func() error) error {
+	// Daemons, offline import, and readiness probes share the configured
+	// path's lock. A cutover through a symlink also works on the target's temp
+	// files, so it takes the target's lock too, after the configured one.
+	// Compare resolved names: one file can be spelled two ways, and locking it
+	// twice would make this process wait on itself.
+	locks := []string{linkpath.Chain(path + ".import.lock")[0]}
+	if target := cutoverFilePath(path) + ".import.lock"; target != locks[0] {
+		locks = append(locks, target)
+	}
+	return withCutoverLocks(ctx, locks, fn)
+}
+
+func withCutoverLocks(ctx context.Context, paths []string, fn func() error) error {
+	if len(paths) == 0 {
+		return fn()
+	}
+	// Keep the lock file: unlinking it after unlock lets two processes lock
+	// different inodes at the same pathname.
+	lock := flock.New(paths[0])
+	defer func() { _ = lock.Close() }()
+	// Readiness polling briefly probes this same lock. Retry transient
+	// contention before treating it as another importer holding the source.
+	lockCtx, cancel := context.WithTimeout(ctx, time.Second)
+	locked, err := lock.TryLockContext(lockCtx, 10*time.Millisecond)
+	cancel()
+	if errors.Is(err, context.DeadlineExceeded) && ctx.Err() == nil {
+		err = nil
+	}
+	if err != nil {
+		return fmt.Errorf("lock SQLite cutover: %w", err)
+	}
+	if !locked {
+		return fmt.Errorf("%w: another process holds %s; wait for migration and inspect kata daemon logs", ErrCutoverInProgress, lock.Path())
+	}
+	return withCutoverLocks(ctx, paths[1:], fn)
+}
+
+func autoCutoverLocked(ctx context.Context, path string, ops cutoverOperations) error {
+	path = cutoverFilePath(path)
 	tmpJSONL := path + ".import.tmp.jsonl"
 	tmpDB := path + ".import.tmp.db"
-	if err := rejectCutoverTemps(tmpJSONL, tmpDB); err != nil {
+	if err := CheckCutoverSource(ctx, path); err != nil {
 		return err
 	}
 	version, err := sqlitestore.PeekSchemaVersion(ctx, path)
@@ -32,7 +94,22 @@ func AutoCutover(ctx context.Context, path string) error {
 		return err
 	}
 	if version >= db.CurrentSchemaVersion() {
-		return nil
+		return rejectCutoverTemps(cutoverTempPaths(path)...)
+	}
+	if sqlitestore.UpgradesInPlace(version) {
+		if err := preserveCutoverTemps(path); err != nil {
+			return err
+		}
+		return sqlitestore.UpgradeInPlace(ctx, path)
+	}
+
+	if err := checkpointCutoverSource(ctx, path); err != nil {
+		return err
+	}
+	// The swap renames only the main file. Fold the WAL in first so the
+	// backup is complete and no old WAL pages are left beside the new DB.
+	if err := sqlitestore.CheckpointForCutover(ctx, path); err != nil {
+		return err
 	}
 
 	report, err := PreflightSourceFKs(ctx, path)
@@ -43,6 +120,14 @@ func AutoCutover(ctx context.Context, path string) error {
 		return formatUnknownViolations(path, report.UnknownViolations)
 	}
 
+	if err := preserveCutoverTemps(path); err != nil {
+		return err
+	}
+	sourceFingerprint, err := cutoverSourceFingerprint(ctx, path)
+	if err != nil {
+		return err
+	}
+
 	cleanupTemps := true
 	defer func() {
 		if cleanupTemps {
@@ -50,7 +135,7 @@ func AutoCutover(ctx context.Context, path string) error {
 			removeSQLiteFileSet(tmpDB)
 		}
 	}()
-	sourceEvents, err := exportCutoverSource(ctx, path, tmpJSONL)
+	sourceEvents, err := ops.exportSource(ctx, path, tmpJSONL)
 	if err != nil {
 		return err
 	}
@@ -61,12 +146,33 @@ func AutoCutover(ctx context.Context, path string) error {
 		return err
 	}
 
+	// Recheck after export/import: a concurrent source user may have opened
+	// or written the WAL since the first checkpoint.
+	if err := checkpointCutoverSource(ctx, path); err != nil {
+		return err
+	}
+	currentFingerprint, err := cutoverSourceFingerprint(ctx, path)
+	if err != nil {
+		return err
+	}
+	if currentFingerprint != sourceFingerprint {
+		return errSourceChangedDuringCutover
+	}
+	// Fingerprinting can take time on a large source. Reject a database user
+	// that opened WAL/SHM again while the file was being read.
+	if err := refuseCutoverSourceSidecars(path); err != nil {
+		return err
+	}
+
 	backup := fmt.Sprintf("%s.bak.%s", path, time.Now().UTC().Format("20060102T150405Z"))
-	if err := atomicfile.Replace(path, backup); err != nil {
+	if err := ops.replaceFile(path, backup); err != nil {
 		return fmt.Errorf("backup source db: %w", err)
 	}
-	if err := atomicfile.Replace(tmpDB, path); err != nil {
-		_ = atomicfile.Replace(backup, path)
+	if err := ops.replaceFile(tmpDB, path); err != nil {
+		if restoreErr := ops.replaceFile(backup, path); restoreErr != nil {
+			cleanupTemps = false
+			return fmt.Errorf("install cutover db: %w; restore source db: %w; backup remains at %s and import files at %s; recover original source before starting", err, restoreErr, backup, tmpDB)
+		}
 		return fmt.Errorf("install cutover db: %w", err)
 	}
 	cleanupTemps = false
@@ -74,6 +180,83 @@ func AutoCutover(ctx context.Context, path string) error {
 	if line := formatOrphanSummary(report); line != "" {
 		fmt.Fprintln(os.Stderr, line)
 	}
+	return nil
+}
+
+// CheckCutoverSource prevents a missing source with cutover recovery artifacts
+// from being mistaken for a fresh database by the storage opener.
+func CheckCutoverSource(ctx context.Context, path string) error {
+	path = cutoverFilePath(path)
+	artifacts := cutoverTempPaths(path)
+	entries, err := os.ReadDir(filepath.Dir(path))
+	if err != nil && !os.IsNotExist(err) {
+		return fmt.Errorf("inspect cutover backups: %w", err)
+	}
+	for _, entry := range entries {
+		if strings.HasPrefix(entry.Name(), filepath.Base(path)+".bak.") {
+			artifacts = append(artifacts, filepath.Join(filepath.Dir(path), entry.Name()))
+		}
+	}
+	for _, temp := range artifacts {
+		if _, err := os.Lstat(temp); os.IsNotExist(err) {
+			continue
+		} else if err != nil {
+			return fmt.Errorf("inspect cutover temp: %w", err)
+		}
+		version, err := sqlitestore.PeekSchemaVersion(ctx, path)
+		if err == nil && version <= 0 {
+			err = errors.New("source has no recognizable schema_version")
+		}
+		if err != nil {
+			return fmt.Errorf("%w: source database is unavailable or unrecognized at %s; preserve import temp files and *.bak.* backups and recover the original source before starting: %w", ErrCutoverInProgress, path, err)
+		}
+		return nil
+	}
+	return nil
+}
+
+// cutoverFilePath is the file a symlinked database path names. Cutover swaps
+// the upgraded database in there so the link keeps working, and keeps its temp
+// files and backup beside that file so the final rename stays on one
+// filesystem. The file may be missing: an interrupted cutover leaves the link
+// dangling, and recovery files must still be found beside the target.
+func cutoverFilePath(path string) string {
+	chain := linkpath.Chain(path)
+	return chain[len(chain)-1]
+}
+
+func cutoverTempPaths(path string) []string {
+	return []string{path + ".import.tmp.jsonl", path + ".import.tmp.db", path + ".import.tmp.db-wal", path + ".import.tmp.db-shm"}
+}
+
+func preserveCutoverTemps(path string) error {
+	var paths []string
+	for _, temp := range cutoverTempPaths(path) {
+		info, err := os.Lstat(temp)
+		if os.IsNotExist(err) {
+			continue
+		}
+		if err != nil {
+			return fmt.Errorf("inspect cutover temp: %w", err)
+		}
+		if !info.Mode().IsRegular() {
+			return fmt.Errorf("%w: %s is not a regular import file; preserve and inspect it before retrying", ErrCutoverInProgress, temp)
+		}
+		paths = append(paths, temp)
+	}
+	if len(paths) == 0 {
+		return nil
+	}
+	dir, err := os.MkdirTemp(filepath.Dir(path), filepath.Base(path)+".import.recovery-")
+	if err != nil {
+		return fmt.Errorf("preserve interrupted cutover: %w", err)
+	}
+	for _, temp := range paths {
+		if err := atomicfile.RenameNoReplace(temp, filepath.Join(dir, filepath.Base(temp))); err != nil {
+			return fmt.Errorf("preserve interrupted cutover in %s: %w", dir, err)
+		}
+	}
+	fmt.Fprintf(os.Stderr, "kata: preserved interrupted SQLite import in %s; retrying migration from original source\n", dir)
 	return nil
 }
 

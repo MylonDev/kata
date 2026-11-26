@@ -1,7 +1,6 @@
 package dbtest
 
 import (
-	"context"
 	"encoding/json/jsontext"
 	"encoding/json/v2"
 	"testing"
@@ -12,7 +11,7 @@ import (
 )
 
 func checkCommentReplies(t *testing.T, store db.Storage) error {
-	ctx := context.Background()
+	ctx := t.Context()
 	project, err := store.CreateProject(ctx, "example-project")
 	require.NoError(t, err)
 	issue, _, err := store.CreateIssue(ctx, db.CreateIssueParams{ProjectID: project.ID, Title: "Task", Author: "worker"})
@@ -119,7 +118,7 @@ func checkCommentReplyFederation(t *testing.T, store db.Storage) error {
 	const targetUID = "01BBBBBBBBBBBBBBBBBBBBBBBB"
 	const editedAt = "2026-10-07T12:00:00.123456789Z"
 	issueUIDValue := issueUID
-	snapshot := newRemoteEvent(t, p, &issueUIDValue, "issue.snapshot", "worker", "01DDDDDDDDDDDDDDDDDDDDDDDD", 1, jsontext.Value(`{"uid":"`+issueUID+`","title":"Task","author":"worker","status":"open","created_at":"2026-10-07T11:00:00Z","comments":[{"comment_uid":"`+commentUID+`","author":"worker","body":"Reply","created_at":"2026-10-07T11:00:00Z","reply_to_uid":"`+targetUID+`","reply_kind":"confirm","edited_at":"`+editedAt+`"}]}`))
+	snapshot := newRemoteEvent(t, p, &issueUIDValue, "issue.snapshot", "worker", "01DDDDDDDDDDDDDDDDDDDDDDDD", 1, IssueDocument(t, issueUID, jsontext.Value(`{"uid":"`+issueUID+`","title":"Task","author":"worker","status":"open","created_at":"2026-10-07T11:00:00Z","comments":[{"comment_uid":"`+commentUID+`","author":"worker","body":"Reply","created_at":"2026-10-07T11:00:00Z","reply_to_uid":"`+targetUID+`","reply_kind":"confirm","edited_at":"`+editedAt+`"}]}`)))
 	_, err = store.InsertRemoteEvent(ctx, p.ID, snapshot)
 	require.NoError(t, err)
 	require.NoError(t, store.MaterializeFederatedProject(ctx, p.ID))

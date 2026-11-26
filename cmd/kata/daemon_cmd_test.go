@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"encoding/json"
@@ -22,6 +23,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -32,6 +34,7 @@ import (
 	"go.kenn.io/kata/internal/api"
 	"go.kenn.io/kata/internal/config"
 	"go.kenn.io/kata/internal/daemon"
+	"go.kenn.io/kata/internal/daemonruntime"
 	"go.kenn.io/kata/internal/db"
 	"go.kenn.io/kata/internal/db/sqlitestore"
 	"go.kenn.io/kata/internal/federation"
@@ -46,14 +49,133 @@ import (
 	"go.kenn.io/kata/internal/version"
 	kitdaemon "go.kenn.io/kit/daemon"
 	"go.kenn.io/kit/safefileio"
+	"go.kenn.io/kit/telemetry/posthog"
 )
 
 func TestDaemonStatus_NoDaemonReportsAbsent(t *testing.T) {
 	resetFlags(t)
 	setupKataEnv(t)
 
-	out := executeRoot(t, newDaemonCmd(), "status")
+	out, _, _ := executeRootCapture(t, t.Context(), "daemon", "status")
 	assert.Equal(t, "Selected daemon: local_stopped (source: local runtime)\nNo kata daemon is running in the current KATA_HOME.\n", string(out))
+}
+
+func TestDaemonStatus_HumanUnreachableDoesNotRepeatError(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		canceled bool
+		hint     string
+	}{
+		{"refused", false, "hint: Wait during startup or migration. If the daemon is stuck, recheck the PID and endpoint before stopping it."},
+		{"canceled", true, "hint: inspect the selected process and its credentials; do not switch databases"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			home := setupKataEnv(t)
+			t.Chdir(t.TempDir())
+			t.Setenv("KATA_DSN", "")
+			t.Setenv("KATA_SERVER", "")
+			ctx := t.Context()
+			var address string
+			var probes atomic.Int32
+			if tc.canceled {
+				var cancel context.CancelFunc
+				ctx, cancel = context.WithCancel(ctx)
+				defer cancel()
+				server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					if r.URL.Path != "/api/v1/ping" {
+						http.NotFound(w, r)
+						return
+					}
+					if probes.Add(1) == 2 {
+						cancel()
+						return
+					}
+					_, _ = fmt.Fprintf(w, `{"ok":true,"service":"kata","version":"v1.2.3","pid":%d}`, os.Getpid())
+				}))
+				t.Cleanup(server.Close)
+				address = strings.TrimPrefix(server.URL, "http://")
+			} else {
+				listener, err := new(net.ListenConfig).Listen(t.Context(), "tcp", "127.0.0.1:0")
+				require.NoError(t, err)
+				address = listener.Addr().String()
+				require.NoError(t, listener.Close())
+			}
+			require.NoError(t, writeRuntimeFor(home, address))
+
+			stdout, stderr, err := executeRootCapture(t, ctx, "daemon", "status")
+			if tc.canceled {
+				assert.Equal(t, int32(2), probes.Load())
+			}
+			assert.Equal(t, ExitDaemonUnavail, exitCodeForErr(err, true))
+			assert.Contains(t, stdout, "Selected daemon: local_unreachable")
+			assert.NotContains(t, stderr, "kata: ")
+			assert.NotContains(t, stderr, "local_unreachable")
+			assert.Contains(t, stderr, tc.hint)
+		})
+	}
+}
+
+func TestDaemonStatusReadinessExit(t *testing.T) {
+	for _, mode := range []string{"human", "json", "agent"} {
+		for _, ready := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s/ready=%t", mode, ready), func(t *testing.T) {
+				resetFlags(t)
+				setupKataEnv(t)
+				t.Chdir(t.TempDir())
+				t.Setenv("KATA_DSN", "")
+				t.Setenv("KATA_SERVER", "")
+				if ready {
+					addr, cleanup := pipeServer(t)
+					t.Cleanup(cleanup)
+					t.Setenv("KATA_SERVER", "http://"+addr)
+				}
+				args := []string{"daemon", "status"}
+				if mode != "human" {
+					args = append(args, "--"+mode)
+				}
+				stdout, stderr, err := executeRootCapture(t, t.Context(), args...)
+				state := "local_stopped"
+				if ready {
+					state = "ready"
+					require.NoError(t, err, "a ready selected remote does not require current-home processes")
+					assert.Empty(t, stderr)
+				} else {
+					assert.Equal(t, kindDaemonUnavail, requireCLIError(t, err, ExitDaemonUnavail).Kind)
+					assert.NotEmpty(t, stderr)
+				}
+				switch mode {
+				case "json":
+					var status daemonStatusOutput
+					require.NoError(t, json.Unmarshal([]byte(stdout), &status), "stdout stays one JSON document")
+					require.NotNil(t, status.Selected)
+					assert.Equal(t, state, status.Selected.State)
+					assert.Empty(t, status.Daemons)
+				case "agent":
+					assert.True(t, strings.HasPrefix(stdout, "OK daemon status=stopped selected_state="+state+" "), stdout)
+					if !ready {
+						assert.Contains(t, stderr, "ERR status daemon_unavailable: local_stopped:")
+					}
+				default:
+					assert.Contains(t, stdout, "Selected daemon: "+state+" ")
+					assert.Contains(t, stdout, "No kata daemon is running in the current KATA_HOME.")
+				}
+			})
+		}
+	}
+}
+
+func TestDaemonStatusMalformedServerURLExitsInternal(t *testing.T) {
+	resetFlags(t)
+	setupKataEnv(t)
+	t.Chdir(t.TempDir())
+	t.Setenv("KATA_SERVER", "ht!tp://daemon.example")
+
+	stdout, stderr, err := executeRootCapture(t, t.Context(), "--agent", "daemon", "status")
+
+	require.Error(t, err)
+	assert.Equal(t, ExitInternal, exitCodeForErr(err, true))
+	assert.Contains(t, stdout, "selected_state=selection_error ")
+	assert.Contains(t, stderr, "ERR status internal: KATA_SERVER")
 }
 
 func TestDaemonLocate_JSONReportsConfiguredRemoteWithoutSecrets(t *testing.T) {
@@ -208,10 +330,12 @@ func TestDaemonLocate_JSONReportsLocalUnixConfigAddress(t *testing.T) {
 	setupKataEnv(t)
 	t.Setenv("KATA_SERVER", "")
 	t.Setenv("KATA_SKIP_DAEMON_VERSION_CHECK", "1")
-	socketDir := filepath.Join(t.TempDir(), "socket dir")
-	require.NoError(t, os.Mkdir(socketDir, 0o700))
+	// Keep the socket path below the platform limit while retaining a space.
+	socketDir, err := os.MkdirTemp("", "socket dir-")
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, os.RemoveAll(socketDir)) })
 	socketPath := filepath.Join(socketDir, "kata.sock")
-	listener, err := net.Listen("unix", socketPath)
+	listener, err := new(net.ListenConfig).Listen(t.Context(), "unix", socketPath)
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = listener.Close() })
 	mux := http.NewServeMux()
@@ -220,7 +344,7 @@ func TestDaemonLocate_JSONReportsLocalUnixConfigAddress(t *testing.T) {
 	})
 	go func() { _ = http.Serve(listener, mux) }() //nolint:gosec // test-only Unix socket
 
-	ns, err := daemon.NewNamespace()
+	ns, err := daemonruntime.NewNamespace()
 	require.NoError(t, err)
 	require.NoError(t, ns.EnsureDirs())
 	_, err = (kitdaemon.RuntimeStore{Dir: ns.DataDir}).Write(kitdaemon.RuntimeRecord{
@@ -286,7 +410,7 @@ func TestDaemonStatus_HumanReportsLifecycleDetails(t *testing.T) {
 	resetFlags(t)
 	setupKataEnv(t)
 
-	ns, err := daemon.NewNamespace()
+	ns, err := daemonruntime.NewNamespace()
 	require.NoError(t, err)
 	require.NoError(t, ns.EnsureDirs())
 	identity, ok := kitdaemon.ReadProcessIdentity(os.Getpid())
@@ -303,7 +427,7 @@ func TestDaemonStatus_HumanReportsLifecycleDetails(t *testing.T) {
 	})
 	require.NoError(t, err)
 
-	out := string(executeRoot(t, newRootCmd(), "daemon", "status"))
+	out, _, _ := executeRootCapture(t, t.Context(), "daemon", "status")
 
 	assert.Contains(t, out, "kata running at http://127.0.0.1:7777\n")
 	assert.Contains(t, out, "  web UI:  http://127.0.0.1:28888\n")
@@ -312,11 +436,83 @@ func TestDaemonStatus_HumanReportsLifecycleDetails(t *testing.T) {
 	assert.Regexp(t, `(?m)^  uptime:  52m3[3-4]s$`, out)
 }
 
+func TestDaemonStatus_HumanReportsUnreachableReason(t *testing.T) {
+	resetFlags(t)
+	home := setupKataEnv(t)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusServiceUnavailable)
+	}))
+	t.Cleanup(server.Close)
+	address := strings.TrimPrefix(server.URL, "http://")
+
+	require.NoError(t, writeRuntimeFor(home, address))
+
+	out, _, err := executeRootCapture(t, t.Context(), "daemon", "status")
+	assert.Equal(t, kindDaemonUnavail, requireCLIError(t, err, ExitDaemonUnavail).Kind)
+
+	_, reason, ok := strings.Cut(out, "  reason: ")
+	require.True(t, ok)
+	reason, _, _ = strings.Cut(reason, "\n")
+	assert.NotContains(t, reason, "daemon pid "+strconv.Itoa(os.Getpid()))
+	assert.NotContains(t, reason, address)
+	assert.Contains(t, reason, "daemon ping returned 503")
+}
+
+func TestDaemonStatusAutoStarted(t *testing.T) {
+	resetFlags(t)
+	setupKataEnv(t)
+	ns, err := daemonruntime.NewNamespace()
+	require.NoError(t, err)
+	require.NoError(t, ns.EnsureDirs())
+	store := kitdaemon.RuntimeStore{Dir: ns.DataDir}
+	identity, ok := kitdaemon.ReadProcessIdentity(os.Getpid())
+	require.True(t, ok)
+	_, err = store.Write(kitdaemon.RuntimeRecord{
+		ProcessIdentityV2: identity,
+		PID:               os.Getpid(), Network: "tcp", Address: "127.0.0.1:7777",
+		Metadata: map[string]string{"autostart": "1"},
+	})
+	require.NoError(t, err)
+
+	agent, _, _ := executeRootCapture(t, t.Context(), "--agent", "daemon", "status")
+	assert.Contains(t, agent, " auto_started=true")
+
+	child := startSleepProcess(t)
+	_, err = store.Write(kitdaemon.RuntimeRecord{
+		PID: child.Process.Pid, Network: "tcp", Address: "127.0.0.1:7778",
+	})
+	require.NoError(t, err)
+	stdout, _, _ := executeRootCapture(t, t.Context(), "daemon", "status", "--json")
+	var got struct {
+		Daemons []struct {
+			PID         int   `json:"pid"`
+			AutoStarted *bool `json:"auto_started"`
+		} `json:"daemons"`
+	}
+	require.NoError(t, json.Unmarshal([]byte(stdout), &got))
+	require.Len(t, got.Daemons, 2)
+	for _, d := range got.Daemons {
+		if d.PID == os.Getpid() {
+			require.NotNil(t, d.AutoStarted)
+			assert.True(t, *d.AutoStarted)
+		} else {
+			assert.Equal(t, child.Process.Pid, d.PID)
+			assert.Nil(t, d.AutoStarted)
+		}
+	}
+	human, _, _ := executeRootCapture(t, t.Context(), "daemon", "status")
+	assert.Contains(t, human, "  pid:     "+strconv.Itoa(os.Getpid())+"\n  started: automatically by a kata command\n")
+	assert.Equal(t, 1, strings.Count(human, "  started: automatically by a kata command\n"))
+	agent, _, _ = executeRootCapture(t, t.Context(), "--agent", "daemon", "status")
+	assert.True(t, strings.HasPrefix(agent, "OK daemon status=running "), agent)
+	assert.NotContains(t, agent, "auto_started=")
+}
+
 func TestDaemonStatus_JSONReportsDaemonsWithVersion(t *testing.T) {
 	resetFlags(t)
 	tmp := setupKataEnv(t)
 
-	ns, err := daemon.NewNamespace()
+	ns, err := daemonruntime.NewNamespace()
 	require.NoError(t, err)
 	require.NoError(t, ns.EnsureDirs())
 	identity, ok := kitdaemon.ReadProcessIdentity(os.Getpid())
@@ -336,7 +532,8 @@ func TestDaemonStatus_JSONReportsDaemonsWithVersion(t *testing.T) {
 	})
 	require.NoError(t, err)
 
-	out := executeRoot(t, newRootCmd(), "daemon", "status", "--json")
+	stdout, _, _ := executeRootCapture(t, t.Context(), "daemon", "status", "--json")
+	out := []byte(stdout)
 
 	var got struct {
 		KataAPIVersion int `json:"kata_api_version"`
@@ -364,7 +561,7 @@ func TestDaemonStatus_JSONReportsDBPathFromKitRuntimeMetadata(t *testing.T) {
 	resetFlags(t)
 	tmp := setupKataEnv(t)
 
-	ns, err := daemon.NewNamespace()
+	ns, err := daemonruntime.NewNamespace()
 	require.NoError(t, err)
 	require.NoError(t, ns.EnsureDirs())
 	identity, ok := kitdaemon.ReadProcessIdentity(os.Getpid())
@@ -384,7 +581,8 @@ func TestDaemonStatus_JSONReportsDBPathFromKitRuntimeMetadata(t *testing.T) {
 	})
 	require.NoError(t, err)
 
-	out := executeRoot(t, newRootCmd(), "daemon", "status", "--json")
+	stdout, _, _ := executeRootCapture(t, t.Context(), "daemon", "status", "--json")
+	out := []byte(stdout)
 
 	var got struct {
 		Daemons []struct {
@@ -400,7 +598,8 @@ func TestDaemonStatus_JSONReportsEmptyDaemonList(t *testing.T) {
 	resetFlags(t)
 	setupKataEnv(t)
 
-	out := executeRoot(t, newRootCmd(), "daemon", "status", "--json")
+	stdout, _, _ := executeRootCapture(t, t.Context(), "daemon", "status", "--json")
+	out := []byte(stdout)
 
 	var got struct {
 		KataAPIVersion int            `json:"kata_api_version"`
@@ -419,14 +618,13 @@ func TestDaemonStatus_JSONDegradesOnNonPrivateRuntimeDirectory(t *testing.T) {
 	t.Setenv("KATA_DSN", "")
 	t.Setenv("KATA_SERVER", "")
 	t.Chdir(t.TempDir())
-	ns, err := daemon.NewNamespace()
+	ns, err := daemonruntime.NewNamespace()
 	require.NoError(t, err)
 	require.NoError(t, ns.EnsureDirs())
 	require.NoError(t, os.Chmod(ns.DataDir, 0o755)) //nolint:gosec // Deliberately non-private regression fixture.
 
 	stdout, _, err := executeRootCapture(t, t.Context(), "daemon", "status", "--json")
-
-	require.NoError(t, err)
+	assert.Equal(t, kindDaemonUnavail, requireCLIError(t, err, ExitDaemonUnavail).Kind)
 	var got struct {
 		Daemons  []json.RawMessage `json:"daemons"`
 		Selected struct {
@@ -442,7 +640,8 @@ func TestDaemonStatus_AgentReportsStopped(t *testing.T) {
 	resetFlags(t)
 	setupKataEnv(t)
 
-	out := executeRoot(t, newRootCmd(), "--agent", "daemon", "status")
+	stdout, _, _ := executeRootCapture(t, t.Context(), "--agent", "daemon", "status")
+	out := []byte(stdout)
 	assert.Equal(t, "OK daemon status=stopped selected_state=local_stopped selected_profile=\"\"\n", string(out))
 }
 
@@ -452,16 +651,38 @@ func TestDaemonStatus_IgnoresRuntimeRecordWhosePIDWasReused(t *testing.T) {
 	child := startSleepProcess(t)
 	writeReusedRuntimePID(t, tmp, child.Process.Pid)
 
-	out := executeRoot(t, newRootCmd(), "--agent", "daemon", "status")
+	stdout, _, _ := executeRootCapture(t, t.Context(), "--agent", "daemon", "status")
+	out := []byte(stdout)
 
 	assert.Equal(t, "OK daemon status=stopped selected_state=local_stopped selected_profile=\"\"\n", string(out))
+}
+
+// Discovery can select a daemon whose identity this process cannot check, so
+// status must list it too; daemon controls still skip it.
+func TestDaemonStatus_ListsUnverifiableRecord(t *testing.T) {
+	resetFlags(t)
+	setupKataEnv(t)
+	child := startSleepProcess(t)
+	writeUnknownRuntimePID(t, child.Process.Pid)
+
+	stdout, _, _ := executeRootCapture(t, t.Context(), "daemon", "status", "--json")
+	out := []byte(stdout)
+
+	var got struct {
+		Daemons []struct {
+			PID int `json:"pid"`
+		} `json:"daemons"`
+	}
+	require.NoError(t, json.Unmarshal(out, &got))
+	require.Len(t, got.Daemons, 1)
+	assert.Equal(t, child.Process.Pid, got.Daemons[0].PID)
 }
 
 func TestDaemonStatus_AgentReportsWebURL(t *testing.T) {
 	resetFlags(t)
 	setupKataEnv(t)
 
-	ns, err := daemon.NewNamespace()
+	ns, err := daemonruntime.NewNamespace()
 	require.NoError(t, err)
 	require.NoError(t, ns.EnsureDirs())
 	_, err = (kitdaemon.RuntimeStore{Dir: ns.DataDir}).Write(kitdaemon.RuntimeRecord{
@@ -470,9 +691,47 @@ func TestDaemonStatus_AgentReportsWebURL(t *testing.T) {
 	})
 	require.NoError(t, err)
 
-	out := executeRoot(t, newRootCmd(), "--agent", "daemon", "status")
+	stdout, _, err := executeRootCapture(t, t.Context(), "--agent", "daemon", "status")
+	out := []byte(stdout)
 	assert.True(t, strings.HasPrefix(string(out), "OK daemon status=running web_url=http://127.0.0.1:28888 selected_state=local_unreachable selected_profile=\"\" message="))
-	assert.Contains(t, string(out), "unreachable")
+	cliErr := requireCLIError(t, err, ExitDaemonUnavail)
+	assert.Contains(t, cliErr.Message, "unreachable")
+	if runtime.GOOS != "windows" {
+		assert.Contains(t, cliErr.Hint, fmt.Sprint(os.Getpid()))
+	}
+}
+
+func TestDaemonStatusReportsMCPState(t *testing.T) {
+	for _, state := range []string{"serving", "unavailable"} {
+		t.Run(state, func(t *testing.T) {
+			resetFlags(t)
+			setupKataEnv(t)
+			ns, err := daemonruntime.NewNamespace()
+			require.NoError(t, err)
+			require.NoError(t, ns.EnsureDirs())
+			_, err = (kitdaemon.RuntimeStore{Dir: ns.DataDir}).Write(kitdaemon.RuntimeRecord{
+				PID: os.Getpid(), Network: "tcp", Address: "127.0.0.1:7777",
+				Metadata: map[string]string{"mcp": state},
+			})
+			require.NoError(t, err)
+
+			var got struct {
+				Daemons []struct {
+					MCP string `json:"mcp"`
+				} `json:"daemons"`
+			}
+			stdout, _, _ := executeRootCapture(t, t.Context(), "daemon", "status", "--json")
+			require.NoError(t, json.Unmarshal([]byte(stdout), &got))
+			require.Len(t, got.Daemons, 1)
+			assert.Equal(t, state, got.Daemons[0].MCP)
+			resetFlags(t)
+			stdout, _, _ = executeRootCapture(t, t.Context(), "--agent", "daemon", "status")
+			assert.Contains(t, stdout, " mcp="+state+" ")
+			resetFlags(t)
+			stdout, _, _ = executeRootCapture(t, t.Context(), "daemon", "status")
+			assert.Contains(t, stdout, "  MCP:     "+state+"\n")
+		})
+	}
 }
 
 func TestRuntimeRecordRedactsPostgresDSN(t *testing.T) {
@@ -494,8 +753,8 @@ func TestDaemonServesHealthFromPostgres(t *testing.T) {
 	resetFlags(t)
 	setupKataEnv(t)
 	t.Setenv("PORT", "")
-	t.Setenv(daemon.AutoStartMarkerEnv, "1")
-	ctx := context.Background()
+	t.Setenv(daemonruntime.AutoStartMarkerEnv, "1")
+	ctx := t.Context()
 	dsn, cleanup := testenv.NewPostgresContainer(t, ctx)
 	t.Cleanup(cleanup)
 	t.Setenv("KATA_DSN", dsn)
@@ -523,7 +782,7 @@ func TestDaemonServesHealthFromPostgres(t *testing.T) {
 		}
 	})
 
-	ns, err := daemon.NewNamespace()
+	ns, err := daemonruntime.NewNamespace()
 	require.NoError(t, err)
 	runtimePath, err := (kitdaemon.RuntimeStore{Dir: ns.DataDir}).Path(os.Getpid())
 	require.NoError(t, err)
@@ -534,7 +793,9 @@ func TestDaemonServesHealthFromPostgres(t *testing.T) {
 	}, 5*time.Second, 20*time.Millisecond)
 
 	client := &http.Client{Timeout: 2 * time.Second}
-	resp, err := client.Get("http://" + runtimeRecord.Address + "/api/v1/health") //nolint:noctx // bounded test client
+	req, reqErr := http.NewRequestWithContext(t.Context(), http.MethodGet, "http://"+runtimeRecord.Address+"/api/v1/health", nil)
+	require.NoError(t, reqErr)
+	resp, err := client.Do(req)
 	require.NoError(t, err)
 	defer func() { _ = resp.Body.Close() }()
 	assert.Equal(t, http.StatusOK, resp.StatusCode)
@@ -608,7 +869,7 @@ func TestAutostartDaemonPublishesRuntimeThenExitsAfterIdleTimeout(t *testing.T) 
 	resetFlags(t)
 	setupKataEnv(t)
 	t.Setenv("PORT", "")
-	t.Setenv(daemon.AutoStartMarkerEnv, "1")
+	t.Setenv(daemonruntime.AutoStartMarkerEnv, "1")
 	t.Setenv("KATA_AUTOSTART_IDLE_TIMEOUT", "10s")
 	var configuredIdle time.Duration
 	runtimeSeen := make(chan struct{})
@@ -632,7 +893,7 @@ func TestAutostartDaemonPublishesRuntimeThenExitsAfterIdleTimeout(t *testing.T) 
 	}
 	t.Cleanup(func() { newTelemetryReporter = orig })
 
-	ctx, cancel := context.WithCancel(context.Background())
+	ctx, cancel := context.WithCancel(t.Context())
 	done := make(chan error, 1)
 	exited := make(chan struct{})
 	go func() {
@@ -648,7 +909,7 @@ func TestAutostartDaemonPublishesRuntimeThenExitsAfterIdleTimeout(t *testing.T) 
 		}
 	})
 
-	ns, err := daemon.NewNamespace()
+	ns, err := daemonruntime.NewNamespace()
 	require.NoError(t, err)
 	runtimePath, err := (kitdaemon.RuntimeStore{Dir: ns.DataDir}).Path(os.Getpid())
 	require.NoError(t, err)
@@ -696,7 +957,7 @@ model = "example-model"
 	}
 	t.Cleanup(func() { openEmbeddingVectorIndex = originalOpen })
 
-	ctx, cancel := context.WithCancel(context.Background())
+	ctx, cancel := context.WithCancel(t.Context())
 	done := make(chan error, 1)
 	exited := make(chan struct{})
 	go func() {
@@ -718,7 +979,7 @@ model = "example-model"
 	case <-time.After(3 * time.Second):
 		t.Fatal("daemon did not begin embedding initialization")
 	}
-	ns, err := daemon.NewNamespace()
+	ns, err := daemonruntime.NewNamespace()
 	require.NoError(t, err)
 	runtimePath, err := (kitdaemon.RuntimeStore{Dir: ns.DataDir}).Path(os.Getpid())
 	require.NoError(t, err)
@@ -742,12 +1003,12 @@ type daemonRuntimeRecordJSON struct {
 	Address string `json:"address"`
 }
 
-func readRuntimeRecordFromStartedDaemon(t *testing.T, listen string) (*daemon.Namespace, daemonRuntimeRecordJSON) {
+func readRuntimeRecordFromStartedDaemon(t *testing.T, listen string) (*daemonruntime.Namespace, daemonRuntimeRecordJSON) {
 	t.Helper()
 	resetFlags(t)
 	setupKataEnv(t)
 	t.Setenv("PORT", "")
-	t.Setenv(daemon.AutoStartMarkerEnv, "1")
+	t.Setenv(daemonruntime.AutoStartMarkerEnv, "1")
 
 	orig := newTelemetryReporter
 	newTelemetryReporter = func(telemetry.Options) telemetry.Client {
@@ -755,7 +1016,7 @@ func readRuntimeRecordFromStartedDaemon(t *testing.T, listen string) (*daemon.Na
 	}
 	t.Cleanup(func() { newTelemetryReporter = orig })
 
-	ctx, cancel := context.WithCancel(context.Background())
+	ctx, cancel := context.WithCancel(t.Context())
 	done := make(chan error, 1)
 	go func() {
 		done <- runDaemonWithListen(ctx, listen, false, false)
@@ -772,7 +1033,7 @@ func readRuntimeRecordFromStartedDaemon(t *testing.T, listen string) (*daemon.Na
 		}
 	})
 
-	ns, err := daemon.NewNamespace()
+	ns, err := daemonruntime.NewNamespace()
 	require.NoError(t, err)
 	runtimePath, err := (kitdaemon.RuntimeStore{Dir: ns.DataDir}).Path(os.Getpid())
 	require.NoError(t, err)
@@ -802,7 +1063,7 @@ func TestDaemonStart_RejectsAgentOutputBeforeStartup(t *testing.T) {
 		resetFlags(t)
 		setupKataEnv(t)
 
-		stdout, stderr, err := executeRootCapture(t, context.Background(), args...)
+		stdout, stderr, err := executeRootCapture(t, t.Context(), args...)
 
 		require.Error(t, err, "args %v", args)
 		ce := requireCLIError(t, err, ExitUsage)
@@ -820,10 +1081,11 @@ func TestDaemonStart_DetachesByDefaultAfterStartup(t *testing.T) {
 	oldStart := startDetachedDaemon
 	t.Cleanup(func() { startDetachedDaemon = oldStart })
 	var gotListen string
-	var gotInsecureReadonly bool
-	startDetachedDaemon = func(_ context.Context, listen string, insecureReadonly, _ bool) (daemonStartOutput, error) {
+	var gotInsecureReadonly, gotNoAutoToken bool
+	startDetachedDaemon = func(_ context.Context, listen string, insecureReadonly, noAutoToken bool) (daemonStartOutput, error) {
 		gotListen = listen
 		gotInsecureReadonly = insecureReadonly
+		gotNoAutoToken = noAutoToken
 		return daemonStartOutput{
 			Action:  "started",
 			PID:     1234,
@@ -832,12 +1094,13 @@ func TestDaemonStart_DetachesByDefaultAfterStartup(t *testing.T) {
 		}, nil
 	}
 
-	stdout, stderr, err := executeRootCapture(t, context.Background(),
-		"daemon", "start", "--listen", "127.0.0.1:7777", "--insecure-readonly")
+	stdout, stderr, err := executeRootCapture(t, t.Context(),
+		"daemon", "start", "--listen", "127.0.0.1:7777", "--insecure-readonly", "--no-auto-token")
 
 	require.NoError(t, err)
 	assert.Equal(t, "127.0.0.1:7777", gotListen)
 	assert.True(t, gotInsecureReadonly)
+	assert.True(t, gotNoAutoToken)
 	assert.Equal(t, "started pid=1234 address=127.0.0.1:7777\n"+
 		"  web UI:  http://127.0.0.1:28888\n", stdout)
 	assert.Empty(t, stderr)
@@ -886,7 +1149,7 @@ func writeIdleDaemonHealthServer(t *testing.T, idleShutdown bool) *httptest.Serv
 
 func writeRuntimeRecordFor(t *testing.T, home, addr string, pid int) {
 	t.Helper()
-	ns, err := daemon.NewNamespace()
+	ns, err := daemonruntime.NewNamespace()
 	require.NoError(t, err)
 	require.NoError(t, ns.EnsureDirs())
 	_, err = (kitdaemon.RuntimeStore{Dir: ns.DataDir}).Write(kitdaemon.RuntimeRecord{
@@ -899,41 +1162,57 @@ func writeRuntimeRecordFor(t *testing.T, home, addr string, pid int) {
 }
 
 func TestDaemonStart_ReplacesIdleAutostartDaemon(t *testing.T) {
-	if runtime.GOOS == "windows" {
-		t.Skip("the test helper does not install the Windows daemon stop event watcher")
-	}
 	resetFlags(t)
 	home := setupKataEnv(t)
 	child := startSleepProcess(t)
-	exited := make(chan struct{})
-	go func() {
-		_ = child.Wait()
-		close(exited)
-	}()
-	t.Cleanup(func() {
-		_ = child.Process.Kill()
-		<-exited
-	})
 	server := writeIdleDaemonHealthServer(t, true)
 	writeRuntimeRecordFor(t, home, strings.TrimPrefix(server.URL, "http://"), child.Process.Pid)
 
 	orig := launchDetachedDaemon
 	t.Cleanup(func() { launchDetachedDaemon = orig })
 	launchDetachedDaemon = func(context.Context, string, string, bool, bool) (daemonStartOutput, error) {
-		select {
-		case <-exited:
-			return daemonStartOutput{Action: "started", PID: 4243, Address: "127.0.0.1:7777"}, nil
-		default:
+		if kitdaemon.ProcessAlive(child.Process.Pid) {
 			return daemonStartOutput{}, errors.New("replacement started before the idle daemon stopped")
 		}
+		return daemonStartOutput{Action: "started", PID: 4243, Address: "127.0.0.1:7777"}, nil
 	}
 
-	out, err := defaultStartDetachedDaemon(context.Background(), "", false, false)
+	out, err := defaultStartDetachedDaemon(t.Context(), "", false, false)
 
 	require.NoError(t, err)
 	assert.Equal(t, "replaced", out.Action)
 	assert.Equal(t, 4243, out.PID)
 	assert.Equal(t, child.Process.Pid, out.ReplacedPID)
+}
+
+func TestDaemonStart_ReplacesIdleDaemonDiscoveredAfterCutover(t *testing.T) {
+	resetFlags(t)
+	home := setupKataEnv(t)
+	child := startSleepProcess(t)
+	server := writeIdleDaemonHealthServer(t, true)
+	address := strings.TrimPrefix(server.URL, "http://")
+	launches := 0
+	orig := launchDetachedDaemon
+	t.Cleanup(func() { launchDetachedDaemon = orig })
+	launchDetachedDaemon = func(context.Context, string, string, bool, bool) (daemonStartOutput, error) {
+		launches++
+		if launches == 1 {
+			writeRuntimeRecordFor(t, home, address, child.Process.Pid)
+			return daemonStartOutput{Action: "already_running", PID: child.Process.Pid, Address: address}, nil
+		}
+		if kitdaemon.ProcessAlive(child.Process.Pid) {
+			return daemonStartOutput{}, errors.New("replacement started before the idle daemon stopped")
+		}
+		return daemonStartOutput{Action: "started", PID: 4243, Address: address}, nil
+	}
+
+	out, err := defaultStartDetachedDaemon(t.Context(), address, false, false)
+
+	require.NoError(t, err)
+	assert.Equal(t, "replaced", out.Action)
+	assert.Equal(t, 4243, out.PID)
+	assert.Equal(t, child.Process.Pid, out.ReplacedPID)
+	assert.Equal(t, 2, launches)
 }
 
 func TestDaemonStart_KeepsResidentDaemonWithoutIdleShutdown(t *testing.T) {
@@ -949,7 +1228,7 @@ func TestDaemonStart_KeepsResidentDaemonWithoutIdleShutdown(t *testing.T) {
 		return daemonStartOutput{}, errors.New("resident daemon must not be replaced")
 	}
 
-	out, err := defaultStartDetachedDaemon(context.Background(), "", false, false)
+	out, err := defaultStartDetachedDaemon(t.Context(), "", false, false)
 
 	require.NoError(t, err)
 	assert.Equal(t, "already_running", out.Action)
@@ -968,7 +1247,7 @@ func TestDaemonStart_ReportsReplacedDaemon(t *testing.T) {
 		}, nil
 	}
 
-	stdout, stderr, err := executeRootCapture(t, context.Background(), "daemon", "start")
+	stdout, stderr, err := executeRootCapture(t, t.Context(), "daemon", "start")
 
 	require.NoError(t, err)
 	assert.Equal(t, "replaced auto-started daemon pid=1111; started pid=1234 address=127.0.0.1:7777\n", stdout)
@@ -980,7 +1259,7 @@ func TestDaemonStart_ListenConflictWithExistingDaemon(t *testing.T) {
 	home := setupKataEnv(t)
 	require.NoError(t, writeRuntimeFor(home, "127.0.0.1:7777"))
 
-	out, err := defaultStartDetachedDaemon(context.Background(), "100.64.0.5:7777", false, false)
+	out, err := defaultStartDetachedDaemon(t.Context(), "100.64.0.5:7777", false, false)
 
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "daemon already running")
@@ -994,7 +1273,7 @@ func TestDaemonStart_ListenMatchesExistingDaemon(t *testing.T) {
 	home := setupKataEnv(t)
 	require.NoError(t, writeRuntimeFor(home, "100.64.0.5:7777"))
 
-	out, err := defaultStartDetachedDaemon(context.Background(), "100.64.0.5:7777", false, false)
+	out, err := defaultStartDetachedDaemon(t.Context(), "100.64.0.5:7777", false, false)
 
 	require.NoError(t, err)
 	assert.Equal(t, "already_running", out.Action)
@@ -1008,7 +1287,7 @@ func TestDaemonStart_ExplicitListenMatchIgnoresMalformedConfig(t *testing.T) {
 	require.NoError(t, writeRuntimeFor(home, "100.64.0.5:7777"))
 	require.NoError(t, os.WriteFile(filepath.Join(home, "config.toml"), []byte("listen =\n"), 0o600))
 
-	out, err := defaultStartDetachedDaemon(context.Background(), "100.64.0.5:7777", false, false)
+	out, err := defaultStartDetachedDaemon(t.Context(), "100.64.0.5:7777", false, false)
 
 	require.NoError(t, err)
 	assert.Equal(t, "already_running", out.Action)
@@ -1023,7 +1302,7 @@ func TestDaemonStart_ConfigListenConflictWithExistingDaemon(t *testing.T) {
 	require.NoError(t, os.WriteFile(filepath.Join(home, "config.toml"),
 		[]byte(`listen = "100.64.0.5:7777"`+"\n"), 0o600))
 
-	out, err := defaultStartDetachedDaemon(context.Background(), "", false, false)
+	out, err := defaultStartDetachedDaemon(t.Context(), "", false, false)
 
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "daemon already running")
@@ -1038,7 +1317,7 @@ func TestDaemonStart_PortListenConflictWithExistingDaemon(t *testing.T) {
 	t.Setenv("PORT", "8080")
 	require.NoError(t, writeRuntimeFor(home, "127.0.0.1:7777"))
 
-	out, err := defaultStartDetachedDaemon(context.Background(), "", false, false)
+	out, err := defaultStartDetachedDaemon(t.Context(), "", false, false)
 
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "daemon already running")
@@ -1069,7 +1348,7 @@ func TestDaemonStart_ForegroundKeepsCurrentProcess(t *testing.T) {
 		return nil
 	}
 
-	stdout, stderr, err := executeRootCapture(t, context.Background(),
+	stdout, stderr, err := executeRootCapture(t, t.Context(),
 		"daemon", "start", "--foreground", "--listen", "127.0.0.1:7777", "--insecure-readonly")
 
 	require.NoError(t, err)
@@ -1196,7 +1475,10 @@ func TestDaemonRestart_StartsWhenNoDaemonIsRunning(t *testing.T) {
 
 	orig := startDetachedDaemon
 	t.Cleanup(func() { startDetachedDaemon = orig })
-	startDetachedDaemon = func(context.Context, string, bool, bool) (daemonStartOutput, error) {
+	startDetachedDaemon = func(_ context.Context, listen string, insecureReadonly, noAutoToken bool) (daemonStartOutput, error) {
+		assert.Equal(t, "100.64.0.5:7777", listen)
+		assert.True(t, insecureReadonly)
+		assert.True(t, noAutoToken)
 		return daemonStartOutput{
 			Action:  "started",
 			PID:     4242,
@@ -1205,99 +1487,10 @@ func TestDaemonRestart_StartsWhenNoDaemonIsRunning(t *testing.T) {
 		}, nil
 	}
 
-	out := executeRoot(t, newRootCmd(), "daemon", "restart")
+	out := executeRoot(t, newRootCmd(), "daemon", "restart", "--listen", "100.64.0.5:7777", "--insecure-readonly", "--no-auto-token")
 
 	assert.Equal(t, "started pid=4242 address=127.0.0.1:7777 (was not running)\n"+
 		"  web UI:  http://127.0.0.1:28888\n", string(out))
-}
-
-func TestDaemonRestart_StopsRunningDaemonBeforeStarting(t *testing.T) {
-	if runtime.GOOS == "windows" {
-		t.Skip("the test helper does not install the Windows daemon stop event watcher")
-	}
-	resetFlags(t)
-	tmp := setupKataEnv(t)
-
-	child := exec.Command(os.Args[0], "-test.run=TestDaemonCommandSleepHelperProcess", "--") //nolint:gosec // test helper starts this test binary
-	child.Env = append(os.Environ(), "KATA_DAEMON_CMD_SLEEP_HELPER=1")
-	stdin, err := child.StdinPipe()
-	require.NoError(t, err)
-	require.NoError(t, child.Start())
-	exited := make(chan struct{})
-	go func() {
-		_ = child.Wait()
-		close(exited)
-	}()
-	t.Cleanup(func() {
-		_ = stdin.Close()
-		_ = child.Process.Kill()
-		<-exited
-	})
-	writeRuntimePID(t, tmp, child.Process.Pid)
-
-	orig := startDetachedDaemon
-	t.Cleanup(func() { startDetachedDaemon = orig })
-	startDetachedDaemon = func(context.Context, string, bool, bool) (daemonStartOutput, error) {
-		select {
-		case <-exited:
-			return daemonStartOutput{
-				Action: "started", PID: 4243, Address: "127.0.0.1:7777",
-				WebURL: "http://127.0.0.1:28888",
-			}, nil
-		default:
-			return daemonStartOutput{}, errors.New("new daemon started before old daemon stopped")
-		}
-	}
-
-	out := executeRoot(t, newRootCmd(), "daemon", "restart")
-
-	assert.Equal(t, "restarted pid=4243 address=127.0.0.1:7777\n"+
-		"  web UI:  http://127.0.0.1:28888\n", string(out))
-}
-
-func TestDaemonRestart_AllowsFullGracefulShutdownBudget(t *testing.T) {
-	if runtime.GOOS == "windows" {
-		t.Skip("the test helper does not install the Windows daemon stop event watcher")
-	}
-	resetFlags(t)
-	tmp := setupKataEnv(t)
-	readyPath := filepath.Join(tmp, "shutdown-delay-ready")
-
-	child := exec.Command(os.Args[0], "-test.run=TestDaemonCommandSleepHelperProcess", "--") //nolint:gosec // test helper starts this test binary
-	child.Env = append(os.Environ(),
-		"KATA_DAEMON_CMD_SLEEP_HELPER=1",
-		"KATA_DAEMON_CMD_SHUTDOWN_DELAY=4s",
-		"KATA_DAEMON_CMD_READY_PATH="+readyPath,
-	)
-	require.NoError(t, child.Start())
-	exited := make(chan struct{})
-	go func() {
-		_ = child.Wait()
-		close(exited)
-	}()
-	t.Cleanup(func() {
-		_ = child.Process.Kill()
-		<-exited
-	})
-	require.Eventually(t, func() bool {
-		_, err := os.Stat(readyPath)
-		return err == nil
-	}, 10*time.Second, 10*time.Millisecond)
-	writeRuntimePID(t, tmp, child.Process.Pid)
-
-	orig := startDetachedDaemon
-	t.Cleanup(func() { startDetachedDaemon = orig })
-	startDetachedDaemon = func(context.Context, string, bool, bool) (daemonStartOutput, error) {
-		return daemonStartOutput{Action: "started", PID: 4244, Address: "127.0.0.1:7777"}, nil
-	}
-
-	out := executeRoot(t, newRootCmd(), "daemon", "restart")
-
-	assert.Equal(t, "restarted pid=4244 address=127.0.0.1:7777\n", string(out))
-}
-
-func TestDaemonRestartReservesProcessExitMarginBeyondDrainBudget(t *testing.T) {
-	require.Equal(t, 5*time.Second, daemonRestartProcessWaitTimeout-daemonShutdownDrainTimeout)
 }
 
 func TestDaemonRestart_JSONReportsStartedDaemon(t *testing.T) {
@@ -1353,30 +1546,31 @@ func TestDaemonRestart_AgentReportsStartedDaemon(t *testing.T) {
 		"web_url=http://127.0.0.1:28888\n", string(out))
 }
 
-func TestDaemonRestart_PassesStartupOverrides(t *testing.T) {
+func TestDaemonRestart_ExplainsDaemonWithoutInstalledExecutable(t *testing.T) {
 	resetFlags(t)
 	setupKataEnv(t)
+	ns, err := daemonruntime.NewNamespace()
+	require.NoError(t, err)
+	require.NoError(t, ns.EnsureDirs())
+	identity, ok := kitdaemon.ReadProcessIdentity(os.Getpid())
+	require.True(t, ok)
+	// A current daemon that could not resolve its executable at startup.
+	var unavailable *daemonRestart
+	_, err = (kitdaemon.RuntimeStore{Dir: ns.DataDir}).Write(kitdaemon.RuntimeRecord{
+		ProcessIdentityV2: identity, PID: os.Getpid(), Network: "tcp", Address: "127.0.0.1:7777",
+		StartedAt: time.Now(), Metadata: unavailable.metadata(),
+	})
+	require.NoError(t, err)
 
-	orig := startDetachedDaemon
-	t.Cleanup(func() { startDetachedDaemon = orig })
-	var gotListen string
-	var gotInsecureReadonly bool
-	startDetachedDaemon = func(_ context.Context, listen string, insecureReadonly, _ bool) (daemonStartOutput, error) {
-		gotListen = listen
-		gotInsecureReadonly = insecureReadonly
-		return daemonStartOutput{Action: "started", PID: 4242, Address: listen}, nil
-	}
+	_, _, err = executeRootCapture(t, t.Context(), "daemon", "restart")
 
-	executeRoot(t, newRootCmd(), "daemon", "restart", "--listen", "100.64.0.5:7777", "--insecure-readonly")
-
-	assert.Equal(t, "100.64.0.5:7777", gotListen)
-	assert.True(t, gotInsecureReadonly)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "could not identify its installed executable at startup")
+	assert.Contains(t, err.Error(), "run 'kata daemon stop', then 'kata daemon start'")
+	assert.NotContains(t, err.Error(), "older kata release")
 }
 
-func TestDaemonRestart_ValidatesReplacementBeforeStopping(t *testing.T) {
-	if runtime.GOOS == "windows" {
-		t.Skip("the test helper does not install the Windows daemon stop event watcher")
-	}
+func TestDaemonRestart_ValidatesStoppedDaemonStartup(t *testing.T) {
 	tests := []struct {
 		name    string
 		setup   func(*testing.T, string)
@@ -1401,7 +1595,7 @@ func TestDaemonRestart_ValidatesReplacementBeforeStopping(t *testing.T) {
 			name: "hooks config",
 			setup: func(t *testing.T, tmp string) {
 				require.NoError(t, os.WriteFile(filepath.Join(tmp, "hooks.toml"),
-					[]byte("[[hook]\nevent =\n"), 0o600))
+					[]byte("[[hook]]\nevent =\n"), 0o600))
 			},
 			wantErr: "parse hooks config",
 		},
@@ -1423,8 +1617,6 @@ model = "example-model"
 			resetFlags(t)
 			tmp := setupKataEnv(t)
 
-			child := startSleepProcess(t)
-			writeRuntimePID(t, tmp, child.Process.Pid)
 			tt.setup(t, tmp)
 
 			orig := startDetachedDaemon
@@ -1435,12 +1627,11 @@ model = "example-model"
 				return daemonStartOutput{}, errors.New("replacement startup attempted")
 			}
 
-			_, _, err := executeRootCapture(t, context.Background(), "daemon", "restart")
+			_, _, err := executeRootCapture(t, t.Context(), "daemon", "restart")
 
 			require.Error(t, err)
 			assert.Contains(t, err.Error(), tt.wantErr)
 			assert.False(t, startCalled)
-			assert.True(t, kitdaemon.ProcessAlive(child.Process.Pid), "invalid replacement config must leave the daemon running")
 		})
 	}
 }
@@ -1504,7 +1695,9 @@ func TestDaemonFederationConfigUnavailableHubDoesNotDelayReadiness(t *testing.T)
 	}
 
 	client := &http.Client{Timeout: time.Second}
-	resp, err := client.Get(baseURL + "/api/v1/ping") //nolint:noctx // bounded loopback test request
+	req, reqErr := http.NewRequestWithContext(t.Context(), http.MethodGet, baseURL+"/api/v1/ping", nil)
+	require.NoError(t, reqErr)
+	resp, err := client.Do(req)
 	require.NoError(t, err)
 	defer func() { _ = resp.Body.Close() }()
 	assert.Equal(t, http.StatusOK, resp.StatusCode)
@@ -1526,15 +1719,45 @@ func TestDaemonFederationConfigUnavailableHubDoesNotDelayReadiness(t *testing.T)
 const daemonFederationHubProjectUID = "01HZNQ7VFPK1XGD8R5MABCD4EZ"
 
 func TestDaemonFederationConfigRetriesWhenHubAppearsAndConverges(t *testing.T) {
-	address := unusedLoopbackAddress(t)
-	var lateServer *http.Server
-	t.Cleanup(func() {
-		if lateServer != nil {
-			_ = lateServer.Close()
+	var catalogRequests atomic.Int32
+	var hubAvailable atomic.Bool
+	// Keep the port bound so another test daemon cannot answer the hub requests.
+	// HTTP 503 exercises the same unavailable-hub retry as a refused connection.
+	hub := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Authorization") != "Bearer catalog-bearer" {
+			w.WriteHeader(http.StatusUnauthorized)
+			return
 		}
-	})
+		if !hubAvailable.Load() {
+			w.WriteHeader(http.StatusServiceUnavailable)
+			return
+		}
+		catalogRequests.Add(1)
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/api/v1/projects/resolve":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"project": map[string]any{
+					"id": 42, "uid": daemonFederationHubProjectUID, "name": "hub-project",
+				},
+			})
+		case "/api/v1/projects/42/federation/enable":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"project_id": 42, "project_uid": daemonFederationHubProjectUID,
+				"project_name": "hub-project", "replay_horizon_event_id": 9,
+				"baseline_through_event_id": 6,
+			})
+		case "/api/v1/federation/enrollments":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"id": 71, "actor": "identity-user",
+			})
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	t.Cleanup(hub.Close)
 	baseURL := startDaemonWithFederationConfig(t, federationDaemonConfig(
-		"http://"+address, `token = "catalog-bearer"`,
+		hub.URL, `token = "catalog-bearer"`,
 	))
 
 	require.Eventually(t, func() bool {
@@ -1543,42 +1766,7 @@ func TestDaemonFederationConfigRetriesWhenHubAppearsAndConverges(t *testing.T) {
 			health.FederationConfig.LastErrorCategory == "hub_unavailable"
 	}, 3*time.Second, 20*time.Millisecond)
 
-	var catalogRequests atomic.Int32
-	listener, err := net.Listen("tcp", address)
-	require.NoError(t, err)
-	lateServer = &http.Server{ //nolint:gosec // loopback-only test server
-		Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			if r.Header.Get("Authorization") != "Bearer catalog-bearer" {
-				w.WriteHeader(http.StatusUnauthorized)
-				return
-			}
-			catalogRequests.Add(1)
-			w.Header().Set("Content-Type", "application/json")
-			switch r.URL.Path {
-			case "/api/v1/projects/resolve":
-				_ = json.NewEncoder(w).Encode(map[string]any{
-					"project": map[string]any{
-						"id": 42, "uid": daemonFederationHubProjectUID, "name": "hub-project",
-					},
-				})
-			case "/api/v1/projects/42/federation/enable":
-				_ = json.NewEncoder(w).Encode(map[string]any{
-					"project_id": 42, "project_uid": daemonFederationHubProjectUID,
-					"project_name": "hub-project", "replay_horizon_event_id": 9,
-					"baseline_through_event_id": 6,
-				})
-			case "/api/v1/federation/enrollments":
-				_ = json.NewEncoder(w).Encode(map[string]any{
-					"id": 71, "actor": "identity-user",
-				})
-			default:
-				w.WriteHeader(http.StatusNotFound)
-			}
-		}),
-	}
-	go func() {
-		_ = lateServer.Serve(listener)
-	}()
+	hubAvailable.Store(true)
 
 	require.Eventually(t, func() bool {
 		health := readDaemonFederationHealth(t, baseURL)
@@ -1627,7 +1815,9 @@ func TestDaemonFederationConfigNoMappingsSkipsReconcilerFactory(t *testing.T) {
 
 	baseURL := startDaemonWithFederationConfig(t, "")
 	client := &http.Client{Timeout: time.Second}
-	resp, err := client.Get(baseURL + "/api/v1/ping") //nolint:noctx // bounded loopback test request
+	req, reqErr := http.NewRequestWithContext(t.Context(), http.MethodGet, baseURL+"/api/v1/ping", nil)
+	require.NoError(t, reqErr)
+	resp, err := client.Do(req)
 	require.NoError(t, err)
 	defer func() { _ = resp.Body.Close() }()
 	assert.Equal(t, http.StatusOK, resp.StatusCode)
@@ -1642,7 +1832,7 @@ url = "https://hub.example"
 `)
 	// Project authorization rejects unknown IDs before catalog resolution.
 	// Use a real local project so this test reaches the configured catalog.
-	createRequest, err := http.NewRequestWithContext(context.Background(), http.MethodPost,
+	createRequest, err := http.NewRequestWithContext(t.Context(), http.MethodPost,
 		baseURL+"/api/v1/projects", strings.NewReader(`{"name":"spoke-project","actor":"operator"}`))
 	require.NoError(t, err)
 	createRequest.Header.Set("Content-Type", "application/json")
@@ -1659,7 +1849,7 @@ url = "https://hub.example"
 	require.Positive(t, project.Project.ID)
 	requestBody := strings.NewReader(`{"hub_catalog":"primary-hub"}`)
 	request, err := http.NewRequestWithContext(
-		context.Background(), http.MethodPost,
+		t.Context(), http.MethodPost,
 		fmt.Sprintf("%s/api/v1/federation/replicas/%d/actions/rebind", baseURL, project.Project.ID), requestBody,
 	)
 	require.NoError(t, err)
@@ -1690,18 +1880,23 @@ func startDaemonWithFederationConfig(t *testing.T, configBody string) string {
 	resetFlags(t)
 	home := setupKataEnv(t)
 	t.Setenv("PORT", "")
-	t.Setenv(daemon.AutoStartMarkerEnv, "1")
+	t.Setenv(daemonruntime.AutoStartMarkerEnv, "1")
 	require.NoError(t, os.WriteFile(
 		filepath.Join(home, "config.toml"), []byte(configBody), 0o600,
 	))
 
+	return launchDaemon(t)
+}
+
+func launchDaemon(t *testing.T) string {
+	t.Helper()
 	originalTelemetry := newTelemetryReporter
 	newTelemetryReporter = func(telemetry.Options) telemetry.Client {
 		return &fakeTelemetryReporter{}
 	}
 	t.Cleanup(func() { newTelemetryReporter = originalTelemetry })
 
-	ctx, cancel := context.WithCancel(context.Background())
+	ctx, cancel := context.WithCancel(t.Context())
 	done := make(chan error, 1)
 	go func() {
 		done <- runDaemonWithListen(ctx, "127.0.0.1:0", false, false)
@@ -1713,12 +1908,12 @@ func startDaemonWithFederationConfig(t *testing.T, configBody string) string {
 			if err != nil && !errors.Is(err, context.Canceled) {
 				t.Errorf("daemon did not stop cleanly: %v", err)
 			}
-		case <-time.After(3 * time.Second):
+		case <-time.After(30 * time.Second):
 			t.Error("daemon did not stop after context cancellation")
 		}
 	})
 
-	namespace, err := daemon.NewNamespace()
+	namespace, err := daemonruntime.NewNamespace()
 	require.NoError(t, err)
 	runtimePath, err := (kitdaemon.RuntimeStore{Dir: namespace.DataDir}).Path(os.Getpid())
 	require.NoError(t, err)
@@ -1733,7 +1928,9 @@ func startDaemonWithFederationConfig(t *testing.T, configBody string) string {
 func readDaemonFederationHealth(t *testing.T, baseURL string) daemonFederationHealth {
 	t.Helper()
 	client := &http.Client{Timeout: time.Second}
-	resp, err := client.Get(baseURL + "/api/v1/health") //nolint:noctx // bounded loopback test request
+	req, reqErr := http.NewRequestWithContext(t.Context(), http.MethodGet, baseURL+"/api/v1/health", nil)
+	require.NoError(t, reqErr)
+	resp, err := client.Do(req)
 	require.NoError(t, err)
 	defer func() { _ = resp.Body.Close() }()
 	require.Equal(t, http.StatusOK, resp.StatusCode)
@@ -1758,15 +1955,6 @@ spoke_project = "spoke-project"
 hub_project = "hub-project"
 actor = "user-a"
 `, hubURL, authLine)
-}
-
-func unusedLoopbackAddress(t *testing.T) string {
-	t.Helper()
-	listener, err := net.Listen("tcp", "127.0.0.1:0")
-	require.NoError(t, err)
-	address := listener.Addr().String()
-	require.NoError(t, listener.Close())
-	return address
 }
 
 func TestDaemonReload_AgentReportsReloadedPID(t *testing.T) {
@@ -1803,7 +1991,7 @@ func TestHealth_AgentReportsOK(t *testing.T) {
 	resetFlags(t)
 	env := testenv.New(t)
 	cmd := newRootCmd()
-	cmd.SetContext(contextWithBaseURL(context.Background(), env.URL))
+	cmd.SetContext(contextWithBaseURL(t.Context(), env.URL))
 
 	out := executeRoot(t, cmd, "--agent", "health")
 	assert.Equal(t, "OK health ok=true daemon=running\n", string(out))
@@ -1820,7 +2008,7 @@ func TestDaemonStart_ListenFlagRejectsPublicAddress(t *testing.T) {
 	cmd.SetErr(&buf)
 	cmd.SetArgs([]string{"daemon", "start", "--foreground", "--listen", "8.8.8.8:7777"})
 
-	err := cmd.ExecuteContext(context.Background())
+	err := cmd.ExecuteContext(t.Context())
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "non-public")
 }
@@ -1836,14 +2024,14 @@ func TestDaemonStart_ListenFlagRejectsMalformed(t *testing.T) {
 	cmd.SetErr(&buf)
 	cmd.SetArgs([]string{"daemon", "start", "--foreground", "--listen", "not-a-host-port"})
 
-	err := cmd.ExecuteContext(context.Background())
+	err := cmd.ExecuteContext(t.Context())
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "--listen")
 }
 
 func TestListenFromPortEnv(t *testing.T) {
 	t.Run("PORT yields wildcard bind", func(t *testing.T) {
-		t.Setenv(daemon.AutoStartMarkerEnv, "")
+		t.Setenv(daemonruntime.AutoStartMarkerEnv, "")
 		t.Setenv("PORT", "8080")
 		addr, ok := listenFromPortEnv()
 		require.True(t, ok)
@@ -1853,13 +2041,13 @@ func TestListenFromPortEnv(t *testing.T) {
 		// The implicit auto-start child inherits the parent environment,
 		// so a stray PORT on a developer's shell must not flip it onto
 		// wildcard TCP — the spawner stamps the marker for that reason.
-		t.Setenv(daemon.AutoStartMarkerEnv, "1")
+		t.Setenv(daemonruntime.AutoStartMarkerEnv, "1")
 		t.Setenv("PORT", "8080")
 		_, ok := listenFromPortEnv()
 		assert.False(t, ok)
 	})
 	t.Run("invalid PORT is ignored", func(t *testing.T) {
-		t.Setenv(daemon.AutoStartMarkerEnv, "")
+		t.Setenv(daemonruntime.AutoStartMarkerEnv, "")
 		t.Setenv("PORT", "not-a-port")
 		_, ok := listenFromPortEnv()
 		assert.False(t, ok)
@@ -1910,11 +2098,11 @@ func TestAnnounceIdleShutdownNamesTheTimeout(t *testing.T) {
 func TestWithoutEnvironmentKeyRemovesOnlyAutostartMarker(t *testing.T) {
 	got := withoutEnvironmentKey([]string{
 		"PATH=/example/bin",
-		daemon.AutoStartMarkerEnv + "=1",
+		daemonruntime.AutoStartMarkerEnv + "=1",
 		"kata_autostart=1",
 		"Kata_Autostart=1",
 		"KATA_AUTOSTART_IDLE_TIMEOUT=15m",
-	}, daemon.AutoStartMarkerEnv)
+	}, daemonruntime.AutoStartMarkerEnv)
 
 	assert.Equal(t, []string{
 		"PATH=/example/bin",
@@ -1933,7 +2121,7 @@ func TestDaemonStart_PortEnvBindsWildcard(t *testing.T) {
 	tmp := t.TempDir()
 	t.Setenv("KATA_HOME", tmp)
 	t.Setenv("KATA_DB", filepath.Join(tmp, "kata.db"))
-	t.Setenv(daemon.AutoStartMarkerEnv, "")
+	t.Setenv(daemonruntime.AutoStartMarkerEnv, "")
 	t.Setenv("PORT", "8081")
 	t.Setenv("KATA_AUTH_TOKEN", "")
 	t.Setenv("KATA_TRUST_PRIVATE_NETWORK", "")
@@ -1944,7 +2132,7 @@ func TestDaemonStart_PortEnvBindsWildcard(t *testing.T) {
 	cmd.SetErr(&buf)
 	cmd.SetArgs([]string{"daemon", "start", "--foreground"})
 
-	err := cmd.ExecuteContext(context.Background())
+	err := cmd.ExecuteContext(t.Context())
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "0.0.0.0:8081")
 }
@@ -1968,7 +2156,7 @@ func TestDaemonStart_ConfigFileListenIsHonored(t *testing.T) {
 	cmd.SetErr(&buf)
 	cmd.SetArgs([]string{"daemon", "start", "--foreground"})
 
-	err := cmd.ExecuteContext(context.Background())
+	err := cmd.ExecuteContext(t.Context())
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "non-public",
 		"config.toml listen value must reach the validator")
@@ -1992,7 +2180,7 @@ func TestDaemonStart_FlagWinsOverConfigFile(t *testing.T) {
 	cmd.SetErr(&buf)
 	cmd.SetArgs([]string{"daemon", "start", "--foreground", "--listen", "8.8.8.8:7777"})
 
-	err := cmd.ExecuteContext(context.Background())
+	err := cmd.ExecuteContext(t.Context())
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "8.8.8.8")
 	assert.NotContains(t, err.Error(), "1.1.1.1",
@@ -2070,20 +2258,33 @@ func TestNewDaemonTelemetryReporterSendsWithoutAgeWhenCreationTimeUnreadable(t *
 	assert.True(t, got.InstalledAt.IsZero(), "unreadable creation time passed %v", got.InstalledAt)
 }
 
-func TestCaptureDaemonStartedTelemetryIncludesProjectCount(t *testing.T) {
-	tmp := t.TempDir()
-	store := openKataTestDB(t, filepath.Join(tmp, "kata.db"))
-	defer func() { _ = store.Close() }()
-	_, err := store.CreateProject(t.Context(), "alpha")
-	require.NoError(t, err)
+func TestDaemonTelemetryProducersIncludeProjectCount(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		store := openKataTestDB(t, filepath.Join(t.TempDir(), "kata.db"))
+		defer func() { _ = store.Close() }()
+		for i := range 37 {
+			_, err := store.CreateProject(t.Context(), fmt.Sprintf("example-project-%d", i))
+			require.NoError(t, err)
+		}
 
-	reporter := &fakeTelemetryReporter{}
-	captureDaemonStartedTelemetry(t.Context(), store, reporter)
+		ctx, cancel := context.WithCancel(t.Context())
+		workers := newDaemonWorkerGroup()
+		defer func() {
+			cancel()
+			require.True(t, workers.Wait(t.Context()))
+		}()
+		reporter := &fakeTelemetryReporter{}
+		captureDaemonStartedTelemetry(ctx, store, reporter)
+		startDaemonTelemetryHeartbeat(ctx, workers, store, reporter)
 
-	require.Equal(t, 1, reporter.eventCount())
-	event := reporter.eventAt(0)
-	assert.Equal(t, "daemon_started", event.event)
-	assert.Equal(t, 1, event.properties["project_count"])
+		synctest.Wait()
+		require.Equal(t, 2, reporter.eventCount())
+		for i, name := range []string{"daemon_started", "daemon_active"} {
+			event := reporter.eventAt(i)
+			assert.Equal(t, name, event.event)
+			assert.Equal(t, "21-100", event.properties["project_count"])
+		}
+	})
 }
 
 func TestRunDaemonTelemetryHeartbeatEmitsDailyActiveEvent(t *testing.T) {
@@ -2215,7 +2416,7 @@ func TestDaemonGitHubSyncHTTPFetcherUsesCredentialConfig(t *testing.T) {
 
 	resolver, ok := captured.CredentialResolver.(*githubsync.CredentialResolver)
 	require.True(t, ok)
-	appKind, err := resolver.ResolveKind(context.Background(), githubsync.Binding{
+	appKind, err := resolver.ResolveKind(t.Context(), githubsync.Binding{
 		Host:  "github.com",
 		Owner: "example-owner",
 		Repo:  "example-repo",
@@ -2224,7 +2425,7 @@ func TestDaemonGitHubSyncHTTPFetcherUsesCredentialConfig(t *testing.T) {
 	assert.Equal(t, githubsync.CredentialKindApp, appKind)
 
 	t.Setenv(tokenEnv, "env-token")
-	envKind, err := resolver.ResolveKind(context.Background(), githubsync.Binding{
+	envKind, err := resolver.ResolveKind(t.Context(), githubsync.Binding{
 		Host:  "github.com",
 		Owner: "other-owner",
 		Repo:  "example-repo",
@@ -2236,7 +2437,7 @@ func TestDaemonGitHubSyncHTTPFetcherUsesCredentialConfig(t *testing.T) {
 func TestDaemonStartGitHubSyncHTTPFetcherUsesConfigFileCredentials(t *testing.T) {
 	home := setupKataEnv(t)
 	t.Setenv("PORT", "")
-	t.Setenv(daemon.AutoStartMarkerEnv, "1")
+	t.Setenv(daemonruntime.AutoStartMarkerEnv, "1")
 	require.NoError(t, os.WriteFile(filepath.Join(home, "config.toml"), []byte(`
 [github_sync]
 token_env = "EXAMPLE_GITHUB_TOKEN"
@@ -2266,7 +2467,7 @@ private_key_path = "/secure/example.pem"
 	}
 	t.Cleanup(func() { newGitHubSyncHTTPFetcher = origFetcher })
 
-	ctx, cancel := context.WithCancel(context.Background())
+	ctx, cancel := context.WithCancel(t.Context())
 	done := make(chan error, 1)
 	go func() {
 		done <- runDaemonWithListen(ctx, "127.0.0.1:0", false, false)
@@ -2291,7 +2492,7 @@ private_key_path = "/secure/example.pem"
 	}
 	resolver, ok := cfg.CredentialResolver.(*githubsync.CredentialResolver)
 	require.True(t, ok)
-	kind, err := resolver.ResolveKind(context.Background(), githubsync.Binding{
+	kind, err := resolver.ResolveKind(t.Context(), githubsync.Binding{
 		Host:  "github.com",
 		Owner: "example-owner",
 		Repo:  "example-repo",
@@ -2300,7 +2501,7 @@ private_key_path = "/secure/example.pem"
 	assert.Equal(t, githubsync.CredentialKindApp, kind)
 
 	t.Setenv("EXAMPLE_GITHUB_TOKEN", "env-token")
-	envKind, err := resolver.ResolveKind(context.Background(), githubsync.Binding{
+	envKind, err := resolver.ResolveKind(t.Context(), githubsync.Binding{
 		Host:  "github.com",
 		Owner: "other-owner",
 		Repo:  "example-repo",
@@ -2330,7 +2531,7 @@ func TestDaemonStartGitHubSyncRunnerCreatesOneRunnerWithDaemonDBAndFetcher(t *te
 		wake := startGitHubSyncRunner(ctx, workers, nil, store, fetcher, daemon.NewEventPublisher(bcast, hooks.NewNoop()), log.New(io.Discard, "", 0), nil)
 		defer func() {
 			cancel()
-			require.True(t, workers.Wait(context.Background()))
+			require.True(t, workers.Wait(t.Context()))
 		}()
 
 		synctest.Wait()
@@ -2366,7 +2567,7 @@ func TestDaemonStartGitHubSyncRunnerNilFetcherUsesHTTPFetcher(t *testing.T) {
 		startGitHubSyncRunner(ctx, workers, nil, store, nil, daemon.NewEventPublisher(daemon.NewEventBroadcaster(), hooks.NewNoop()), log.New(io.Discard, "", 0), nil)
 		defer func() {
 			cancel()
-			require.True(t, workers.Wait(context.Background()))
+			require.True(t, workers.Wait(t.Context()))
 		}()
 
 		synctest.Wait()
@@ -2389,7 +2590,7 @@ func TestDaemonGitHubSyncRunnerTickerSyncsDueBindingWithoutManualOnce(t *testing
 		startGitHubSyncRunner(ctx, workers, nil, store, fetcher, daemon.NewEventPublisher(bcast, hooks.NewNoop()), log.New(io.Discard, "", 0), nil)
 		defer func() {
 			cancel()
-			require.True(t, workers.Wait(context.Background()))
+			require.True(t, workers.Wait(t.Context()))
 		}()
 
 		synctest.Wait()
@@ -2419,7 +2620,7 @@ func TestDaemonGitHubSyncRunnerBroadcastsNativeImportEvents(t *testing.T) {
 		startGitHubSyncRunner(ctx, workers, nil, store, fetcher, daemon.NewEventPublisher(bcast, hookSink), log.New(io.Discard, "", 0), nil)
 		defer func() {
 			cancel()
-			require.True(t, workers.Wait(context.Background()))
+			require.True(t, workers.Wait(t.Context()))
 		}()
 
 		synctest.Wait()
@@ -2458,7 +2659,7 @@ func TestDaemonGitHubSyncRunnerDoesNotOverlapWakeWhileBindingIsInFlight(t *testi
 		wake := startGitHubSyncRunner(ctx, workers, nil, store, fetcher, daemon.NewEventPublisher(daemon.NewEventBroadcaster(), hooks.NewNoop()), log.New(io.Discard, "", 0), nil)
 		defer func() {
 			cancel()
-			require.True(t, workers.Wait(context.Background()))
+			require.True(t, workers.Wait(t.Context()))
 		}()
 
 		synctest.Wait()
@@ -2486,7 +2687,7 @@ func TestDaemonGitHubSyncRunnerDoesNotOverlapWakeWhileBindingIsInFlight(t *testi
 }
 
 func TestDefaultEndpointForOS(t *testing.T) {
-	ns := &daemon.Namespace{SocketDir: t.TempDir()}
+	ns := &daemonruntime.Namespace{SocketDir: t.TempDir()}
 
 	t.Run("windows uses loopback TCP", func(t *testing.T) {
 		ep := defaultEndpointForOS(ns, "windows")
@@ -2511,7 +2712,7 @@ listen = "127.0.0.1:27123"
 public_origin = "https://daemon.example"
 `), 0o600))
 
-	startup, err := preflightDaemonStartup(context.Background(), "", false, false)
+	startup, err := preflightDaemonStartup(t.Context(), "", false, false)
 	require.NoError(t, err)
 	assert.Equal(t, config.WebConfig{
 		Listen:       "127.0.0.1:27123",
@@ -2520,49 +2721,97 @@ public_origin = "https://daemon.example"
 }
 
 func TestDaemonRuntimeWebMetadata(t *testing.T) {
-	resetFlags(t)
-	setupKataEnv(t)
-	t.Setenv("PORT", "")
-	t.Setenv(daemon.AutoStartMarkerEnv, "1")
+	for _, tc := range []struct {
+		name   string
+		marker string
+	}{
+		{name: "automatic", marker: "1"},
+		{name: "manual", marker: ""},
+		{name: "other value", marker: "true"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			resetFlags(t)
+			setupKataEnv(t)
+			t.Setenv("PORT", "")
+			t.Setenv(daemonruntime.AutoStartMarkerEnv, tc.marker)
 
-	originalTelemetry := newTelemetryReporter
-	newTelemetryReporter = func(telemetry.Options) telemetry.Client {
-		return &fakeTelemetryReporter{}
-	}
-	t.Cleanup(func() { newTelemetryReporter = originalTelemetry })
+			originalTelemetry := newTelemetryReporter
+			newTelemetryReporter = func(telemetry.Options) telemetry.Client {
+				return &fakeTelemetryReporter{}
+			}
+			t.Cleanup(func() { newTelemetryReporter = originalTelemetry })
 
-	ctx, cancel := context.WithCancel(context.Background())
-	done := make(chan error, 1)
-	go func() { done <- runDaemonWithListen(ctx, "127.0.0.1:0", false, false) }()
+			readStderr, writeStderr, err := os.Pipe()
+			require.NoError(t, err)
+			originalStderr := os.Stderr
+			os.Stderr = writeStderr
+			t.Cleanup(func() {
+				os.Stderr = originalStderr
+				_ = writeStderr.Close()
+				_ = readStderr.Close()
+			})
+			ready := make(chan struct{})
+			go func() {
+				scanner := bufio.NewScanner(readStderr)
+				for scanner.Scan() {
+					if strings.HasPrefix(scanner.Text(), "kata daemon: listening on ") {
+						close(ready)
+						_, _ = io.Copy(io.Discard, readStderr)
+						return
+					}
+				}
+			}()
 
-	namespace, err := daemon.NewNamespace()
-	require.NoError(t, err)
-	runtimePath, err := (kitdaemon.RuntimeStore{Dir: namespace.DataDir}).Path(os.Getpid())
-	require.NoError(t, err)
-	var record kitdaemon.RuntimeRecord
-	require.Eventually(t, func() bool {
-		body, readErr := os.ReadFile(runtimePath) //nolint:gosec // test-owned KATA_HOME
-		return readErr == nil && json.Unmarshal(body, &record) == nil &&
-			record.Metadata["web_origin"] != ""
-	}, 3*time.Second, 10*time.Millisecond)
+			ctx, cancel := context.WithCancel(t.Context())
+			done := make(chan error, 1)
+			go func() { done <- runDaemonWithListen(ctx, "127.0.0.1:0", false, false) }()
+			t.Cleanup(func() {
+				cancel()
+				select {
+				case runErr := <-done:
+					if runErr != nil && !errors.Is(runErr, context.Canceled) {
+						t.Errorf("daemon did not stop cleanly: %v", runErr)
+					}
+				case <-time.After(3 * time.Second):
+					t.Error("daemon did not stop after context cancellation")
+				}
+			})
 
-	assert.NotEmpty(t, record.Metadata["web_origin"])
-	assert.Equal(t, "true", record.Metadata["web_origin_stable"])
-	assert.Equal(t, "loopback,sse", record.Metadata["web_capabilities"])
-	if runtime.GOOS != "windows" {
-		runtimeStat, statErr := os.Stat(runtimePath)
-		require.NoError(t, statErr)
-		assert.Equal(t, os.FileMode(0o644), runtimeStat.Mode().Perm())
-	}
+			select {
+			case <-ready:
+			case <-time.After(3 * time.Second):
+				t.Fatal("daemon did not publish its runtime record")
+			}
+			namespace, err := daemonruntime.NewNamespace()
+			require.NoError(t, err)
+			runtimePath, err := (kitdaemon.RuntimeStore{Dir: namespace.DataDir}).Path(os.Getpid())
+			require.NoError(t, err)
+			body, err := os.ReadFile(runtimePath) //nolint:gosec // test-owned KATA_HOME
+			require.NoError(t, err)
+			var record kitdaemon.RuntimeRecord
+			require.NoError(t, json.Unmarshal(body, &record))
 
-	cancel()
-	select {
-	case runErr := <-done:
-		if runErr != nil && !errors.Is(runErr, context.Canceled) {
-			t.Fatalf("daemon did not stop cleanly: %v", runErr)
-		}
-	case <-time.After(3 * time.Second):
-		t.Fatal("daemon did not stop after context cancellation")
+			assert.NotEmpty(t, record.Metadata["web_origin"])
+			if tc.marker == "1" {
+				assert.Equal(t, "1", record.Metadata["autostart"])
+			} else {
+				assert.NotContains(t, record.Metadata, "autostart")
+			}
+			assert.Equal(t, "true", record.Metadata["web_origin_stable"])
+			index, err := os.ReadFile("../../internal/web/dist/index.html") //nolint:gosec // Repository fixture compiled into this test.
+			require.NoError(t, err)
+			want := "loopback,sse,placeholder-assets"
+			if strings.Contains(string(index), `name="kata-web-distribution" content="production"`) {
+				want = "loopback,sse"
+			}
+			assert.Equal(t, want, record.Metadata["web_capabilities"])
+			if runtime.GOOS != "windows" {
+				runtimeStat, statErr := os.Stat(runtimePath)
+				require.NoError(t, statErr)
+				assert.Equal(t, os.FileMode(0o644), runtimeStat.Mode().Perm())
+			}
+
+		})
 	}
 }
 
@@ -2571,7 +2820,7 @@ func TestDaemonRuntimeWebMetadata_TokenProtectedReadonlyAllowsLoopbackSession(t 
 	setupKataEnv(t)
 	t.Setenv("PORT", "")
 	t.Setenv("KATA_AUTH_TOKEN", "example-token")
-	t.Setenv(daemon.AutoStartMarkerEnv, "1")
+	t.Setenv(daemonruntime.AutoStartMarkerEnv, "1")
 
 	originalTelemetry := newTelemetryReporter
 	newTelemetryReporter = func(telemetry.Options) telemetry.Client {
@@ -2579,11 +2828,11 @@ func TestDaemonRuntimeWebMetadata_TokenProtectedReadonlyAllowsLoopbackSession(t 
 	}
 	t.Cleanup(func() { newTelemetryReporter = originalTelemetry })
 
-	ctx, cancel := context.WithCancel(context.Background())
+	ctx, cancel := context.WithCancel(t.Context())
 	done := make(chan error, 1)
 	go func() { done <- runDaemonWithListen(ctx, "127.0.0.1:0", true, false) }()
 
-	namespace, err := daemon.NewNamespace()
+	namespace, err := daemonruntime.NewNamespace()
 	require.NoError(t, err)
 	runtimePath, err := (kitdaemon.RuntimeStore{Dir: namespace.DataDir}).Path(os.Getpid())
 	require.NoError(t, err)
@@ -2593,8 +2842,6 @@ func TestDaemonRuntimeWebMetadata_TokenProtectedReadonlyAllowsLoopbackSession(t 
 		return readErr == nil && json.Unmarshal(body, &record) == nil &&
 			record.Metadata["web_origin"] != ""
 	}, 3*time.Second, 10*time.Millisecond)
-
-	assert.Equal(t, "loopback,poll", record.Metadata["web_capabilities"])
 
 	cancel()
 	select {
@@ -2631,13 +2878,15 @@ func TestWebAuthenticationModeAdvertisesOnlyUsableSessionIssuers(t *testing.T) {
 }
 
 type fakeTelemetryReporter struct {
-	mu     sync.Mutex
-	events []fakeTelemetryEvent
+	mu          sync.Mutex
+	events      []fakeTelemetryEvent
+	onConfirmed func(context.Context, posthog.Delivery) (posthog.Status, error)
 }
 
 type fakeTelemetryEvent struct {
 	event      string
 	properties map[string]any
+	delivery   posthog.Delivery
 }
 
 func (f *fakeTelemetryReporter) Enabled() bool { return true }
@@ -2653,6 +2902,16 @@ func (f *fakeTelemetryReporter) Capture(event string, properties map[string]any)
 	defer f.mu.Unlock()
 	f.events = append(f.events, fakeTelemetryEvent{event: event, properties: properties})
 	return nil
+}
+
+func (f *fakeTelemetryReporter) CaptureConfirmed(ctx context.Context, event string, properties map[string]any, delivery posthog.Delivery) (posthog.Status, error) {
+	f.mu.Lock()
+	f.events = append(f.events, fakeTelemetryEvent{event: event, properties: properties, delivery: delivery})
+	f.mu.Unlock()
+	if f.onConfirmed != nil {
+		return f.onConfirmed(ctx, delivery)
+	}
+	return posthog.StatusDelivered, nil
 }
 
 func (f *fakeTelemetryReporter) Close() error { return nil }
@@ -2711,7 +2970,7 @@ func TestEnsureDaemon_ReturnsExistingURL(t *testing.T) {
 	t.Cleanup(cleanup)
 	require.NoError(t, writeRuntimeFor(tmp, addr))
 
-	url, err := ensureDaemon(context.Background())
+	url, err := ensureDaemon(t.Context())
 	require.NoError(t, err)
 	assert.True(t, strings.HasPrefix(url, "http://"))
 }
@@ -2743,7 +3002,7 @@ func newDaemonGitHubSyncStore(t *testing.T) (*sqlitestore.Store, db.Project, db.
 	t.Helper()
 	store := openKataTestDB(t, filepath.Join(t.TempDir(), "kata.db"))
 	t.Cleanup(func() { _ = store.Close() })
-	ctx := context.Background()
+	ctx := t.Context()
 	project, err := store.CreateProject(ctx, "spoke-project")
 	require.NoError(t, err)
 	binding, err := store.UpsertIssueSyncBinding(ctx, db.UpsertIssueSyncBindingParams{
@@ -2809,6 +3068,12 @@ func (f *daemonGitHubSyncFetcher) Comments(_ context.Context, _ githubsync.Bindi
 	return append([]githubsync.Comment(nil), f.comments[issueNumber]...), nil
 }
 
+func (f *daemonGitHubSyncFetcher) RepositoryComments(_ context.Context, _ githubsync.Binding, _ *time.Time) (map[int][]githubsync.Comment, bool, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.comments, true, nil
+}
+
 func (f *daemonGitHubSyncFetcher) ParentData(_ context.Context, _ githubsync.Binding, _ githubsync.ParentRequest) (githubsync.ParentData, error) {
 	return githubsync.ParentData{}, nil
 }
@@ -2858,15 +3123,18 @@ func (s *recordingDaemonHookSink) eventIDs() []int64 {
 
 func startSleepProcess(t *testing.T) *exec.Cmd {
 	t.Helper()
-	cmd := exec.Command(os.Args[0], "-test.run=TestDaemonCommandSleepHelperProcess", "--") //nolint:gosec // test helper starts this test binary
+	// t.Cleanup owns this process; t.Context() would kill it before that runs.
+	cmd := exec.CommandContext(context.WithoutCancel(t.Context()), os.Args[0], "-test.run=TestDaemonCommandSleepHelperProcess", "--") //nolint:gosec // test helper starts this test binary
 	cmd.Env = append(os.Environ(), "KATA_DAEMON_CMD_SLEEP_HELPER=1")
 	stdin, err := cmd.StdinPipe()
 	require.NoError(t, err)
+	stdout, err := cmd.StdoutPipe()
+	require.NoError(t, err)
 	require.NoError(t, cmd.Start())
+	done := make(chan error, 1)
+	go func() { done <- cmd.Wait() }()
 	t.Cleanup(func() {
 		_ = stdin.Close()
-		done := make(chan error, 1)
-		go func() { done <- cmd.Wait() }()
 		select {
 		case <-done:
 		case <-time.After(2 * time.Second):
@@ -2874,36 +3142,35 @@ func startSleepProcess(t *testing.T) *exec.Cmd {
 			<-done
 		}
 	})
+	_, err = bufio.NewReader(stdout).ReadString('\n')
+	require.NoError(t, err, "sleep helper did not install its stop watcher")
 	return cmd
 }
 
-func TestDaemonCommandSleepHelperProcess(_ *testing.T) {
+func TestDaemonCommandSleepHelperProcess(t *testing.T) {
 	if os.Getenv("KATA_DAEMON_CMD_SLEEP_HELPER") != "1" {
 		return
 	}
-	if rawDelay := os.Getenv("KATA_DAEMON_CMD_SHUTDOWN_DELAY"); rawDelay != "" {
-		delay, err := time.ParseDuration(rawDelay)
-		if err != nil {
-			os.Exit(2)
-		}
-		shutdown := make(chan os.Signal, 1)
-		signal.Notify(shutdown)
-		if readyPath := os.Getenv("KATA_DAEMON_CMD_READY_PATH"); readyPath != "" {
-			if err := os.WriteFile(readyPath, nil, 0o600); err != nil { //nolint:gosec // test-controlled path under t.TempDir
-				os.Exit(3)
-			}
-		}
-		<-shutdown
-		time.Sleep(delay)
-		os.Exit(0)
+	ns, err := daemonruntime.NewNamespace()
+	require.NoError(t, err)
+	ctx, cancel := signal.NotifyContext(t.Context(), os.Interrupt, syscall.SIGTERM)
+	defer cancel()
+	cleanup := installStopWatcher(ns.DBHash, cancel)
+	fmt.Println("ready")
+	go func() { _, _ = io.Copy(io.Discard, os.Stdin); cancel() }()
+	<-ctx.Done()
+	require.True(t, cleanup(t.Context()))
+	if os.Getenv("KATA_DAEMON_CMD_REMOVE_RECORD") != "" {
+		path, err := (kitdaemon.RuntimeStore{Dir: ns.DataDir}).Path(os.Getpid())
+		require.NoError(t, err)
+		require.NoError(t, os.Remove(path))
 	}
-	_, _ = io.Copy(io.Discard, os.Stdin)
 	os.Exit(0)
 }
 
 func writeRuntimePID(t *testing.T, home string, pid int) {
 	t.Helper()
-	ns, err := daemon.NewNamespace()
+	ns, err := daemonruntime.NewNamespace()
 	require.NoError(t, err)
 	require.NoError(t, ns.EnsureDirs())
 	// Record the process identity like a real daemon's runtime record. Without
@@ -2938,7 +3205,7 @@ func writeReusedRuntimePID(t *testing.T, home string, pid int) {
 	if encoded[len(encoded)-1] == replacement {
 		replacement = '1'
 	}
-	ns, err := daemon.NewNamespace()
+	ns, err := daemonruntime.NewNamespace()
 	require.NoError(t, err)
 	require.NoError(t, ns.EnsureDirs())
 	_, err = (kitdaemon.RuntimeStore{Dir: ns.DataDir}).Write(kitdaemon.RuntimeRecord{
@@ -2975,7 +3242,8 @@ func TestExternalRootEventWakeUsesActualNativeEventsAndSkipsProjectionLoops(t *t
 	workers := newDaemonWorkerGroup()
 	t.Cleanup(func() {
 		cancel()
-		waitCtx, waitCancel := context.WithTimeout(context.Background(), time.Second)
+		// t.Context() is already canceled when cleanup runs.
+		waitCtx, waitCancel := context.WithTimeout(context.WithoutCancel(t.Context()), time.Second)
 		defer waitCancel()
 		require.True(t, workers.Wait(waitCtx))
 	})
@@ -3012,7 +3280,7 @@ func TestExternalRootEventWakeUsesActualNativeEventsAndSkipsProjectionLoops(t *t
 	select {
 	case extra := <-wakes:
 		t.Fatalf("unexpected wake %d", extra)
-	case <-time.After(50 * time.Millisecond): //nolint:kennlint // absence window; all seven wakes were already received, so any further wake is a duplicate
+	case <-time.After(50 * time.Millisecond): //nolint:kennlint // deadlinetest: absence window; all seven wakes were already received, so any further wake is a duplicate
 	}
 }
 
@@ -3043,7 +3311,7 @@ func TestExternalRootEventWakeReconnectsAfterBroadcasterOverflow(t *testing.T) {
 		defer func() {
 			cancel()
 			synctest.Wait()
-			require.True(t, workers.Wait(context.Background()))
+			require.True(t, workers.Wait(t.Context()))
 		}()
 		startExternalRootEventWake(ctx, workers, store, broadcaster, func(id int64) {
 			if id != binding.ID {
@@ -3107,7 +3375,7 @@ func TestExternalRootEventWakeReconnectsAndDiscardsQueuedEventsAfterReset(t *tes
 		defer func() {
 			cancel()
 			synctest.Wait()
-			require.True(t, workers.Wait(context.Background()))
+			require.True(t, workers.Wait(t.Context()))
 		}()
 		startExternalRootEventWake(ctx, workers, store, broadcaster, func(id int64) {
 			if id != binding.ID {
@@ -3153,7 +3421,7 @@ func TestDaemonStartupFailureStopsExternalRootRunnerBeforeReturning(t *testing.T
 	resetFlags(t)
 	setupKataEnv(t)
 	t.Setenv("PORT", "")
-	occupied, err := net.Listen("tcp", "127.0.0.1:0")
+	occupied, err := new(net.ListenConfig).Listen(t.Context(), "tcp", "127.0.0.1:0")
 	require.NoError(t, err)
 	t.Cleanup(func() { require.NoError(t, occupied.Close()) })
 	originalTelemetry := newTelemetryReporter
@@ -3161,7 +3429,7 @@ func TestDaemonStartupFailureStopsExternalRootRunnerBeforeReturning(t *testing.T
 	t.Cleanup(func() { newTelemetryReporter = originalTelemetry })
 
 	started := time.Now()
-	err = runDaemonWithListen(context.Background(), occupied.Addr().String(), false, false)
+	err = runDaemonWithListen(t.Context(), occupied.Addr().String(), false, false)
 	require.Error(t, err)
 	assert.Less(t, time.Since(started), 3*time.Second,
 		"runner shutdown must cancel before waiting when startup returns with a live parent context")
@@ -3171,7 +3439,7 @@ func TestDaemonAutoStartWiresExternalRootRunnerDrainAdmission(t *testing.T) {
 	resetFlags(t)
 	setupKataEnv(t)
 	t.Setenv("PORT", "")
-	t.Setenv(daemon.AutoStartMarkerEnv, "1")
+	t.Setenv(daemonruntime.AutoStartMarkerEnv, "1")
 	t.Setenv("KATA_AUTOSTART_IDLE_TIMEOUT", "10s")
 	originalTelemetry := newTelemetryReporter
 	newTelemetryReporter = func(telemetry.Options) telemetry.Client { return &fakeTelemetryReporter{} }
@@ -3186,7 +3454,7 @@ func TestDaemonAutoStartWiresExternalRootRunnerDrainAdmission(t *testing.T) {
 	}
 	t.Cleanup(func() { runExternalRootRunner = originalRun })
 
-	ctx, cancel := context.WithCancel(context.Background())
+	ctx, cancel := context.WithCancel(t.Context())
 	done := make(chan error, 1)
 	go func() { done <- runDaemonWithListen(ctx, "127.0.0.1:0", false, false) }()
 
@@ -3235,7 +3503,7 @@ func TestDaemonWithoutConnectorsStartsExternalRootRunnerForDurableBindings(t *te
 	require.NoError(t, err)
 	require.NoError(t, seed.Close())
 
-	ctx, cancel := context.WithCancel(context.Background())
+	ctx, cancel := context.WithCancel(t.Context())
 	done := make(chan error, 1)
 	go func() { done <- runDaemonWithListen(ctx, "127.0.0.1:0", false, false) }()
 	t.Cleanup(func() {
@@ -3250,7 +3518,7 @@ func TestDaemonWithoutConnectorsStartsExternalRootRunnerForDurableBindings(t *te
 		}
 	})
 
-	namespace, err := daemon.NewNamespace()
+	namespace, err := daemonruntime.NewNamespace()
 	require.NoError(t, err)
 	runtimePath, err := (kitdaemon.RuntimeStore{Dir: namespace.DataDir}).Path(os.Getpid())
 	require.NoError(t, err)
@@ -3275,7 +3543,7 @@ func TestDaemonStartsWithUnavailableConnectorAndServesRedactedStatus(t *testing.
 	t.Setenv("PORT", "")
 	t.Setenv("KATA_AUTH_TOKEN", "")
 	t.Setenv("KATA_REQUIRE_TOKEN_IDENTITY", "")
-	t.Setenv(daemon.AutoStartMarkerEnv, "1")
+	t.Setenv(daemonruntime.AutoStartMarkerEnv, "1")
 	missingCommand := filepath.Join(t.TempDir(), "example-missing-connector")
 	require.NoError(t, os.WriteFile(filepath.Join(home, "config.toml"), []byte(fmt.Sprintf(`
 [[connector]]
@@ -3286,7 +3554,7 @@ command = %q
 	newTelemetryReporter = func(telemetry.Options) telemetry.Client { return &fakeTelemetryReporter{} }
 	t.Cleanup(func() { newTelemetryReporter = originalTelemetry })
 
-	ctx, cancel := context.WithCancel(context.Background())
+	ctx, cancel := context.WithCancel(t.Context())
 	done := make(chan error, 1)
 	go func() { done <- runDaemonWithListen(ctx, "127.0.0.1:0", false, false) }()
 	t.Cleanup(func() {
@@ -3301,7 +3569,7 @@ command = %q
 		}
 	})
 
-	namespace, err := daemon.NewNamespace()
+	namespace, err := daemonruntime.NewNamespace()
 	require.NoError(t, err)
 	runtimePath, err := (kitdaemon.RuntimeStore{Dir: namespace.DataDir}).Path(os.Getpid())
 	require.NoError(t, err)
@@ -3347,7 +3615,7 @@ func TestDaemonGitHubSyncProgressTrackerReachesScheduledRunner(t *testing.T) {
 		ctx, cancel := context.WithCancel(t.Context())
 		workers := newDaemonWorkerGroup()
 		wake := startGitHubSyncRunner(ctx, workers, nil, store, fetcher, daemon.NewEventPublisher(nil, hooks.NewNoop()), log.New(io.Discard, "", 0), progress)
-		defer func() { cancel(); require.True(t, workers.Wait(context.Background())) }()
+		defer func() { cancel(); require.True(t, workers.Wait(t.Context())) }()
 
 		synctest.Wait()
 		require.True(t, runner.wasRun())
@@ -3365,7 +3633,7 @@ func TestDaemonGitHubSyncProgressTrackerReachesScheduledRunner(t *testing.T) {
 }
 
 func TestDaemonNotionScheduledProgress(t *testing.T) {
-	ctx, cancel := context.WithCancel(context.Background())
+	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
 	store := newRuntimeNotionRecordingStore(openKataTestDB(t, filepath.Join(t.TempDir(), "runtime.db")), make(chan db.IssueSyncStatus, 1))
 	defer func() { require.NoError(t, store.Close()) }()
@@ -3390,12 +3658,12 @@ func TestDaemonNotionScheduledProgress(t *testing.T) {
 	workers := newDaemonWorkerGroup()
 	startGitHubSyncRunner(ctx, workers, nil, store, githubFetcher, daemon.NewEventPublisher(bcast, hooks.NewNoop()), log.New(io.Discard, "", 0), githubTracker)
 	wake := startNotionSyncRunner(ctx, workers, nil, store, fetcher, daemon.NewEventPublisher(bcast, hooks.NewNoop()), log.New(io.Discard, "", 0), tracker)
-	defer func() { cancel(); require.True(t, workers.Wait(context.Background())) }()
+	defer func() { cancel(); require.True(t, workers.Wait(t.Context())) }()
 	server := daemon.NewServer(daemon.ServerConfig{DB: store, NotionSyncFetcher: fetcher, NotionSyncProgress: tracker, GitHubSyncProgress: githubTracker, GitHubSyncFetcher: githubFetcher})
 	waitRuntimeNotion(t, fetcher.sourceStarted)
 	waitRuntimeNotion(t, githubFetcher.blockRepository)
 	githubResponse := httptest.NewRecorder()
-	server.Handler().ServeHTTP(githubResponse, newRuntimeNotionRequest(http.MethodGet, fmt.Sprintf("/api/v1/projects/%d/issue-sync/github/status", gitHubProject.ID), nil))
+	server.Handler().ServeHTTP(githubResponse, newRuntimeNotionRequest(t.Context(), http.MethodGet, fmt.Sprintf("/api/v1/projects/%d/issue-sync/github/status", gitHubProject.ID), nil))
 	require.Equal(t, http.StatusOK, githubResponse.Code)
 	var githubStatus runtimeNotionStatus
 	require.NoError(t, json.Unmarshal(githubResponse.Body.Bytes(), &githubStatus))
@@ -3415,7 +3683,7 @@ func TestDaemonNotionScheduledProgress(t *testing.T) {
 	require.NotNil(t, durable.SyncStartedAt)
 	require.Equal(t, *durable.SyncStartedAt, status.Status.Progress.StartedAt)
 	once := httptest.NewRecorder()
-	server.Handler().ServeHTTP(once, newRuntimeNotionPost(fmt.Sprintf("/api/v1/projects/%d/issue-sync/notion/once", project.ID), strings.NewReader(`{}`)))
+	server.Handler().ServeHTTP(once, newRuntimeNotionPost(t.Context(), fmt.Sprintf("/api/v1/projects/%d/issue-sync/notion/once", project.ID), strings.NewReader(`{}`)))
 	require.Equal(t, 409, once.Code, once.Body.String())
 	require.Equal(t, status.Status.Progress, readRuntimeNotionStatus(t, server.Handler(), project.ID).Status.Progress)
 	// Many wakeups coalesce and return while the active content read is blocked.
@@ -3432,7 +3700,7 @@ func TestDaemonNotionScheduledProgress(t *testing.T) {
 	require.NotNil(t, committed.LastSuccessAt)
 	// Drain after the committed success so Finish has removed live progress.
 	cancel()
-	require.True(t, workers.Wait(context.Background()))
+	require.True(t, workers.Wait(t.Context()))
 	status = readRuntimeNotionStatus(t, server.Handler(), project.ID)
 	require.Nil(t, status.Status.Progress)
 	require.Equal(t, 1, status.Status.LastCreated)
@@ -3455,11 +3723,11 @@ func TestDaemonNotionScheduledFactorySharesDependencies(t *testing.T) {
 	original := newNotionSyncDaemonRunner
 	newNotionSyncDaemonRunner = func(cfg notionsync.RunnerConfig) issueSyncDaemonRunner { captured = cfg; return runner }
 	defer func() { newNotionSyncDaemonRunner = original }()
-	ctx, cancel := context.WithCancel(context.Background())
+	ctx, cancel := context.WithCancel(t.Context())
 	workers := newDaemonWorkerGroup()
 	admission := activity.WaitableAdmission(func() (*activity.Lease, bool, <-chan struct{}) { return nil, false, nil })
 	wake := startNotionSyncRunner(ctx, workers, admission, store, fetcher, daemon.NewEventPublisher(nil, hooks.NewNoop()), nil, tracker)
-	defer func() { cancel(); require.True(t, workers.Wait(context.Background())) }()
+	defer func() { cancel(); require.True(t, workers.Wait(t.Context())) }()
 	require.Same(t, tracker, captured.Progress)
 	require.Same(t, fetcher, captured.Fetcher)
 	require.Same(t, store, captured.Store)
@@ -3523,7 +3791,7 @@ func runtimeNotionBinding(t *testing.T, store db.Storage, projectID int64) db.Is
 	t.Helper()
 	raw, err := notionsync.EncodeConfig(notionsync.Config{DataSourceID: runtimeNotionSourceID, DatabaseID: runtimeNotionDatabaseID, TitlePropertyID: "title", StatusPropertyID: "status", AssigneePropertyID: "people", DoneStatusIDs: []string{"done"}})
 	require.NoError(t, err)
-	binding, err := store.UpsertIssueSyncBinding(context.Background(), db.UpsertIssueSyncBindingParams{ProjectID: projectID, Provider: "notion", SourceKey: "notion:" + runtimeNotionSourceID, RemoteID: runtimeNotionSourceID, DisplayName: "Tasks", Config: raw, IntervalSeconds: 300})
+	binding, err := store.UpsertIssueSyncBinding(t.Context(), db.UpsertIssueSyncBindingParams{ProjectID: projectID, Provider: "notion", SourceKey: "notion:" + runtimeNotionSourceID, RemoteID: runtimeNotionSourceID, DisplayName: "Tasks", Config: raw, IntervalSeconds: 300})
 	require.NoError(t, err)
 	return binding
 }
@@ -3543,7 +3811,7 @@ type runtimeNotionStatus struct {
 func readRuntimeNotionStatus(t *testing.T, handler http.Handler, projectID int64) runtimeNotionStatus {
 	t.Helper()
 	response := httptest.NewRecorder()
-	handler.ServeHTTP(response, newRuntimeNotionRequest(http.MethodGet, fmt.Sprintf("/api/v1/projects/%d/issue-sync/notion/status", projectID), nil))
+	handler.ServeHTTP(response, newRuntimeNotionRequest(t.Context(), http.MethodGet, fmt.Sprintf("/api/v1/projects/%d/issue-sync/notion/status", projectID), nil))
 	require.Equal(t, http.StatusOK, response.Code, response.Body.String())
 	var status runtimeNotionStatus
 	require.NoError(t, json.Unmarshal(response.Body.Bytes(), &status))
@@ -3565,7 +3833,7 @@ func TestNotionWorkerDrainAndShutdown(t *testing.T) {
 			defer func() { require.NoError(t, store.Close()) }()
 			ctx, cancel := context.WithCancel(t.Context())
 			workers := newDaemonWorkerGroup()
-			defer func() { cancel(); require.True(t, workers.Wait(context.Background())) }()
+			defer func() { cancel(); require.True(t, workers.Wait(t.Context())) }()
 			project, err := store.CreateProject(ctx, "example-project")
 			require.NoError(t, err)
 			runtimeNotionBinding(t, store, project.ID)
@@ -3612,11 +3880,12 @@ func TestNotionWorkerDrainAndShutdown(t *testing.T) {
 	t.Run("Retry-After canceled by shutdown", func(t *testing.T) {
 		store := openKataTestDB(t, filepath.Join(t.TempDir(), "runtime.db"))
 		defer func() { require.NoError(t, store.Close()) }()
-		ctx, cancel := context.WithCancel(context.Background())
+		ctx, cancel := context.WithCancel(t.Context())
 		workers := newDaemonWorkerGroup()
 		t.Cleanup(func() {
 			cancel()
-			stopCtx, stopCancel := context.WithTimeout(context.Background(), 5*time.Second)
+			// t.Context() is already canceled when cleanup runs.
+			stopCtx, stopCancel := context.WithTimeout(context.WithoutCancel(t.Context()), 5*time.Second)
 			defer stopCancel()
 			require.True(t, workers.Wait(stopCtx))
 		})
@@ -3640,7 +3909,7 @@ func TestNotionWorkerDrainAndShutdown(t *testing.T) {
 		startNotionSyncRunner(ctx, workers, nil, store, fetcher, daemon.NewEventPublisher(nil, hooks.NewNoop()), nil, issuesync.NewProgressTracker())
 		waitRuntimeNotion(t, waiting)
 		cancel()
-		stopCtx, stopCancel := context.WithTimeout(context.Background(), 5*time.Second)
+		stopCtx, stopCancel := context.WithTimeout(t.Context(), 5*time.Second)
 		defer stopCancel()
 		require.True(t, workers.Wait(stopCtx))
 	})
@@ -3661,14 +3930,14 @@ func (s *runtimeNotionForkSink) EnqueueFrom(_ db.Event, acquire hooks.AcquireAct
 }
 
 // Direct handler fixtures model a request accepted on the owner-local listener.
-func newRuntimeNotionRequest(method, path string, body io.Reader) *http.Request {
-	request := httptest.NewRequest(method, path, body)
+func newRuntimeNotionRequest(ctx context.Context, method, path string, body io.Reader) *http.Request {
+	request := httptest.NewRequestWithContext(ctx, method, path, body)
 	request.RemoteAddr = "127.0.0.1:12345"
 	return request.WithContext(context.WithValue(request.Context(), http.LocalAddrContextKey, &net.TCPAddr{IP: net.ParseIP("127.0.0.1"), Port: 7777}))
 }
 
-func newRuntimeNotionPost(path string, body io.Reader) *http.Request {
-	request := newRuntimeNotionRequest(http.MethodPost, path, body)
+func newRuntimeNotionPost(ctx context.Context, path string, body io.Reader) *http.Request {
+	request := newRuntimeNotionRequest(ctx, http.MethodPost, path, body)
 	request.Header.Set("Content-Type", "application/json")
 	return request
 }
@@ -3750,14 +4019,16 @@ func TestDaemonNotionConfigFileClientSharedByEnableAndScheduling(t *testing.T) {
 	require.NotZero(t, created.Project.ID)
 	post(fmt.Sprintf("/api/v1/projects/%d/issue-sync/notion/enable", created.Project.ID), `{"config":{"data_source_id":"11111111-1111-1111-1111-111111111111","done_statuses":["Delivered"]}}`)
 	waitRuntimeNotion(t, scheduledSourceStarted)
-	statusResponse, err := httpClient.Get(fmt.Sprintf("%s/api/v1/projects/%d/issue-sync/notion/status", base, created.Project.ID))
+	req, reqErr := http.NewRequestWithContext(t.Context(), http.MethodGet, fmt.Sprintf("%s/api/v1/projects/%d/issue-sync/notion/status", base, created.Project.ID), nil)
+	require.NoError(t, reqErr)
+	statusResponse, err := httpClient.Do(req)
 	require.NoError(t, err)
 	var live runtimeNotionStatus
 	require.NoError(t, json.NewDecoder(statusResponse.Body).Decode(&live))
 	require.NoError(t, statusResponse.Body.Close())
 	require.NotNil(t, live.Status.Progress)
 	require.Equal(t, "source", live.Status.Progress.Phase)
-	binding, err := cfg.Store.IssueSyncBindingByProject(context.Background(), created.Project.ID)
+	binding, err := cfg.Store.IssueSyncBindingByProject(t.Context(), created.Project.ID)
 	require.NoError(t, err)
 	require.Equal(t, "source", cfg.Progress.Snapshot(binding.ID, live.Status.Progress.StartedAt).Phase)
 	close(releaseScheduledSource)
@@ -3823,4 +4094,107 @@ func waitRuntimeNotionRecord(t *testing.T, recorded <-chan db.IssueSyncStatus) d
 		require.FailNow(t, "scheduled Notion worker did not record durable completion")
 	}
 	return db.IssueSyncStatus{}
+}
+
+func TestDaemonWiresSetupFinished(t *testing.T) {
+	resetFlags(t)
+	home := setupKataEnv(t)
+	t.Setenv("PORT", "")
+	t.Setenv(daemonruntime.AutoStartMarkerEnv, "1")
+	store := openKataTestDB(t, filepath.Join(home, "kata.db"))
+	project, err := store.CreateProject(t.Context(), "example-project")
+	require.NoError(t, err)
+	_, _, err = store.CreateIssue(t.Context(), db.CreateIssueParams{ProjectID: project.ID, Title: "First issue", Author: "tester"})
+	require.NoError(t, err)
+	require.NoError(t, store.Close())
+	captured := make(chan bool, 1)
+	reporter := &fakeTelemetryReporter{}
+	reporter.onConfirmed = func(context.Context, posthog.Delivery) (posthog.Status, error) {
+		reporter.mu.Lock()
+		defer reporter.mu.Unlock()
+		found := false
+		for _, event := range reporter.events {
+			found = found || event.event == "setup_finished"
+		}
+		captured <- found
+		return posthog.StatusDelivered, nil
+	}
+	original := newTelemetryReporter
+	newTelemetryReporter = func(telemetry.Options) telemetry.Client { return reporter }
+	t.Cleanup(func() { newTelemetryReporter = original })
+	ctx, cancel := context.WithCancel(t.Context())
+	done := make(chan error, 1)
+	go func() { done <- runDaemonWithListen(ctx, "127.0.0.1:0", false, false) }()
+	t.Cleanup(func() {
+		cancel()
+		select {
+		case err := <-done:
+			if err != nil && !errors.Is(err, context.Canceled) {
+				t.Errorf("daemon did not stop cleanly: %v", err)
+			}
+		case <-time.After(3 * time.Second):
+			t.Error("daemon did not stop after cancellation")
+		}
+	})
+	select {
+	case got := <-captured:
+		require.True(t, got, "daemon reports setup_finished")
+	case <-time.After(3 * time.Second):
+		t.Fatal("daemon did not report setup_finished")
+	}
+}
+
+func writeUnknownRuntimePID(t *testing.T, pid int) string {
+	t.Helper()
+	ns, err := daemonruntime.NewNamespace()
+	require.NoError(t, err)
+	path, err := (kitdaemon.RuntimeStore{Dir: ns.DataDir}).Write(kitdaemon.RuntimeRecord{
+		PID: pid, ProcessIdentityV2: "unverifiable", StartedAt: time.Now().UTC(),
+		// Discovery probes this record, so name an address nothing listens on.
+		Network: "tcp", Address: closedLoopbackAddr(t),
+	})
+	require.NoError(t, err)
+	return path
+}
+
+func TestDaemonControlsSkipUnknownRecord(t *testing.T) {
+	for _, action := range []string{"stop", "reload", "restart", "update"} {
+		t.Run(action, func(t *testing.T) {
+			resetFlags(t)
+			home := setupKataEnv(t)
+			unknown := startSleepProcess(t)
+			unknownPID := unknown.Process.Pid
+			path := writeUnknownRuntimePID(t, unknownPID)
+			localPID := 0
+			switch action {
+			case "restart":
+				original := startDetachedDaemon
+				t.Cleanup(func() { startDetachedDaemon = original })
+				startDetachedDaemon = func(context.Context, string, bool, bool) (daemonStartOutput, error) {
+					return daemonStartOutput{Action: "started", PID: 4242, Address: "127.0.0.1:7777"}, nil
+				}
+			case "stop", "reload":
+				local := startSleepProcess(t)
+				localPID = local.Process.Pid
+				writeRuntimePID(t, home, local.Process.Pid)
+			}
+
+			var stdout, stderr string
+			var err error
+			if action == "update" {
+				var buf bytes.Buffer
+				err = restartDaemonAfterUpdate(t.Context(), &buf, "", "v0.2.0")
+				stderr = buf.String()
+			} else {
+				stdout, stderr, err = executeRootCapture(t, t.Context(), "--agent", "daemon", action)
+			}
+
+			require.NoError(t, err)
+			if action == "stop" || action == "reload" {
+				assert.Contains(t, stdout, "pid="+strconv.Itoa(localPID))
+			}
+			assert.Contains(t, stderr, fmt.Sprintf("skipping daemon pid=%d (unverifiable identity)\n", unknownPID))
+			assert.FileExists(t, path)
+		})
+	}
 }

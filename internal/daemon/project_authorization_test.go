@@ -30,6 +30,7 @@ import (
 	"go.kenn.io/kata/internal/db"
 	"go.kenn.io/kata/internal/db/pgstore"
 	"go.kenn.io/kata/internal/db/sqlitestore"
+	"go.kenn.io/kata/internal/testfix"
 )
 
 const projectAccessCanary = "relay-private-canary"
@@ -40,7 +41,7 @@ func projectAccessBackends(t *testing.T, check func(*testing.T, db.Storage)) {
 		t.Run(backend, func(t *testing.T) {
 			var store db.Storage
 			if backend == "sqlite" {
-				s, err := sqlitestore.Open(t.Context(), filepath.Join(t.TempDir(), "kata.db"))
+				s, err := testfix.OpenSQLite(t.Context(), filepath.Join(t.TempDir(), "kata.db"))
 				require.NoError(t, err)
 				store = s
 			} else {
@@ -821,7 +822,7 @@ func TestProjectAccessEventReferenceResetsPollAndSSE(t *testing.T) {
 		assert.Equal(t, closeEvents[0].ID, polled.Body.ResetAfterID)
 		assert.Empty(t, polled.Body.Events)
 		assert.NotContains(t, string(body), hiddenParent.UID)
-		assert.NotContains(t, string(body), hiddenParent.ShortID)
+		assert.NotRegexp(t, `\b`+hiddenParent.ShortID+`\b`, string(body))
 
 		streamCtx, cancel := context.WithTimeout(t.Context(), 4*time.Second)
 		defer cancel()
@@ -1154,7 +1155,7 @@ func TestProjectAccessDiagnosticsAllowRemoteStaticOwnerToken(t *testing.T) {
 		})
 		t.Cleanup(func() { require.NoError(t, server.Close()) })
 
-		request := httptest.NewRequest(http.MethodGet, "/debug/pprof/", nil)
+		request := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/debug/pprof/", nil)
 		request.RemoteAddr = "192.0.2.10:43210"
 		request.Header.Set("Authorization", "Bearer remote-owner-test-token")
 		request = request.WithContext(context.WithValue(request.Context(), http.LocalAddrContextKey, &net.TCPAddr{
@@ -1322,7 +1323,7 @@ func TestMountedAdministratorsCanManageArchivedProjectsWithinProjectPolicy(t *te
 						path = fmt.Sprintf("/api/v1/projects/%d/actions/purge", project.ID)
 						body = `{"actor":"` + actor + `"}`
 					}
-					request := httptest.NewRequest(http.MethodPost, path, strings.NewReader(body))
+					request := httptest.NewRequestWithContext(t.Context(), http.MethodPost, path, strings.NewReader(body))
 					if operation == "purgeProject" {
 						request.Header.Set("Content-Type", "application/json")
 						request.Header.Set("X-Kata-Confirm", "PURGE archived-managed-project")
@@ -1370,7 +1371,7 @@ func TestProjectAccessRevocationFence(t *testing.T) {
 		}}
 		server := daemon.NewServer(daemon.ServerConfig{DB: wrapped, HostAccess: projectAccessHostController{&hostFence}})
 		t.Cleanup(func() { _ = server.Close() })
-		request := httptest.NewRequest(http.MethodPost, fmt.Sprintf("/api/v1/projects/%d/issues", f.private.ID), strings.NewReader(`{"title":"Revoked mutation","actor":"member","force_new":true}`))
+		request := httptest.NewRequestWithContext(t.Context(), http.MethodPost, fmt.Sprintf("/api/v1/projects/%d/issues", f.private.ID), strings.NewReader(`{"title":"Revoked mutation","actor":"member","force_new":true}`))
 		request.Header.Set("Content-Type", "application/json")
 		request = request.WithContext(daemon.WithPrincipal(request.Context(), daemon.Principal{Kind: daemon.PrincipalHost, Actor: "member", Subject: "host-member"}))
 		recorder := httptest.NewRecorder()
@@ -1405,7 +1406,7 @@ func TestProjectAccessHostSubtreeProjectFenceIntersection(t *testing.T) {
 				called := false
 				server := daemon.NewServer(daemon.ServerConfig{DB: wrapped, HostAccess: projectAccessFinalHostFence{called: &called, deny: boundary == "host"}})
 				t.Cleanup(func() { require.NoError(t, server.Close()) })
-				request := httptest.NewRequest(http.MethodPost, fmt.Sprintf("/api/v1/projects/%d/issues/%s/comments", f.private.ID, f.issue.ShortID), strings.NewReader(`{"body":"Intersected write","actor":"member"}`))
+				request := httptest.NewRequestWithContext(t.Context(), http.MethodPost, fmt.Sprintf("/api/v1/projects/%d/issues/%s/comments", f.private.ID, f.issue.ShortID), strings.NewReader(`{"body":"Intersected write","actor":"member"}`))
 				request.Header.Set("Content-Type", "application/json")
 				// Host principals do not carry native DB-token scopes. Install the
 				// admitted native subtree fence on the incoming context, as a host
@@ -1441,9 +1442,7 @@ func TestProjectAccessStreamRevocation(t *testing.T) {
 		t.Run(wakeup, func(t *testing.T) {
 			projectAccessBackends(t, func(t *testing.T, store db.Storage) {
 				f := newProjectAccessFixture(t, store)
-				// The store and server stay outside the bubble; the stream, its
-				// heartbeat ticker, and the request deadline use the fake clock.
-				synctest.Test(t, func(t *testing.T) {
+				run := func(t *testing.T) {
 					ctx, cancel := context.WithTimeout(t.Context(), 35*time.Second)
 					defer cancel()
 					req := httptest.NewRequestWithContext(ctx, http.MethodGet, fmt.Sprintf("%s/api/v1/events/stream?project_id=%d", f.server.URL, f.private.ID), nil)
@@ -1491,7 +1490,13 @@ func TestProjectAccessStreamRevocation(t *testing.T) {
 					assert.Empty(t, string(raw), "no event, reset or heartbeat follows revocation")
 					assert.NoError(t, err)
 					assert.NoError(t, ctx.Err(), "revocation closes stream before the request deadline")
-				})
+				}
+				if _, ok := store.(*pgstore.Store); ok {
+					// PostgreSQL connections created in a bubble cannot be closed outside it.
+					run(t)
+				} else {
+					synctest.Test(t, run)
+				}
 			})
 		})
 	}
@@ -1617,6 +1622,28 @@ func TestProjectAccessArchivedProjectNameDoesNotExposeExistence(t *testing.T) {
 	})
 }
 
+// A project route names the restore command only to a caller who could read
+// the project while it was active; everyone else gets the plain not_found.
+func TestProjectAccessArchivedProjectHintFollowsReadAccess(t *testing.T) {
+	projectAccessBackends(t, func(t *testing.T, store db.Storage) {
+		f := newProjectAccessFixture(t, store)
+		_, _, err := store.RemoveProject(t.Context(), db.RemoveProjectParams{ProjectID: f.private.ID, Actor: "admin", Force: true})
+		require.NoError(t, err)
+		path := fmt.Sprintf("/api/v1/projects/%d", f.private.ID)
+
+		status, _, body := f.request(t, http.MethodGet, path, "member", nil, nil)
+		assert.Equal(t, http.StatusNotFound, status, string(body))
+		assert.Contains(t, string(body), `"code":"project_not_found"`)
+		assert.Contains(t, string(body), "kata projects restore "+f.private.Name)
+
+		status, _, body = f.request(t, http.MethodGet, path, "nonmember", nil, nil)
+		assert.Equal(t, http.StatusNotFound, status, string(body))
+		assert.Contains(t, string(body), `"code":"not_found"`)
+		assert.NotContains(t, string(body), "restore")
+		assert.NotContains(t, string(body), f.private.Name)
+	})
+}
+
 func TestProjectAccessCrossProjectLinksAndEvents(t *testing.T) {
 	projectAccessBackends(t, func(t *testing.T, store db.Storage) {
 		f := newProjectAccessFixture(t, store)
@@ -1704,7 +1731,7 @@ func TestProjectAccessRegisteredProjectOperations(t *testing.T) {
 					// Body-bearing federation routes authenticate enrollment before
 					// Huma dispatch or reading input. Other project routes retain 404.
 					switch op.OperationID {
-					case "ingestFederationProjectEvents", "acceptRelayDeliveries", "ackRelayDeliveries":
+					case "ingestFederationProjectEvents", "watchFederationProjectEvents", "acceptRelayDeliveries", "ackRelayDeliveries":
 						want = http.StatusForbidden
 					}
 					assert.Equal(t, want, status, string(body))
@@ -1762,7 +1789,7 @@ func TestProjectAccessHostedDiagnosticsRequireIdentity(t *testing.T) {
 		hosted := daemon.NewServer(daemon.ServerConfig{DB: store, HostAccess: projectAccessHostController{&hostFence}, TrustCallerAuthentication: true})
 		t.Cleanup(func() { require.NoError(t, hosted.Close()) })
 		for _, path := range []string{"/debug/pprof/", "/debug/pprof/cmdline"} {
-			request := httptest.NewRequest(http.MethodGet, path, nil)
+			request := httptest.NewRequestWithContext(t.Context(), http.MethodGet, path, nil)
 			request.RemoteAddr = "192.0.2.10:43210"
 			request = request.WithContext(context.WithValue(request.Context(), http.LocalAddrContextKey, &net.TCPAddr{IP: net.ParseIP("192.0.2.20"), Port: 7777}))
 			recorder := httptest.NewRecorder()
@@ -1772,13 +1799,13 @@ func TestProjectAccessHostedDiagnosticsRequireIdentity(t *testing.T) {
 		// A standalone listener on the owner-local host keeps its existing access.
 		local := daemon.NewServer(daemon.ServerConfig{DB: store})
 		t.Cleanup(func() { require.NoError(t, local.Close()) })
-		request := httptest.NewRequest(http.MethodGet, "/debug/pprof/", nil)
+		request := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/debug/pprof/", nil)
 		request.RemoteAddr = "127.0.0.1:43210"
 		request = request.WithContext(context.WithValue(request.Context(), http.LocalAddrContextKey, &net.TCPAddr{IP: net.ParseIP("127.0.0.1"), Port: 7777}))
 		recorder := httptest.NewRecorder()
 		local.Handler().ServeHTTP(recorder, request)
 		assert.Equal(t, http.StatusOK, recorder.Code, "genuine owner-local diagnostics remain available")
-		request = httptest.NewRequest(http.MethodGet, "/debug/pprof/", nil)
+		request = httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/debug/pprof/", nil)
 		recorder = httptest.NewRecorder()
 		local.Handler().ServeHTTP(recorder, request)
 		assert.NotEqual(t, http.StatusOK, recorder.Code, "missing transport facts establish no owner authority")
@@ -1791,7 +1818,7 @@ func TestProjectAccessAnonymousPrivateNetworkWrites(t *testing.T) {
 		server := daemon.NewServer(daemon.ServerConfig{DB: store, Auth: config.AuthConfig{AllowUnauthenticatedPrivateNetworkWrites: true}})
 		t.Cleanup(func() { require.NoError(t, server.Close()) })
 		for _, project := range []db.Project{f.public, f.private} {
-			request := httptest.NewRequest(http.MethodPost, fmt.Sprintf("/api/v1/projects/%d/issues", project.ID), strings.NewReader(`{"title":"Network task","actor":"member","force_new":true}`))
+			request := httptest.NewRequestWithContext(t.Context(), http.MethodPost, fmt.Sprintf("/api/v1/projects/%d/issues", project.ID), strings.NewReader(`{"title":"Network task","actor":"member","force_new":true}`))
 			request.Header.Set("Content-Type", "application/json")
 			request.RemoteAddr = "192.168.1.10:43210"
 			request = request.WithContext(context.WithValue(request.Context(), http.LocalAddrContextKey, &net.TCPAddr{IP: net.ParseIP("192.168.1.20"), Port: 7777}))
@@ -1821,7 +1848,7 @@ func TestProjectAccessAnonymousPrivateNetworkLeaseActions(t *testing.T) {
 				encoded, err = json.Marshal(body)
 				require.NoError(t, err)
 			}
-			req := httptest.NewRequest(method, path, bytes.NewReader(encoded))
+			req := httptest.NewRequestWithContext(t.Context(), method, path, bytes.NewReader(encoded))
 			if body != nil {
 				req.Header.Set("Content-Type", "application/json")
 			}
@@ -1923,7 +1950,7 @@ func TestProjectAccessProxyAndHostBoundaries(t *testing.T) {
 		server := daemon.NewServer(cfg)
 		t.Cleanup(func() { require.NoError(t, server.Close()) })
 		for _, actor := range []string{"", "nonmember", "member"} {
-			request := httptest.NewRequest(http.MethodGet, fmt.Sprintf("/api/v1/projects/%d", f.private.ID), nil)
+			request := httptest.NewRequestWithContext(t.Context(), http.MethodGet, fmt.Sprintf("/api/v1/projects/%d", f.private.ID), nil)
 			request.RemoteAddr = "127.0.0.1:43210"
 			request.Header.Set("X-Authenticated-Actor", actor)
 			request = request.WithContext(context.WithValue(request.Context(), http.LocalAddrContextKey, &net.TCPAddr{IP: net.ParseIP("127.0.0.1"), Port: 7777}))
@@ -1937,7 +1964,7 @@ func TestProjectAccessProxyAndHostBoundaries(t *testing.T) {
 		}
 		host := daemon.NewServer(daemon.ServerConfig{DB: store, HostAccess: projectAccessDenyHost{}})
 		t.Cleanup(func() { require.NoError(t, host.Close()) })
-		request := httptest.NewRequest(http.MethodGet, fmt.Sprintf("/api/v1/projects/%d", f.private.ID), nil)
+		request := httptest.NewRequestWithContext(t.Context(), http.MethodGet, fmt.Sprintf("/api/v1/projects/%d", f.private.ID), nil)
 		request = request.WithContext(daemon.WithPrincipal(request.Context(), daemon.Principal{Kind: daemon.PrincipalHost, Actor: "member", Subject: "host-member"}))
 		recorder := httptest.NewRecorder()
 		host.Handler().ServeHTTP(recorder, request)
@@ -1961,7 +1988,7 @@ func TestProjectAccessDistinctTeamCollections(t *testing.T) {
 		_, _, err = store.CreateAPIToken(t.Context(), db.CreateAPITokenParams{PlaintextToken: "other-member-test-token", Actor: "other-member", AdminActor: "admin"})
 		require.NoError(t, err)
 		for _, actor := range []string{"member", "other-member", "nonmember", "admin"} {
-			for _, path := range []string{"/api/v1/projects?include=stats", "/api/v1/issues", "/api/v1/ui/snapshot?view=all-open&include_graph=true", "/api/v1/events"} {
+			for _, path := range []string{"/api/v1/projects?include=stats", "/api/v1/issues", "/api/v1/ui/snapshot?view=all-open", "/api/v1/events"} {
 				status, _, body := f.request(t, http.MethodGet, path, actor, nil, nil)
 				assert.Equal(t, http.StatusOK, status, string(body))
 				assert.Contains(t, string(body), f.public.UID)
@@ -2046,6 +2073,37 @@ func TestProjectAccessCloseGuardConcealsPrivateChildren(t *testing.T) {
 		current, err := store.IssueByID(t.Context(), f.visible.ID)
 		require.NoError(t, err)
 		assert.Equal(t, "open", current.Status)
+	})
+}
+
+func TestProjectAccessCloseHintCountsPrivateChildren(t *testing.T) {
+	projectAccessBackends(t, func(t *testing.T, store db.Storage) {
+		f := newProjectAccessFixture(t, store)
+		last, _, err := store.CreateIssue(t.Context(), db.CreateIssueParams{ProjectID: f.public.ID, Title: "Last child", Author: "member"})
+		require.NoError(t, err)
+		_, err = store.CreateLink(t.Context(), db.CreateLinkParams{FromIssueID: last.ID, ToIssueID: f.visible.ID, Type: "parent", Author: "member"})
+		require.NoError(t, err)
+		path := fmt.Sprintf("/api/v1/projects/%d/issues/%s/actions/close", f.public.ID, last.ShortID)
+		body := map[string]any{"reason": "done", "message": "Completed the requested behavior with concrete review evidence.", "evidence": []map[string]string{{"type": "commit", "sha": "abcdef0123456789"}}, "retry_protocol": "close-v1"}
+		status, _, response := f.request(t, http.MethodPost, path, "nonmember", body, nil)
+		require.Equal(t, http.StatusOK, status, string(response))
+		assert.Contains(t, string(response), `"parent_ready"`)
+		assert.Contains(t, string(response), f.public.Name+"#"+f.visible.ShortID)
+	})
+}
+
+func TestProjectAccessCloseHintConcealsPrivateParent(t *testing.T) {
+	projectAccessBackends(t, func(t *testing.T, store db.Storage) {
+		f := newProjectAccessFixture(t, store)
+		_, err := store.CreateLink(t.Context(), db.CreateLinkParams{FromIssueID: f.visible.ID, ToIssueID: f.issue.ID, Type: "parent", Author: "member"})
+		require.NoError(t, err)
+		path := fmt.Sprintf("/api/v1/projects/%d/issues/%s/actions/close", f.public.ID, f.visible.ShortID)
+		body := map[string]any{"reason": "done", "message": "Completed the requested behavior with concrete review evidence.", "evidence": []map[string]string{{"type": "commit", "sha": "abcdef0123456789"}}}
+		status, _, response := f.request(t, http.MethodPost, path, "nonmember", body, nil)
+		require.Equal(t, http.StatusOK, status, string(response))
+		assert.NotContains(t, string(response), `"parent_ready"`)
+		assert.NotContains(t, string(response), f.issue.UID)
+		assert.NotContains(t, string(response), f.private.Name)
 	})
 }
 

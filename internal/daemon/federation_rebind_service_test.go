@@ -12,7 +12,9 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
+	"uuid"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -21,6 +23,7 @@ import (
 	"go.kenn.io/kata/internal/daemon"
 	"go.kenn.io/kata/internal/db"
 	"go.kenn.io/kata/internal/federation"
+	"go.kenn.io/kata/internal/federationcoord"
 )
 
 const (
@@ -37,6 +40,64 @@ type rebindBlockingClaimCommitStore struct {
 	db.Storage
 	commitStarted chan struct{}
 	commitRelease chan struct{}
+}
+
+type rebindLeaveValidationBarrierStore struct {
+	db.Storage
+	validated chan struct{}
+	resume    chan struct{}
+}
+
+type rebindFailingLeaveFenceStore struct {
+	db.Storage
+	fenceEntered chan struct{}
+	fenceRelease chan struct{}
+}
+
+func (s *rebindFailingLeaveFenceStore) FenceFederationLeave(
+	ctx context.Context,
+	_ int64,
+) error {
+	close(s.fenceEntered)
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-s.fenceRelease:
+		return errors.New("injected native leave fence failure")
+	}
+}
+
+func (s *rebindLeaveValidationBarrierStore) ValidateFederationLeave(
+	ctx context.Context,
+	projectID int64,
+) error {
+	validator := s.Storage.(db.RelayLifecycleStore)
+	if err := validator.ValidateFederationLeave(ctx, projectID); err != nil {
+		return err
+	}
+	close(s.validated)
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-s.resume:
+		return nil
+	}
+}
+
+func (s *rebindLeaveValidationBarrierStore) ValidateRelayLifecycle(ctx context.Context, projectID int64) error {
+	return s.Storage.(db.RelayLifecycleStore).ValidateRelayLifecycle(ctx, projectID)
+}
+
+func (s *rebindLeaveValidationBarrierStore) FenceFederationLeave(ctx context.Context, projectID int64) error {
+	return s.Storage.(db.RelayDisconnectFenceStore).FenceFederationLeave(ctx, projectID)
+}
+
+func (s *rebindLeaveValidationBarrierStore) FenceRelayDisconnect(ctx context.Context, projectID int64) error {
+	return s.Storage.(db.RelayDisconnectFenceStore).FenceRelayDisconnect(ctx, projectID)
+}
+
+func (s *rebindFailingLeaveFenceStore) FenceRelayDisconnect(ctx context.Context, projectID int64) error {
+	return s.Storage.(db.RelayDisconnectFenceStore).FenceRelayDisconnect(ctx, projectID)
 }
 
 func (s rebindBlockingClaimCommitStore) ApplyClaimStatus(
@@ -78,7 +139,7 @@ func TestRebindFederationReplicaRejectsTargetBeforeCredentialRead(t *testing.T) 
 			fetchCalls := 0
 
 			_, err := daemon.RebindFederationReplica(
-				context.Background(), store, credentials,
+				t.Context(), store, credentials,
 				daemon.RebindFederationReplicaParams{
 					ProjectID: project.ID, HubCatalog: tc.catalog,
 					FetchMetadata: func(context.Context, string, string, int64) (api.ProjectFederationBody, error) {
@@ -112,7 +173,7 @@ func TestRebindFederationReplicaWaitsForOldEndpointSync(t *testing.T) {
 	credentials.put(project.UID, credential)
 	syncDone := make(chan error, 1)
 	go func() {
-		syncDone <- federation.SyncFederationOnce(context.Background(), store, binding, credential)
+		syncDone <- federation.SyncFederationOnce(t.Context(), store, binding, credential)
 	}()
 	select {
 	case <-requestStarted:
@@ -123,7 +184,7 @@ func TestRebindFederationReplicaWaitsForOldEndpointSync(t *testing.T) {
 	rebindDone := make(chan error, 1)
 	go func() {
 		_, err := daemon.RebindFederationReplica(
-			context.Background(), store, credentials,
+			t.Context(), store, credentials,
 			daemon.RebindFederationReplicaParams{
 				ProjectID:  project.ID,
 				HubCatalog: config.CatalogDaemonConfig{Name: "primary-hub", URL: rebindTargetURL},
@@ -138,16 +199,16 @@ func TestRebindFederationReplicaWaitsForOldEndpointSync(t *testing.T) {
 	select {
 	case err := <-rebindDone:
 		t.Fatalf("rebind completed before the old endpoint sync drained: %v", err)
-	case <-time.After(100 * time.Millisecond): //nolint:kennlint // absence window; the held old endpoint sync keeps the rebind in its drain wait
+	case <-time.After(100 * time.Millisecond): //nolint:kennlint // deadlinetest: absence window; the held old endpoint sync keeps the rebind in its drain wait
 	}
-	currentBinding, err := store.FederationBindingByProject(context.Background(), project.ID)
+	currentBinding, err := store.FederationBindingByProject(t.Context(), project.ID)
 	require.NoError(t, err)
 	assert.Equal(t, oldHub.URL, currentBinding.HubURL)
 
 	close(releaseRequest)
 	require.NoError(t, <-syncDone)
 	require.NoError(t, <-rebindDone)
-	currentBinding, err = store.FederationBindingByProject(context.Background(), project.ID)
+	currentBinding, err = store.FederationBindingByProject(t.Context(), project.ID)
 	require.NoError(t, err)
 	assert.Equal(t, rebindTargetURL, currentBinding.HubURL)
 }
@@ -167,7 +228,7 @@ func TestRebindFederationReplicaWaitsForImmediateClaimForwardCommit(t *testing.T
 		{name: "claim gate refresh", method: http.MethodPatch, body: []byte(`{"actor":"sync-agent","title":"updated title"}`)},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			ctx := context.Background()
+			ctx := t.Context()
 			commitStarted := make(chan struct{})
 			commitRelease := make(chan struct{})
 			var releaseOnce sync.Once
@@ -323,7 +384,7 @@ func TestRebindFederationReplicaWaitsForImmediateClaimForwardCommit(t *testing.T
 			case rebindErr := <-rebindDone:
 				releaseCommit()
 				t.Fatalf("rebind completed before the forwarded claim committed: %v", rebindErr)
-			case <-time.After(100 * time.Millisecond): //nolint:kennlint // absence window; releaseCommit holds the forwarded claim, so the rebind must not complete
+			case <-time.After(100 * time.Millisecond): //nolint:kennlint // deadlinetest: absence window; releaseCommit holds the forwarded claim, so the rebind must not complete
 			}
 
 			releaseCommit()
@@ -344,7 +405,7 @@ func TestRebindFederationReplicaDistinguishesReverseProxyPaths(t *testing.T) {
 	credentials.put(project.UID, rebindCredential(sourceURL, false, false))
 
 	result, err := daemon.RebindFederationReplica(
-		context.Background(), store, credentials,
+		t.Context(), store, credentials,
 		daemon.RebindFederationReplicaParams{
 			ProjectID:  project.ID,
 			HubCatalog: config.CatalogDaemonConfig{Name: "primary-hub", URL: targetURL},
@@ -361,7 +422,7 @@ func TestRebindFederationReplicaDistinguishesReverseProxyPaths(t *testing.T) {
 
 func TestRebindFederationReplicaConvergesCanonicalTargetFromRawDefaultPort(t *testing.T) {
 	const equivalentTargetURL = "https://hub.example:443/kata"
-	ctx := context.Background()
+	ctx := t.Context()
 	store, project, binding := prepareFederationRebind(t, rebindTargetURL)
 	binding.HubURL = equivalentTargetURL
 	binding.AllowInsecure = false
@@ -416,7 +477,7 @@ func TestRebindFederationReplicaConvergesEveryDurableState(t *testing.T) {
 			fetchCalls := 0
 
 			result, err := daemon.RebindFederationReplica(
-				context.Background(), store, credentials,
+				t.Context(), store, credentials,
 				daemon.RebindFederationReplicaParams{
 					ProjectID: project.ID,
 					HubCatalog: config.CatalogDaemonConfig{ //nolint:gosec // contains a non-secret test sentinel
@@ -443,7 +504,7 @@ func TestRebindFederationReplicaConvergesEveryDurableState(t *testing.T) {
 			assert.Equal(t, wantPreviousURL, result.PreviousHubURL)
 			assert.Equal(t, 1, fetchCalls)
 			storedCredential, found, readErr := credentials.FederationCredential(
-				context.Background(), project.UID,
+				t.Context(), project.UID,
 			)
 			require.NoError(t, readErr)
 			require.True(t, found)
@@ -451,7 +512,7 @@ func TestRebindFederationReplicaConvergesEveryDurableState(t *testing.T) {
 			wantCredential.HubURL = rebindTargetURL
 			wantCredential.AllowInsecure = false
 			assert.Equal(t, wantCredential, storedCredential)
-			storedBinding, readErr := store.FederationBindingByProject(context.Background(), project.ID)
+			storedBinding, readErr := store.FederationBindingByProject(t.Context(), project.ID)
 			require.NoError(t, readErr)
 			assert.Equal(t, rebindTargetURL, storedBinding.HubURL)
 			assert.False(t, storedBinding.AllowInsecure)
@@ -465,7 +526,7 @@ func TestRebindFederationReplicaConvergesEveryDurableState(t *testing.T) {
 }
 
 func TestRebindFederationReplicaConvergesLegacyCredentialOnlyInsecureState(t *testing.T) {
-	ctx := context.Background()
+	ctx := t.Context()
 	store, project, binding := prepareFederationRebind(t, rebindSourceURL)
 	binding.AllowInsecure = false
 	_, err := store.UpsertFederationBinding(ctx, binding)
@@ -512,7 +573,7 @@ func TestRebindFederationReplicaRemoteValidationFailureLeavesLocalStateUnchanged
 			credentials.put(project.UID, originalCredential)
 
 			_, err := daemon.RebindFederationReplica(
-				context.Background(), store, credentials,
+				t.Context(), store, credentials,
 				daemon.RebindFederationReplicaParams{
 					ProjectID:  project.ID,
 					HubCatalog: config.CatalogDaemonConfig{Name: "primary-hub", URL: rebindTargetURL},
@@ -523,11 +584,11 @@ func TestRebindFederationReplicaRemoteValidationFailureLeavesLocalStateUnchanged
 			)
 
 			require.Error(t, err)
-			storedCredential, found, readErr := credentials.FederationCredential(context.Background(), project.UID)
+			storedCredential, found, readErr := credentials.FederationCredential(t.Context(), project.UID)
 			require.NoError(t, readErr)
 			require.True(t, found)
 			assert.Equal(t, originalCredential, storedCredential)
-			storedBinding, readErr := store.FederationBindingByProject(context.Background(), project.ID)
+			storedBinding, readErr := store.FederationBindingByProject(t.Context(), project.ID)
 			require.NoError(t, readErr)
 			assert.Equal(t, originalBinding, storedBinding)
 		})
@@ -547,22 +608,22 @@ func TestRebindFederationReplicaResumesAfterBindingWriteFailure(t *testing.T) {
 	}
 
 	_, err := daemon.RebindFederationReplica(
-		context.Background(), rebindFailingStore{Storage: store, err: errors.New("injected binding failure")},
+		t.Context(), rebindFailingStore{Storage: store, err: errors.New("injected binding failure")},
 		credentials, params,
 	)
 	require.ErrorContains(t, err, "injected binding failure")
-	credentialAfterFailure, found, readErr := credentials.FederationCredential(context.Background(), project.UID)
+	credentialAfterFailure, found, readErr := credentials.FederationCredential(t.Context(), project.UID)
 	require.NoError(t, readErr)
 	require.True(t, found)
 	assert.Equal(t, rebindTargetURL, credentialAfterFailure.HubURL)
-	bindingAfterFailure, readErr := store.FederationBindingByProject(context.Background(), project.ID)
+	bindingAfterFailure, readErr := store.FederationBindingByProject(t.Context(), project.ID)
 	require.NoError(t, readErr)
 	assert.Equal(t, rebindSourceURL, bindingAfterFailure.HubURL)
 
-	result, err := daemon.RebindFederationReplica(context.Background(), store, credentials, params)
+	result, err := daemon.RebindFederationReplica(t.Context(), store, credentials, params)
 	require.NoError(t, err)
 	assert.Equal(t, daemon.FederationRebindStateResumed, result.State)
-	converged, readErr := store.FederationBindingByProject(context.Background(), project.ID)
+	converged, readErr := store.FederationBindingByProject(t.Context(), project.ID)
 	require.NoError(t, readErr)
 	assert.Equal(t, rebindTargetURL, converged.HubURL)
 }
@@ -574,7 +635,7 @@ func TestRebindFederationReplicaCredentialFailureLeavesBindingUnchanged(t *testi
 	credentials.replaceErr = errors.New("injected credential failure")
 
 	_, err := daemon.RebindFederationReplica(
-		context.Background(), store, credentials,
+		t.Context(), store, credentials,
 		daemon.RebindFederationReplicaParams{
 			ProjectID:  project.ID,
 			HubCatalog: config.CatalogDaemonConfig{Name: "primary-hub", URL: rebindTargetURL},
@@ -585,7 +646,7 @@ func TestRebindFederationReplicaCredentialFailureLeavesBindingUnchanged(t *testi
 	)
 
 	require.ErrorIs(t, err, daemon.ErrFederationReplicaCredentialIO)
-	storedBinding, readErr := store.FederationBindingByProject(context.Background(), project.ID)
+	storedBinding, readErr := store.FederationBindingByProject(t.Context(), project.ID)
 	require.NoError(t, readErr)
 	assert.Equal(t, originalBinding, storedBinding)
 }
@@ -598,7 +659,7 @@ func TestRebindFederationReplicaManagedCatalogMustMatch(t *testing.T) {
 	fetchCalls := 0
 
 	_, err := daemon.RebindFederationReplica(
-		context.Background(), store, credentials,
+		t.Context(), store, credentials,
 		daemon.RebindFederationReplicaParams{
 			ProjectID:  project.ID,
 			HubCatalog: config.CatalogDaemonConfig{Name: "another-hub", URL: rebindTargetURL},
@@ -611,11 +672,11 @@ func TestRebindFederationReplicaManagedCatalogMustMatch(t *testing.T) {
 
 	require.ErrorIs(t, err, daemon.ErrFederationReplicaCredentialConflict)
 	assert.Zero(t, fetchCalls)
-	storedCredential, found, readErr := credentials.FederationCredential(context.Background(), project.UID)
+	storedCredential, found, readErr := credentials.FederationCredential(t.Context(), project.UID)
 	require.NoError(t, readErr)
 	require.True(t, found)
 	assert.Equal(t, credential, storedCredential)
-	storedBinding, readErr := store.FederationBindingByProject(context.Background(), project.ID)
+	storedBinding, readErr := store.FederationBindingByProject(t.Context(), project.ID)
 	require.NoError(t, readErr)
 	assert.Equal(t, originalBinding, storedBinding)
 }
@@ -626,7 +687,7 @@ func TestRebindFederationReplicaPreservesCursorAdvancementDuringPreflight(t *tes
 	credentials.put(project.UID, rebindCredential(rebindSourceURL, false, false))
 
 	result, err := daemon.RebindFederationReplica(
-		context.Background(), store, credentials,
+		t.Context(), store, credentials,
 		daemon.RebindFederationReplicaParams{
 			ProjectID:  project.ID,
 			HubCatalog: config.CatalogDaemonConfig{Name: "primary-hub", URL: rebindTargetURL},
@@ -681,7 +742,7 @@ func TestRebindFederationReplicaDrainsBeforePreparedLeave(t *testing.T) {
 	prepareDone := make(chan error, 1)
 	var prepared atomic.Bool
 	go func() {
-		_, err := daemon.PrepareFederationReplicaLeave(ctx, store, credentials, project.ID)
+		_, err := daemon.PrepareFederationReplicaLeave(ctx, store, credentials, project.ID, "")
 		prepared.Store(true)
 		prepareDone <- err
 	}()
@@ -706,7 +767,11 @@ func TestRebindFederationReplicaDrainsBeforePreparedLeave(t *testing.T) {
 	}
 	storedBinding, err := store.FederationBindingByProject(ctx, project.ID)
 	require.NoError(t, err)
-	assert.Equal(t, originalBinding, storedBinding)
+	assert.False(t, storedBinding.UpdatedAt.Before(originalBinding.UpdatedAt))
+	expectedBinding := originalBinding
+	expectedBinding.PushEnabled = false
+	expectedBinding.UpdatedAt = storedBinding.UpdatedAt
+	assert.Equal(t, expectedBinding, storedBinding, "native prepare pauses writes while preserving binding identity and cursors")
 }
 
 func prepareFederationRebind(
@@ -715,7 +780,7 @@ func prepareFederationRebind(
 ) (db.Storage, db.Project, db.FederationBinding) {
 	t.Helper()
 	store := openReplicaServiceStore(t)
-	ctx := context.Background()
+	ctx := t.Context()
 	project, err := store.CreateProjectWithUID(ctx, "spoke-project", replicaHubProjectUID)
 	require.NoError(t, err)
 	bindingTarget := bindingURL == rebindTargetURL
@@ -743,4 +808,631 @@ func rebindCredential(hubURL string, target bool, managed bool) config.Federatio
 		credential.SpokeProjectName = "spoke-project"
 	}
 	return credential
+}
+
+// rebindToTarget runs the rebind an operator retries after a failed leave.
+func rebindToTarget(t *testing.T, store db.Storage, credentials config.FederationCredentialStore, project db.Project) error {
+	t.Helper()
+	_, err := daemon.RebindFederationReplica(
+		t.Context(), store, credentials,
+		daemon.RebindFederationReplicaParams{
+			ProjectID:  project.ID,
+			HubCatalog: config.CatalogDaemonConfig{Name: "primary-hub", URL: rebindTargetURL},
+			FetchMetadata: func(context.Context, string, string, int64) (api.ProjectFederationBody, error) {
+				return api.ProjectFederationBody{ProjectID: 42, ProjectUID: project.UID}, nil
+			},
+		},
+	)
+	return err
+}
+
+// A leave whose hub revoke failed never touched local state, so releasing its
+// preparation must make the replica rebindable without a daemon restart.
+func TestAbortedFederationReplicaLeaveAllowsRebind(t *testing.T) {
+	store, project, _ := prepareFederationRebind(t, rebindSourceURL)
+	credentials := newReplicaCredentialStore()
+	credentials.put(project.UID, rebindCredential(rebindSourceURL, false, false))
+	prepared, err := daemon.PrepareFederationReplicaLeave(t.Context(), store, credentials, project.ID, "")
+	require.NoError(t, err)
+	require.ErrorIs(t, rebindToTarget(t, store, credentials, project), daemon.ErrFederationReplicaLeavePending)
+
+	require.NoError(t, daemon.AbortFederationReplicaLeave(t.Context(), store, credentials, project.ID, prepared.PreparationID))
+
+	assert.False(t, daemon.FederationReplicaMappingSuppressed(store, project.Name))
+	require.NoError(t, rebindToTarget(t, store, credentials, project))
+	binding, err := store.FederationBindingByProject(t.Context(), project.ID)
+	require.NoError(t, err)
+	assert.Equal(t, rebindTargetURL, binding.HubURL)
+}
+
+func TestPrepareFederationReplicaLeaveFencesMoveAfterPreflight(t *testing.T) {
+	ctx := t.Context()
+	store, source, sourceBinding := prepareFederationRebind(t, rebindSourceURL)
+	sourceBinding.PushCursorEventID = 0
+	_, err := store.UpsertFederationBinding(ctx, sourceBinding)
+	require.NoError(t, err)
+	target, err := store.CreateProject(ctx, "example-target")
+	require.NoError(t, err)
+	_, err = store.UpsertFederationBinding(ctx, db.FederationBinding{
+		ProjectID: target.ID, Role: db.FederationRoleSpoke,
+		HubURL: rebindSourceURL, HubProjectID: 43, HubProjectUID: target.UID,
+		ReplayHorizonEventID: 1, Actor: "sync-agent", AllowInsecure: true,
+		Enabled: true, PushEnabled: true,
+	})
+	require.NoError(t, err)
+	issue, _, err := store.CreateIssue(ctx, db.CreateIssueParams{
+		ProjectID: source.ID, Title: "move during leave", Author: "worker",
+	})
+	require.NoError(t, err)
+
+	gate := &rebindLeaveValidationBarrierStore{
+		Storage: store, validated: make(chan struct{}), resume: make(chan struct{}),
+	}
+	credentials := newReplicaCredentialStore()
+	prepared := make(chan error, 1)
+	go func() {
+		_, err := daemon.PrepareFederationReplicaLeave(ctx, gate, credentials, source.ID, "move-race")
+		prepared <- err
+	}()
+	select {
+	case <-gate.validated:
+	case err := <-prepared:
+		t.Fatalf("leave preparation stopped before its preflight barrier: %v", err)
+	case <-time.After(time.Second):
+		t.Fatal("leave preflight did not reach the barrier")
+	}
+
+	moved, err := store.MoveIssueProject(ctx, db.MoveIssueProjectIn{
+		IssueID: issue.ID, FromProjectID: source.ID, ToProjectID: target.ID,
+		IfMatchRev: issue.Revision, Actor: "worker",
+	})
+	require.NoError(t, err)
+	require.NotNil(t, moved.Event)
+	close(gate.resume)
+
+	select {
+	case err := <-prepared:
+		require.ErrorIs(t, err, db.ErrFederationResetBlockedByPendingPush,
+			"leave must revalidate and durably fence a move committed after its read-only preflight")
+	case <-time.After(time.Second):
+		t.Fatal("leave preparation did not finish after the raced move")
+	}
+	binding, err := store.FederationBindingByProject(ctx, source.ID)
+	require.NoError(t, err)
+	assert.True(t, binding.PushEnabled, "a refused leave must restore native push")
+	_, found, err := credentials.FederationCredential(ctx, source.UID)
+	require.NoError(t, err)
+	assert.False(t, found, "a refused leave must remove its temporary recovery credential")
+}
+
+func TestPrepareNativeLeaveFailureReleasesReplicaMutexBeforeGateWait(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	store, project, _ := prepareFederationRebind(t, rebindSourceURL)
+	credentials := newReplicaCredentialStore()
+	credential := rebindCredential(rebindSourceURL, false, false)
+	credentials.put(project.UID, credential)
+	baseline := config.FederationManagedCredentialReservation{
+		ProjectUID: project.UID,
+		Credential: credential,
+	}
+
+	releaseProjectGate, err := federationcoord.BeginRebind(
+		ctx, federationcoord.Key(store.InstanceUID(), project.ID), store, project.ID,
+	)
+	require.NoError(t, err)
+	projectGateReleased := false
+	releaseGate := func() {
+		if !projectGateReleased {
+			releaseProjectGate()
+			projectGateReleased = true
+		}
+	}
+	fenceEntered := make(chan struct{})
+	fenceRelease := make(chan struct{})
+	fencedStore := &rebindFailingLeaveFenceStore{
+		Storage: store, fenceEntered: fenceEntered, fenceRelease: fenceRelease,
+	}
+	prepareDone := make(chan error, 1)
+	go func() {
+		_, prepareErr := daemon.PrepareFederationReplicaLeave(
+			ctx, fencedStore, credentials, project.ID, "gate-wait-failure",
+		)
+		prepareDone <- prepareErr
+	}()
+	var prepareFinished bool
+	var operationDone chan error
+	var operationFinished bool
+	t.Cleanup(func() {
+		releaseGate()
+		if !prepareFinished {
+			select {
+			case <-prepareDone:
+			case <-time.After(time.Second):
+			}
+		}
+		if operationDone != nil && !operationFinished {
+			select {
+			case <-operationDone:
+			case <-time.After(time.Second):
+			}
+		}
+	})
+	select {
+	case <-fenceEntered:
+	case <-ctx.Done():
+		t.Fatalf("native leave did not reach its fence: %v", ctx.Err())
+	}
+
+	operationDone = make(chan error, 1)
+	go func() {
+		finish, beginErr := daemon.BeginFederationReplicaHubOperation(
+			ctx, store, credentials, project.Name, baseline,
+		)
+		if beginErr == nil {
+			_, beginErr = finish(ctx, 0)
+		}
+		operationDone <- beginErr
+	}()
+	close(fenceRelease)
+	select {
+	case operationErr := <-operationDone:
+		operationFinished = true
+		require.ErrorIs(t, operationErr, daemon.ErrFederationReplicaReservationChanged)
+	case <-ctx.Done():
+		t.Fatalf("native leave cleanup held the global replica mutex while waiting for the project gate: %v", ctx.Err())
+	}
+
+	releaseGate()
+	select {
+	case prepareErr := <-prepareDone:
+		prepareFinished = true
+		require.ErrorContains(t, prepareErr, "injected native leave fence failure")
+	case <-ctx.Done():
+		t.Fatalf("failed native leave cleanup did not finish: %v", ctx.Err())
+	}
+}
+
+func TestAbortNativeFederationReplicaLeaveRestoresBindingAfterRestart(t *testing.T) {
+	t.Setenv("KATA_HOME", t.TempDir())
+	store, project, original := prepareFederationRebind(t, rebindSourceURL)
+	credentials := config.DefaultFederationCredentialStore()
+	require.NoError(t, credentials.StoreFederationCredential(
+		t.Context(), project.UID, rebindCredential(rebindSourceURL, false, false),
+	))
+
+	prepared, err := daemon.PrepareFederationReplicaLeave(t.Context(), store, credentials, project.ID, "restart-abort")
+	require.NoError(t, err)
+	fenced, err := store.FederationBindingByProject(t.Context(), project.ID)
+	require.NoError(t, err)
+	require.False(t, fenced.PushEnabled, "leave preparation must pause native push before the hub revoke")
+
+	// A daemon restart clears the transition registry but leaves the credential
+	// file and database binding in place for the client's abort request.
+	daemon.ForgetFederationReplicaTransitionsForTest(store)
+	require.NoError(t, daemon.AbortFederationReplicaLeave(t.Context(), store, credentials, project.ID, prepared.PreparationID))
+
+	restored, err := store.FederationBindingByProject(t.Context(), project.ID)
+	require.NoError(t, err)
+	assert.Equal(t, original.Enabled, restored.Enabled)
+	assert.Equal(t, original.PushEnabled, restored.PushEnabled)
+	assert.Equal(t, original.PullCursorEventID, restored.PullCursorEventID)
+	assert.Equal(t, original.PushCursorEventID, restored.PushCursorEventID)
+}
+
+func TestAbortNativeLeaveDoesNotHoldReplicaMutexWhileWaitingForGate(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	store, project, _ := prepareFederationRebind(t, rebindSourceURL)
+	credentials := newReplicaCredentialStore()
+	credential := rebindCredential(rebindSourceURL, false, false)
+	credentials.put(project.UID, credential)
+	prepared, err := daemon.PrepareFederationReplicaLeave(ctx, store, credentials, project.ID, "abort-gate-wait")
+	require.NoError(t, err)
+
+	releaseProjectGate, err := federationcoord.BeginRebind(
+		ctx, federationcoord.Key(store.InstanceUID(), project.ID), store, project.ID,
+	)
+	require.NoError(t, err)
+	projectGateReleased := false
+	releaseGate := func() {
+		if !projectGateReleased {
+			releaseProjectGate()
+			projectGateReleased = true
+		}
+	}
+	abortDone := make(chan error, 1)
+	go func() {
+		abortDone <- daemon.AbortFederationReplicaLeave(
+			ctx, store, credentials, project.ID, prepared.PreparationID,
+		)
+	}()
+	var abortFinished bool
+	var operationDone chan error
+	var operationFinished bool
+	t.Cleanup(func() {
+		releaseGate()
+		if !abortFinished {
+			select {
+			case <-abortDone:
+			case <-time.After(time.Second):
+			}
+		}
+		if operationDone != nil && !operationFinished {
+			select {
+			case <-operationDone:
+			case <-time.After(time.Second):
+			}
+		}
+	})
+
+	operationDone = make(chan error, 1)
+	go func() {
+		finish, beginErr := daemon.BeginFederationReplicaHubOperation(
+			ctx, store, credentials, project.Name,
+			config.FederationManagedCredentialReservation{
+				ProjectUID: project.UID,
+				Credential: credential,
+			},
+		)
+		if beginErr == nil {
+			_, beginErr = finish(ctx, 0)
+		}
+		operationDone <- beginErr
+	}()
+	select {
+	case operationErr := <-operationDone:
+		operationFinished = true
+		require.ErrorIs(t, operationErr, daemon.ErrFederationReplicaLeavePending)
+	case <-ctx.Done():
+		t.Fatalf("native leave abort held the global replica mutex while waiting for the project gate: %v", ctx.Err())
+	}
+
+	releaseGate()
+	select {
+	case abortErr := <-abortDone:
+		abortFinished = true
+		require.NoError(t, abortErr)
+	case <-ctx.Done():
+		t.Fatalf("native leave abort did not finish: %v", ctx.Err())
+	}
+}
+
+func TestNativeFederationReplicaLeavePreparationBlocksRebindAfterRestart(t *testing.T) {
+	t.Setenv("KATA_HOME", t.TempDir())
+	store, project, _ := prepareFederationRebind(t, rebindSourceURL)
+	credential := rebindCredential(rebindSourceURL, false, false)
+	credentials := config.DefaultFederationCredentialStore()
+	require.NoError(t, credentials.StoreFederationCredential(
+		t.Context(), project.UID, credential,
+	))
+
+	prepared, err := daemon.PrepareFederationReplicaLeave(t.Context(), store, credentials, project.ID, "restart-pending")
+	require.NoError(t, err)
+	daemon.ForgetFederationReplicaTransitionsForTest(store)
+
+	require.ErrorIs(t, rebindToTarget(t, store, credentials, project), daemon.ErrFederationReplicaLeavePending)
+	require.NoError(t, daemon.AbortFederationReplicaLeave(t.Context(), store, credentials, project.ID, prepared.PreparationID))
+	require.NoError(t, rebindToTarget(t, store, credentials, project))
+}
+
+func TestNativeFederationReplicaLeavePreparationBlocksEnsureAfterRestart(t *testing.T) {
+	t.Setenv("KATA_HOME", t.TempDir())
+	store, project, original := prepareFederationRebind(t, rebindSourceURL)
+	credential := rebindCredential(rebindSourceURL, false, false)
+	credentials := config.DefaultFederationCredentialStore()
+	require.NoError(t, credentials.StoreFederationCredential(t.Context(), project.UID, credential))
+	prepared, err := daemon.PrepareFederationReplicaLeave(t.Context(), store, credentials, project.ID, "ensure-after-restart")
+	require.NoError(t, err)
+	daemon.ForgetFederationReplicaTransitionsForTest(store)
+
+	_, err = daemon.EnsureFederationReplica(t.Context(), store, credentials, nil, daemon.EnsureFederationReplicaParams{
+		HubURL: original.HubURL, HubProjectID: original.HubProjectID, HubProjectUID: project.UID,
+		ProjectName: project.Name, ReplayHorizonEventID: original.ReplayHorizonEventID,
+		Credential: credential, PushEnabled: original.PushEnabled,
+	})
+	require.ErrorIs(t, err, daemon.ErrFederationReplicaLeavePending)
+	require.NoError(t, daemon.AbortFederationReplicaLeave(t.Context(), store, credentials, project.ID, prepared.PreparationID))
+}
+
+func TestAbortNativeFederationReplicaLeaveRetainsOtherPreparationAfterRestart(t *testing.T) {
+	t.Setenv("KATA_HOME", t.TempDir())
+	store, project, _ := prepareFederationRebind(t, rebindSourceURL)
+	credentials := config.DefaultFederationCredentialStore()
+	require.NoError(t, credentials.StoreFederationCredential(
+		t.Context(), project.UID, rebindCredential(rebindSourceURL, false, false),
+	))
+	first, err := daemon.PrepareFederationReplicaLeave(t.Context(), store, credentials, project.ID, "restart-first")
+	require.NoError(t, err)
+	second, err := daemon.PrepareFederationReplicaLeave(t.Context(), store, credentials, project.ID, "restart-second")
+	require.NoError(t, err)
+	daemon.ForgetFederationReplicaTransitionsForTest(store)
+
+	require.NoError(t, daemon.AbortFederationReplicaLeave(t.Context(), store, credentials, project.ID, first.PreparationID))
+	assert.True(t, daemon.FederationReplicaMappingSuppressed(store, project.Name),
+		"the remaining persisted preparation must reestablish its in-memory fence after restart")
+	require.ErrorIs(t, rebindToTarget(t, store, credentials, project), daemon.ErrFederationReplicaLeavePending)
+
+	require.NoError(t, daemon.AbortFederationReplicaLeave(t.Context(), store, credentials, project.ID, second.PreparationID))
+	assert.False(t, daemon.FederationReplicaMappingSuppressed(store, project.Name))
+}
+
+func TestAbortFederationReplicaLeaveKeepsLeaveThatMustFinish(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		managed bool
+		started func(*testing.T, db.Storage, db.Project)
+	}{
+		// Preparation durably marks a config-managed reservation; only
+		// finishing the leave may clear that marker.
+		{name: "durable managed marker", managed: true},
+		{name: "binding detached", started: func(t *testing.T, store db.Storage, project db.Project) {
+			_, err := store.LeaveFederationReplica(t.Context(), project.ID)
+			require.NoError(t, err)
+		}},
+		{name: "project archived", started: func(t *testing.T, store db.Storage, project db.Project) {
+			_, _, err := store.RemoveProject(t.Context(), db.RemoveProjectParams{
+				ProjectID: project.ID, Actor: "sync-agent", Force: true, SkipFederationRelay: true,
+			})
+			require.NoError(t, err)
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			store, project, _ := prepareFederationRebind(t, rebindSourceURL)
+			credentials := newReplicaCredentialStore()
+			credentials.put(project.UID, rebindCredential(rebindSourceURL, false, tc.managed))
+			prepared, err := daemon.PrepareFederationReplicaLeave(t.Context(), store, credentials, project.ID, "")
+			require.NoError(t, err)
+			if tc.started != nil {
+				tc.started(t, store, project)
+			}
+
+			err = daemon.AbortFederationReplicaLeave(t.Context(), store, credentials, project.ID, prepared.PreparationID)
+
+			require.ErrorIs(t, err, daemon.ErrFederationReplicaLeaveStarted)
+			assert.True(t, daemon.FederationReplicaMappingSuppressed(store, project.Name))
+		})
+	}
+}
+
+// Abort releases only the preparation it names. Retrying an abort whose
+// response was lost, or naming an unknown preparation, must not release another
+// client's leave, which may still revoke and tear down.
+func TestAbortFederationReplicaLeaveReleasesOnlyItsPreparation(t *testing.T) {
+	store, project, _ := prepareFederationRebind(t, rebindSourceURL)
+	credentials := newReplicaCredentialStore()
+	credentials.put(project.UID, rebindCredential(rebindSourceURL, false, false))
+	first, err := daemon.PrepareFederationReplicaLeave(t.Context(), store, credentials, project.ID, "")
+	require.NoError(t, err)
+	second, err := daemon.PrepareFederationReplicaLeave(t.Context(), store, credentials, project.ID, "")
+	require.NoError(t, err)
+
+	for range 2 {
+		require.NoError(t, daemon.AbortFederationReplicaLeave(t.Context(), store, credentials, project.ID, first.PreparationID))
+	}
+	require.NoError(t, daemon.AbortFederationReplicaLeave(t.Context(), store, credentials, project.ID, "unknown-preparation"))
+	assert.True(t, daemon.FederationReplicaMappingSuppressed(store, project.Name),
+		"the second preparation must keep the mapping pending")
+
+	require.NoError(t, daemon.AbortFederationReplicaLeave(t.Context(), store, credentials, project.ID, second.PreparationID))
+	assert.False(t, daemon.FederationReplicaMappingSuppressed(store, project.Name))
+}
+
+// A client that lost a prepare response retries prepare with the preparation ID
+// it chose. Both calls hold the same preparation, so one abort releases it.
+func TestAbortFederationReplicaLeaveReleasesRetriedPreparation(t *testing.T) {
+	store, project, _ := prepareFederationRebind(t, rebindSourceURL)
+	credentials := newReplicaCredentialStore()
+	credentials.put(project.UID, rebindCredential(rebindSourceURL, false, false))
+	for range 2 {
+		prepared, err := daemon.PrepareFederationReplicaLeave(t.Context(), store, credentials, project.ID, "client-preparation")
+		require.NoError(t, err)
+		require.Equal(t, "client-preparation", prepared.PreparationID)
+	}
+
+	require.NoError(t, daemon.AbortFederationReplicaLeave(t.Context(), store, credentials, project.ID, "client-preparation"))
+
+	assert.False(t, daemon.FederationReplicaMappingSuppressed(store, project.Name))
+	require.NoError(t, rebindToTarget(t, store, credentials, project))
+}
+
+// Every daemon service in a process shares the leave registry. Two stores whose
+// projects have the same database-local ID, preparing under the same
+// preparation ID, must not release each other's preparation.
+func TestAbortFederationReplicaLeaveStaysWithinItsStore(t *testing.T) {
+	first, firstProject, _ := prepareFederationRebind(t, rebindSourceURL)
+	second, secondProject, _ := prepareFederationRebind(t, rebindSourceURL)
+	require.Equal(t, firstProject.ID, secondProject.ID)
+	require.NotEqual(t, first.InstanceUID(), second.InstanceUID())
+	firstCredentials := newReplicaCredentialStore()
+	firstCredentials.put(firstProject.UID, rebindCredential(rebindSourceURL, false, false))
+	secondCredentials := newReplicaCredentialStore()
+	secondCredentials.put(secondProject.UID, rebindCredential(rebindSourceURL, false, false))
+	_, err := daemon.PrepareFederationReplicaLeave(t.Context(), first, firstCredentials, firstProject.ID, "shared-preparation")
+	require.NoError(t, err)
+	_, err = daemon.PrepareFederationReplicaLeave(t.Context(), second, secondCredentials, secondProject.ID, "shared-preparation")
+	require.NoError(t, err)
+
+	require.NoError(t, daemon.AbortFederationReplicaLeave(t.Context(), second, secondCredentials, secondProject.ID, "shared-preparation"))
+
+	assert.False(t, daemon.FederationReplicaMappingSuppressed(second, secondProject.Name))
+	assert.True(t, daemon.FederationReplicaMappingSuppressed(first, firstProject.Name),
+		"another store's abort must not release this store's preparation")
+	require.ErrorIs(t, rebindToTarget(t, first, firstCredentials, firstProject), daemon.ErrFederationReplicaLeavePending)
+	require.NoError(t, daemon.AbortFederationReplicaLeave(t.Context(), first, firstCredentials, firstProject.ID, "shared-preparation"))
+	assert.False(t, daemon.FederationReplicaMappingSuppressed(first, firstProject.Name))
+}
+
+// The leave registry keys a manually enrolled spoke by its project name, and a
+// project can be renamed while its leave is prepared. Abort must still release
+// the preparation, and only through the project that prepared it.
+func TestAbortFederationReplicaLeaveAfterProjectRename(t *testing.T) {
+	store, project, _ := prepareFederationRebind(t, rebindSourceURL)
+	credentials := newReplicaCredentialStore()
+	credentials.put(project.UID, rebindCredential(rebindSourceURL, false, false))
+	other, err := store.CreateProject(t.Context(), "other-project")
+	require.NoError(t, err)
+	prepared, err := daemon.PrepareFederationReplicaLeave(t.Context(), store, credentials, project.ID, "")
+	require.NoError(t, err)
+	_, err = store.RenameProject(t.Context(), project.ID, "renamed-project")
+	require.NoError(t, err)
+
+	require.NoError(t, daemon.AbortFederationReplicaLeave(t.Context(), store, credentials, other.ID, prepared.PreparationID))
+	assert.True(t, daemon.FederationReplicaMappingSuppressed(store, project.Name),
+		"another project's abort must not release this preparation")
+	require.NoError(t, daemon.AbortFederationReplicaLeave(t.Context(), store, credentials, project.ID, prepared.PreparationID))
+
+	assert.False(t, daemon.FederationReplicaMappingSuppressed(store, project.Name),
+		"configuration that reuses the old name must not stay suppressed")
+	_, err = store.RenameProject(t.Context(), project.ID, project.Name)
+	require.NoError(t, err)
+	require.NoError(t, rebindToTarget(t, store, credentials, project))
+}
+
+// Provider-backed and config-managed preparations durably mark the
+// reservation, so abort must refuse them however the registry is keyed and
+// even after a daemon restart has emptied it.
+func TestAbortFederationReplicaLeaveRefusesDurablyMarkedLeave(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		provider bool
+		restart  bool
+	}{
+		{name: "provider-backed preparation", provider: true},
+		{name: "config-managed preparation after restart", restart: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			store, project, _ := prepareFederationRebind(t, rebindSourceURL)
+			credentials := newReplicaCredentialStore()
+			credential := rebindCredential(rebindSourceURL, false, true)
+			if tc.provider {
+				credential.Provider = &config.FederationProviderCredential{
+					RequestID: uuid.New(), Command: []string{"example-credential-provider"},
+					Intent: "collaborate", SpokeInstanceUID: store.InstanceUID(),
+					LocalProjectUID: project.UID, HubProjectUID: project.UID,
+					EnrollmentID: 7, Status: "ready",
+				}
+			}
+			credentials.put(project.UID, credential)
+			prepared, err := daemon.PrepareFederationReplicaLeave(t.Context(), store, credentials, project.ID, "")
+			require.NoError(t, err)
+			if tc.restart {
+				daemon.ForgetFederationReplicaTransitionsForTest(store)
+			}
+
+			err = daemon.AbortFederationReplicaLeave(t.Context(), store, credentials, project.ID, prepared.PreparationID)
+
+			require.ErrorIs(t, err, daemon.ErrFederationReplicaLeaveStarted)
+			current, found, readErr := credentials.FederationCredential(t.Context(), project.UID)
+			require.NoError(t, readErr)
+			require.True(t, found)
+			assert.True(t, current.LeavePending, "abort must not clear the durable leave marker")
+		})
+	}
+}
+
+// A preparation canceled while it drains an earlier hub operation never reached
+// its client, so the daemon releases it: a retried leave can then be aborted.
+func TestCanceledFederationReplicaLeavePreparationIsReleased(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		store, project, _ := prepareFederationRebind(t, rebindSourceURL)
+		credentials := newReplicaCredentialStore()
+		credential := rebindCredential(rebindSourceURL, false, false)
+		credentials.put(project.UID, credential)
+
+		cancelPrepareWhileDraining(t, store, credentials, project, credential, prepareHooks{})
+
+		assert.False(t, daemon.FederationReplicaMappingSuppressed(store, project.Name),
+			"a canceled preparation must not keep the mapping blocked")
+		prepared, err := daemon.PrepareFederationReplicaLeave(t.Context(), store, credentials, project.ID, "")
+		require.NoError(t, err)
+		require.NoError(t, daemon.AbortFederationReplicaLeave(t.Context(), store, credentials, project.ID, prepared.PreparationID))
+		assert.False(t, daemon.FederationReplicaMappingSuppressed(store, project.Name))
+		require.NoError(t, rebindToTarget(t, store, credentials, project))
+	})
+}
+
+// A leave that completes before or during a canceled preparation stays left,
+// so configuration cannot re-create the mapping the operator left.
+func TestCanceledFederationReplicaLeavePreparationKeepsCompletedLeave(t *testing.T) {
+	for _, tc := range []struct {
+		name          string
+		whileDraining bool
+	}{
+		{name: "leave completed before the retried preparation"},
+		{name: "leave completed while the preparation drains", whileDraining: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				store, project, _ := prepareFederationRebind(t, rebindSourceURL)
+				credentials := newReplicaCredentialStore()
+				credential := rebindCredential(rebindSourceURL, false, false)
+				credentials.put(project.UID, credential)
+				completeLeave := func() {
+					_, err := daemon.LeaveFederationReplica(t.Context(), store, credentials, nil, project.ID)
+					require.NoError(t, err)
+				}
+				hooks := prepareHooks{beforePrepare: completeLeave}
+				if tc.whileDraining {
+					hooks = prepareHooks{whileDraining: completeLeave}
+				}
+
+				cancelPrepareWhileDraining(t, store, credentials, project, credential, hooks)
+
+				assert.True(t, daemon.FederationReplicaMappingSuppressed(store, project.Name),
+					"a canceled preparation must not erase a completed leave")
+			})
+		})
+	}
+}
+
+// prepareHooks run around the preparation that cancelPrepareWhileDraining
+// cancels.
+type prepareHooks struct {
+	beforePrepare func()
+	whileDraining func()
+}
+
+// cancelPrepareWhileDraining starts a hub operation, then cancels a leave
+// preparation while it waits for that operation to drain. Call it inside a
+// synctest bubble.
+func cancelPrepareWhileDraining(
+	t *testing.T,
+	store db.Storage,
+	credentials *replicaCredentialStore,
+	project db.Project,
+	credential config.FederationCredential,
+	hooks prepareHooks,
+) {
+	t.Helper()
+	endOperation, err := daemon.BeginFederationReplicaHubOperation(
+		t.Context(), store, credentials, project.Name,
+		config.FederationManagedCredentialReservation{ProjectUID: project.UID, Credential: credential},
+	)
+	require.NoError(t, err)
+	if hooks.beforePrepare != nil {
+		hooks.beforePrepare()
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	prepareErr := make(chan error, 1)
+	go func() {
+		_, err := daemon.PrepareFederationReplicaLeave(ctx, store, credentials, project.ID, "")
+		prepareErr <- err
+	}()
+	synctest.Wait()
+	require.True(t, daemon.FederationReplicaLeavePreparedForTest(store, project.Name),
+		"prepare must hold its preparation while the hub operation drains")
+	select {
+	case err := <-prepareErr:
+		require.FailNow(t, "prepare returned before the hub operation drained", "error: %v", err)
+	default:
+	}
+	if hooks.whileDraining != nil {
+		hooks.whileDraining()
+	}
+	cancel()
+	require.ErrorIs(t, <-prepareErr, context.Canceled)
+	_, err = endOperation(t.Context(), 0)
+	require.NoError(t, err)
 }

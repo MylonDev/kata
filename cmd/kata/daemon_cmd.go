@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"encoding/json/v2"
 	"errors"
@@ -18,6 +19,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/spf13/cobra"
@@ -25,9 +27,11 @@ import (
 	"go.kenn.io/kata/internal/client"
 	"go.kenn.io/kata/internal/config"
 	"go.kenn.io/kata/internal/daemon"
+	"go.kenn.io/kata/internal/daemonruntime"
 	"go.kenn.io/kata/internal/db"
 	"go.kenn.io/kata/internal/db/pgstore"
 	"go.kenn.io/kata/internal/db/storeopen"
+	"go.kenn.io/kata/internal/docbank"
 	"go.kenn.io/kata/internal/embedding"
 	"go.kenn.io/kata/internal/federation"
 	"go.kenn.io/kata/internal/federationsigning"
@@ -46,13 +50,13 @@ import (
 	kataweb "go.kenn.io/kata/internal/web"
 	kataclient "go.kenn.io/kata/pkg/client"
 	kitdaemon "go.kenn.io/kit/daemon"
+	"go.kenn.io/kit/embedlocal"
 	"go.kenn.io/kit/safefileio"
-	kitvec "go.kenn.io/kit/vector"
 )
 
 func newDaemonCmd() *cobra.Command {
 	cmd := &cobra.Command{Use: "daemon", Short: "manage the kata daemon"}
-	cmd.AddCommand(daemonStartCmd(), daemonStatusCmd(), daemonLocateCmd(), daemonStopCmd(), daemonRestartCmd(), daemonReloadCmd(), daemonLogsCmd(), daemonDiagnoseCmd(), daemonRecoverCmd())
+	cmd.AddCommand(daemonLocalEmbeddingsCmd(), daemonStartCmd(), daemonStatusCmd(), daemonLocateCmd(), daemonStopCmd(), daemonRestartCmd(), daemonReloadCmd(), daemonLogsCmd(), daemonDiagnoseCmd(), daemonRecoverCmd())
 	return cmd
 }
 
@@ -66,6 +70,14 @@ const (
 	// deadline for final cleanup and observable process exit.
 	daemonRestartProcessWaitTimeout = daemonShutdownDrainTimeout + 5*time.Second
 )
+
+// daemonOwnerLockWait lets a replaced daemon finish its drain, which outlasts
+// its runtime record, before startup refuses its store. A var for tests.
+var daemonOwnerLockWait = daemonRestartProcessWaitTimeout
+
+// daemonReadinessWait is the ordinary budget for a detached daemon that can
+// open its store to publish readiness. A var for tests.
+var daemonReadinessWait = 5 * time.Second
 
 var newTelemetryReporter = func(opts telemetry.Options) telemetry.Client {
 	return telemetry.NewReporterOrDisabled(opts)
@@ -249,6 +261,7 @@ func daemonStartCmd() *cobra.Command {
 		listen           string
 		insecureReadonly bool
 		foreground       bool
+		checkStartup     bool
 		noAutoToken      bool
 	)
 	cmd := &cobra.Command{
@@ -265,12 +278,17 @@ func daemonStartCmd() *cobra.Command {
 					ExitCode: ExitUsage,
 				}
 			}
+			if checkStartup {
+				_, err := preflightDaemonStartup(cmd.Context(), listen, insecureReadonly, noAutoToken)
+				return err
+			}
 			if foreground {
 				ctx, cancel := context.WithCancel(cmd.Context())
 				defer cancel()
+				daemonProcessEntered = true
 				return runDaemonForeground(ctx, listen, insecureReadonly, noAutoToken)
 			}
-			out, err := startDetachedDaemon(cmd.Context(), listen, insecureReadonly, noAutoToken)
+			out, err := startDetachedDaemonLocked(cmd.Context(), listen, insecureReadonly, noAutoToken)
 			if err != nil {
 				return err
 			}
@@ -293,6 +311,8 @@ func daemonStartCmd() *cobra.Command {
 			return err
 		},
 	}
+	cmd.Flags().BoolVar(&checkStartup, "check-startup", false, "check startup settings")
+	_ = cmd.Flags().MarkHidden("check-startup")
 	cmd.Flags().BoolVar(&foreground, "foreground", false,
 		"run the daemon in the current process instead of starting it in the background")
 	cmd.Flags().BoolVar(&noAutoToken, "no-auto-token", false, "disable creating a persisted daemon token; eligible existing tokens are still reused")
@@ -306,8 +326,24 @@ func daemonStartCmd() *cobra.Command {
 	return cmd
 }
 
+// startDetachedDaemonLocked holds the start lock an in-place restart holds
+// until its replacement is ready, so an explicit start adopts that replacement
+// instead of launching into the handoff. Restart's own startup already holds it.
+func startDetachedDaemonLocked(ctx context.Context, listen string, insecureReadonly, noAutoToken bool) (daemonStartOutput, error) {
+	ns, err := daemonruntime.NewNamespace()
+	if err != nil {
+		return daemonStartOutput{}, err
+	}
+	release, err := (kitdaemon.RuntimeStore{Dir: ns.DataDir}).AcquireStartLock(ctx)
+	if err != nil {
+		return daemonStartOutput{}, err
+	}
+	defer release()
+	return startDetachedDaemon(ctx, listen, insecureReadonly, noAutoToken)
+}
+
 func defaultStartDetachedDaemon(ctx context.Context, listen string, insecureReadonly, noAutoToken bool) (daemonStartOutput, error) {
-	ns, err := daemon.NewNamespace()
+	ns, err := daemonruntime.NewNamespace()
 	if err != nil {
 		return daemonStartOutput{}, err
 	}
@@ -318,10 +354,14 @@ func defaultStartDetachedDaemon(ctx context.Context, listen string, insecureRead
 	if err != nil {
 		return daemonStartOutput{}, err
 	}
+	requestedEndpoint, err := chooseEndpoint(ns, effectiveListen)
+	if err != nil {
+		return daemonStartOutput{}, err
+	}
 	replacedPID := 0
 	if rec, ok := liveDaemonRecord(ns.DataDir, 0); ok {
 		address := rec.Endpoint().ConfigAddress()
-		if effectiveListen != "" && address != effectiveListen {
+		if effectiveListen != "" && !daemonEndpointMatches(requestedEndpoint, rec.Endpoint()) {
 			return daemonStartOutput{}, fmt.Errorf("daemon already running at %s; stop it before starting with listener %s", address, effectiveListen)
 		}
 		// An explicit start means "keep a daemon resident". An auto-started
@@ -330,23 +370,51 @@ func defaultStartDetachedDaemon(ctx context.Context, listen string, insecureRead
 		if !daemonRecordAdvertisesIdleShutdown(ctx, rec) {
 			return daemonStartOutputFromRecord("already_running", rec), nil
 		}
-		if err := daemon.SignalDaemonStop(rec, ns.DBHash); err != nil {
-			return daemonStartOutput{}, fmt.Errorf("stop auto-started daemon pid %d: %w", rec.PID, err)
-		}
-		if err := waitForDaemonProcesses(ctx, []int{rec.PID}, daemonRestartProcessWaitTimeout); err != nil {
-			return daemonStartOutput{}, fmt.Errorf("stop auto-started daemon pid %d: %w", rec.PID, err)
+		if err := stopIdleShutdownDaemon(ctx, ns, rec); err != nil {
+			return daemonStartOutput{}, err
 		}
 		replacedPID = rec.PID
 	}
-	out, err := launchDetachedDaemon(ctx, ns.DataDir, listen, insecureReadonly, noAutoToken)
-	if err != nil {
-		return daemonStartOutput{}, err
+	var out daemonStartOutput
+	for attempts := 0; ; attempts++ {
+		out, err = launchDetachedDaemon(ctx, ns.DataDir, listen, insecureReadonly, noAutoToken)
+		if err != nil {
+			return daemonStartOutput{}, err
+		}
+		if out.Action != "already_running" {
+			break
+		}
+		rec, ok := liveDaemonRecord(ns.DataDir, out.PID)
+		if !ok || effectiveListen != "" && !daemonEndpointMatches(requestedEndpoint, rec.Endpoint()) {
+			return daemonStartOutput{}, errors.New("daemon disappeared or changed listener while startup was waiting")
+		}
+		if !daemonRecordAdvertisesIdleShutdown(ctx, rec) {
+			out = daemonStartOutputFromRecord("already_running", rec)
+			break
+		}
+		if attempts >= 1 {
+			return daemonStartOutput{}, errors.New("auto-started daemon kept reappearing during explicit start; retry kata daemon start")
+		}
+		if err := stopIdleShutdownDaemon(ctx, ns, rec); err != nil {
+			return daemonStartOutput{}, err
+		}
+		replacedPID = rec.PID
 	}
 	if replacedPID != 0 {
 		out.Action = "replaced"
 		out.ReplacedPID = replacedPID
 	}
 	return out, nil
+}
+
+func stopIdleShutdownDaemon(ctx context.Context, ns *daemonruntime.Namespace, rec kitdaemon.RuntimeRecord) error {
+	if err := daemonruntime.SignalDaemonStop(rec, ns.DBHash); err != nil {
+		return fmt.Errorf("stop auto-started daemon pid %d: %w", rec.PID, err)
+	}
+	if err := waitForDaemonProcesses(ctx, []int{rec.PID}, daemonRestartProcessWaitTimeout, kitdaemon.ProcessAlive); err != nil {
+		return fmt.Errorf("stop auto-started daemon pid %d: %w", rec.PID, err)
+	}
+	return nil
 }
 
 // daemonRecordAdvertisesIdleShutdown reports whether the live daemon behind
@@ -384,6 +452,21 @@ func daemonRecordAdvertisesIdleShutdown(ctx context.Context, rec kitdaemon.Runti
 func defaultLaunchDetachedDaemon(
 	ctx context.Context, dataDir, listen string, insecureReadonly, noAutoToken bool,
 ) (daemonStartOutput, error) {
+	ns, err := daemonruntime.NewNamespace()
+	if err != nil {
+		return daemonStartOutput{}, err
+	}
+	if filepath.Clean(ns.DataDir) != filepath.Clean(dataDir) {
+		return daemonStartOutput{}, errors.New("daemon startup namespace changed while launching")
+	}
+	effectiveListen, err := effectiveDaemonListen(listen)
+	if err != nil {
+		return daemonStartOutput{}, err
+	}
+	requestedEndpoint, err := chooseEndpoint(ns, effectiveListen)
+	if err != nil {
+		return daemonStartOutput{}, err
+	}
 	args := []string{"daemon", "start", "--foreground"}
 	if listen != "" {
 		args = append(args, "--listen", listen)
@@ -404,39 +487,89 @@ func defaultLaunchDetachedDaemon(
 		opts.Stderr = logw
 		defer func() { _ = logw.Close() }()
 	}
-	var childProcess *os.Process
+	exited := make(chan error, 1)
 	var pid int
-	opts.AfterStart = func(cmd *exec.Cmd) {
-		childProcess = cmd.Process
-		pid = cmd.Process.Pid
+	var childExited atomic.Bool
+	opts.AfterStart = func(cmd *exec.Cmd) { pid = cmd.Process.Pid }
+	opts.Exited = func(err error) {
+		childExited.Store(true)
+		exited <- err
+	}
+	var ownerLocks []string
+	if dsn, dsnErr := config.KataDSN(ctx); dsnErr == nil {
+		ownerLocks = daemonruntime.StoreOwnerLockPaths(dataDir, dsn)
+	}
+	if err := daemonruntime.RefuseForeignStoreOwner(ctx, dataDir, ownerLocks); err != nil {
+		return daemonStartOutput{}, err
 	}
 	if err := kitdaemon.StartDetached(ctx, opts); err != nil {
 		return daemonStartOutput{}, fmt.Errorf("start daemon: %w", err)
 	}
 
-	deadline := time.NewTimer(5 * time.Second)
-	defer deadline.Stop()
-	tick := time.NewTicker(50 * time.Millisecond)
-	defer tick.Stop()
-
-	for {
-		if rec, ok := liveDaemonRecord(dataDir, pid); ok {
-			return daemonStartOutputFromRecord("started", rec), nil
+	var record kitdaemon.RuntimeRecord
+	adoptedConcurrentDaemon := false
+	// The child may first wait for a replaced daemon to release the store.
+	err = client.WaitForDaemonStartup(ctx, ownerLocks, daemonOwnerLockWait+daemonReadinessWait, exited, func(context.Context) (bool, error) {
+		var ok bool
+		record, ok = liveDaemonRecord(dataDir, pid)
+		if ok || !childExited.Load() {
+			return ok, nil
 		}
-		select {
-		case <-ctx.Done():
-			if childProcess != nil {
-				_ = childProcess.Kill()
-			}
-			return daemonStartOutput{}, ctx.Err()
-		case <-deadline.C:
-			if childProcess != nil {
-				_ = childProcess.Kill()
-			}
-			return daemonStartOutput{}, daemonStartTimeoutError(dataDir)
-		case <-tick.C:
+		record, ok = liveCompatibleDaemonRecord(dataDir, pid, requestedEndpoint, effectiveListen != "")
+		adoptedConcurrentDaemon = ok
+		return ok, nil
+	})
+	if err != nil {
+		if tail := daemonStartLogTail(dataDir); tail != "" {
+			err = fmt.Errorf("%w\n%s", err, tail)
 		}
+		return daemonStartOutput{}, cliDaemonTargetError(err)
 	}
+	action := "started"
+	if adoptedConcurrentDaemon {
+		action = "already_running"
+	}
+	return daemonStartOutputFromRecord(action, record), nil
+}
+
+func liveCompatibleDaemonRecord(dataDir string, excludePID int, requested kitdaemon.Endpoint, listenerSpecified bool) (kitdaemon.RuntimeRecord, bool) {
+	records, err := (kitdaemon.RuntimeStore{Dir: dataDir}).List()
+	if err != nil {
+		return kitdaemon.RuntimeRecord{}, false
+	}
+	for _, record := range records {
+		if record.PID == excludePID || !daemonruntime.RuntimeProcessAlive(record) {
+			continue
+		}
+		if listenerSpecified && !daemonEndpointMatches(requested, record.Endpoint()) {
+			continue
+		}
+		return record, true
+	}
+	return kitdaemon.RuntimeRecord{}, false
+}
+
+func daemonEndpointMatches(requested, actual kitdaemon.Endpoint) bool {
+	if requested.Network != actual.Network {
+		return false
+	}
+	if requested.Network != kitdaemon.NetworkTCP {
+		return filepath.Clean(requested.Address) == filepath.Clean(actual.Address)
+	}
+	requestedHost, requestedPort, requestedErr := net.SplitHostPort(requested.Address)
+	actualHost, actualPort, actualErr := net.SplitHostPort(actual.Address)
+	if requestedErr != nil || actualErr != nil || !strings.EqualFold(requestedHost, actualHost) {
+		return false
+	}
+	requestedPortNumber, requestedErr := strconv.Atoi(requestedPort)
+	actualPortNumber, actualErr := strconv.Atoi(actualPort)
+	if requestedErr != nil || actualErr != nil {
+		return false
+	}
+	if requestedPortNumber == 0 {
+		return actualPortNumber > 0 && actualPortNumber <= 65535
+	}
+	return requestedPortNumber == actualPortNumber
 }
 
 func daemonStartOutputFromRecord(action string, rec kitdaemon.RuntimeRecord) daemonStartOutput {
@@ -490,19 +623,11 @@ func liveDaemonRecord(dataDir string, pid int) (kitdaemon.RuntimeRecord, bool) {
 		if pid != 0 && rec.PID != pid {
 			continue
 		}
-		if daemon.RuntimeProcessAlive(rec) {
+		if daemonruntime.RuntimeProcessAlive(rec) {
 			return rec, true
 		}
 	}
 	return kitdaemon.RuntimeRecord{}, false
-}
-
-func daemonStartTimeoutError(dataDir string) error {
-	msg := "daemon failed to start within 5s"
-	if tail := daemonStartLogTail(dataDir); tail != "" {
-		msg = msg + "\n" + tail
-	}
-	return errors.New(msg)
 }
 
 func daemonStartLogTail(dataDir string) string {
@@ -522,7 +647,7 @@ func daemonStatusCmd() *cobra.Command {
 		Use:   "status",
 		Short: "report whether a daemon is running",
 		RunE: func(cmd *cobra.Command, _ []string) error {
-			ns, err := daemon.NewNamespace()
+			ns, err := daemonruntime.NewNamespace()
 			if err != nil {
 				return err
 			}
@@ -541,21 +666,25 @@ func daemonStatusCmd() *cobra.Command {
 			}
 			out := daemonStatusOutput{Daemons: make([]daemonStatusEntry, 0, len(recs))}
 			selected, _, err := diagnoseDaemon(cmd.Context(), "")
-			if err != nil {
-				// Current-home inventory remains useful when workspace routing is
-				// invalid. This partial result never substitutes a selected target.
-				selected = selectionErrorDiagnosis(err)
-			}
 			out.Selected = &selected
+			var statusErr error
+			if err != nil {
+				statusErr = cliDaemonTargetError(err)
+			} else if selected.State != "ready" {
+				statusErr = diagnosisError(selected)
+			}
 			for _, r := range recs {
-				if daemon.RuntimeProcessAlive(r) {
+				// Match discovery, which can select a record controls skip.
+				if daemonruntime.RuntimeRecordWorthProbing(r) {
 					out.Daemons = append(out.Daemons, daemonStatusEntry{
 						PID:           r.PID,
+						AutoStarted:   r.Metadata[daemonruntime.RuntimeAutoStartKey] == "1",
 						Version:       daemonRuntimeVersion(r),
 						Address:       r.Endpoint().ConfigAddress(),
 						WebURL:        r.Metadata["web_origin"],
 						DBPath:        r.Metadata["db_path"],
 						StartedAt:     r.StartedAt,
+						MCP:           r.Metadata["mcp"],
 						ConfigSources: runtimeConfigSources(r.Metadata),
 					})
 				}
@@ -566,9 +695,15 @@ func daemonStatusCmd() *cobra.Command {
 				if len(out.Daemons) > 0 {
 					status = "running"
 				}
-				webURL := ""
+				daemonFields := ""
 				if len(out.Daemons) == 1 && out.Daemons[0].WebURL != "" {
-					webURL = " web_url=" + out.Daemons[0].WebURL
+					daemonFields = " web_url=" + out.Daemons[0].WebURL
+				}
+				if len(out.Daemons) == 1 && out.Daemons[0].MCP != "" {
+					daemonFields += " mcp=" + out.Daemons[0].MCP
+				}
+				if len(out.Daemons) == 1 && out.Daemons[0].AutoStarted {
+					daemonFields += " auto_started=true"
 				}
 				message := ""
 				if selected.Message != "" {
@@ -577,16 +712,33 @@ func daemonStatusCmd() *cobra.Command {
 				if selected.RootSigning != nil {
 					message += " root_signing=unavailable"
 				}
-				_, err := fmt.Fprintf(cmd.OutOrStdout(), "OK daemon status=%s%s selected_state=%s selected_profile=%s%s\n", status, webURL, selected.State, agentValue(selected.Profile), message)
-				return err
+				if _, err := fmt.Fprintf(cmd.OutOrStdout(), "OK daemon status=%s%s selected_state=%s selected_profile=%s%s\n", status, daemonFields, selected.State, agentValue(selected.Profile), message); err != nil {
+					return err
+				}
+				return statusErr
 			case outputJSON:
-				return emitJSON(cmd.OutOrStdout(), out)
+				if err := emitJSON(cmd.OutOrStdout(), out); err != nil {
+					return err
+				}
+				return statusErr
 			}
 			if _, err := fmt.Fprintf(cmd.OutOrStdout(), "Selected daemon: %s (source: %s)\n", selected.State, selected.Source); err != nil {
 				return err
 			}
+			// The selected state is already shown; stderr keeps the recovery hint.
+			if cli, ok := errors.AsType[*cliError](statusErr); ok && selected.State == "local_unreachable" {
+				cli.Message = ""
+				cli.Hint = selected.NextAction
+			}
 			if selected.Message != "" {
-				if _, err := fmt.Fprintf(cmd.OutOrStdout(), "  reason: %s\n", selected.Message); err != nil {
+				reason := selected.Message
+				for _, d := range out.Daemons {
+					if selected.statusReason != "" && d.PID == selected.PID && d.Address == selected.Endpoint {
+						reason = selected.statusReason
+						break
+					}
+				}
+				if _, err := fmt.Fprintf(cmd.OutOrStdout(), "  reason: %s\n", reason); err != nil {
 					return err
 				}
 			}
@@ -597,21 +749,27 @@ func daemonStatusCmd() *cobra.Command {
 			}
 			if len(out.Daemons) == 0 {
 				_, _ = fmt.Fprintln(cmd.OutOrStdout(), "No kata daemon is running in the current KATA_HOME.")
-				return nil
+				return statusErr
 			}
 			for _, d := range out.Daemons {
 				_, _ = fmt.Fprintf(cmd.OutOrStdout(), "kata running at %s\n", daemonStatusAddress(d.Address))
 				if d.WebURL != "" {
 					_, _ = fmt.Fprintf(cmd.OutOrStdout(), "  web UI:  %s\n", d.WebURL)
 				}
+				if d.MCP != "" {
+					_, _ = fmt.Fprintf(cmd.OutOrStdout(), "  MCP:     %s\n", d.MCP)
+				}
 				_, _ = fmt.Fprintf(cmd.OutOrStdout(), "  pid:     %d\n", d.PID)
+				if d.AutoStarted {
+					_, _ = fmt.Fprintln(cmd.OutOrStdout(), "  started: automatically by a kata command")
+				}
 				_, _ = fmt.Fprintf(cmd.OutOrStdout(), "  version: %s\n", d.Version)
 				if !d.StartedAt.IsZero() {
 					uptime := time.Since(d.StartedAt).Round(time.Second)
 					_, _ = fmt.Fprintf(cmd.OutOrStdout(), "  uptime:  %s\n", uptime)
 				}
 			}
-			return nil
+			return statusErr
 		},
 	}
 }
@@ -635,7 +793,9 @@ type daemonStatusEntry struct {
 	WebURL        string            `json:"web_url,omitempty"`
 	DBPath        string            `json:"db_path"`
 	StartedAt     time.Time         `json:"started_at"`
+	MCP           string            `json:"mcp,omitempty"` // "serving" or "unavailable" when [mcp] is enabled
 	ConfigSources map[string]string `json:"config_sources,omitempty"`
+	AutoStarted   bool              `json:"auto_started,omitzero"`
 }
 
 func runtimeConfigSources(metadata map[string]string) map[string]string {
@@ -658,15 +818,26 @@ func daemonRuntimeVersion(r kitdaemon.RuntimeRecord) string {
 	return r.Version
 }
 
+func noteSkippedDaemons(stderr io.Writer, records []kitdaemon.RuntimeRecord) {
+	for _, record := range records {
+		switch kitdaemon.RuntimeProcessScope(record) {
+		case kitdaemon.ProcessScopeForeign:
+			_, _ = fmt.Fprintf(stderr, "skipping daemon pid=%d (another PID namespace)\n", record.PID)
+		case kitdaemon.ProcessScopeUnknown:
+			_, _ = fmt.Fprintf(stderr, "skipping daemon pid=%d (unverifiable identity)\n", record.PID)
+		}
+	}
+}
+
 func daemonStopCmd() *cobra.Command {
 	return &cobra.Command{
 		Use:   "stop",
-		Short: "request a graceful shutdown of the running daemon",
+		Short: "gracefully stop the running daemon and wait until it stops serving",
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			if err := requireCurrentHomeDaemonCommand(); err != nil {
 				return err
 			}
-			ns, err := daemon.NewNamespace()
+			ns, err := daemonruntime.NewNamespace()
 			if err != nil {
 				return err
 			}
@@ -674,26 +845,30 @@ func daemonStopCmd() *cobra.Command {
 			if err != nil {
 				return err
 			}
-			mode := currentOutputMode()
+			noteSkippedDaemons(cmd.ErrOrStderr(), recs)
 			pids := make([]int, 0, len(recs))
 			for _, r := range recs {
-				if !daemon.RuntimeProcessAlive(r) {
+				if !daemonruntime.RuntimeProcessAlive(r) {
 					continue
 				}
 				// SignalDaemonStop is platform-specific: SIGTERM on Unix,
 				// a named stop event on Windows.
-				if err := daemon.SignalDaemonStop(r, ns.DBHash); err != nil {
-					return &cliError{
-						Kind: kindInternal, ExitCode: ExitInternal,
-						Message: fmt.Sprintf("stop pid %d: %v", r.PID, err),
-					}
+				if err := daemonruntime.SignalDaemonStop(r, ns.DBHash); err != nil {
+					return &cliError{Kind: kindInternal, ExitCode: ExitInternal, Message: fmt.Sprintf("stop pid %d: %v", r.PID, err)}
 				}
 				pids = append(pids, r.PID)
-				if mode == outputHuman {
-					_, _ = fmt.Fprintf(cmd.OutOrStdout(), "stopped pid=%d\n", r.PID)
-				}
 			}
-			switch mode {
+			if err := waitForDaemonProcesses(cmd.Context(), pids, daemonRestartProcessWaitTimeout, func(pid int) bool {
+				_, ok := liveDaemonRecord(ns.DataDir, pid)
+				return ok
+			}); err != nil {
+				return err
+			}
+			switch currentOutputMode() {
+			case outputHuman:
+				for _, pid := range pids {
+					_, _ = fmt.Fprintf(cmd.OutOrStdout(), "stopped pid=%d\n", pid)
+				}
 			case outputAgent:
 				switch len(pids) {
 				case 0:
@@ -722,11 +897,26 @@ type daemonStopOutput struct {
 	PIDs    []int  `json:"pids"`
 }
 
+// unsupportedDaemonRestartError explains how to replace a daemon that cannot
+// accept an installed-executable restart request.
+func unsupportedDaemonRestartError(rec kitdaemon.RuntimeRecord) error {
+	note := ""
+	if endpoint := rec.Endpoint(); !endpoint.IsUnix() && endpoint.Address != "" {
+		note = " (it was listening on " + endpoint.Address + ")"
+	}
+	reason := "is from an older kata release; as a one-time step,"
+	if rec.Metadata[daemonruntime.RuntimeRestartExecutableKey] == "0" {
+		reason = "could not identify its installed executable at startup, so it cannot restart itself;"
+	}
+	return fmt.Errorf("daemon pid %d %s run 'kata daemon stop', then 'kata daemon start' in its original host shell or service with its original startup options%s", rec.PID, reason, note)
+}
+
 func daemonRestartCmd() *cobra.Command {
 	var (
 		listen           string
 		insecureReadonly bool
 		noAutoToken      bool
+		generation       string
 	)
 	cmd := &cobra.Command{
 		Use:   "restart",
@@ -735,31 +925,48 @@ func daemonRestartCmd() *cobra.Command {
 			if err := requireCurrentHomeDaemonCommand(); err != nil {
 				return err
 			}
-			startup, err := preflightDaemonStartup(cmd.Context(), listen, insecureReadonly, noAutoToken)
-			if err != nil {
-				return fmt.Errorf("restart: validate replacement: %w", err)
-			}
-			ns := startup.Namespace
-			recs, err := (kitdaemon.RuntimeStore{Dir: ns.DataDir}).List()
+			ns, err := daemonruntime.NewNamespace()
 			if err != nil {
 				return err
 			}
-			pids := make([]int, 0, len(recs))
-			for _, rec := range recs {
-				if !daemon.RuntimeProcessAlive(rec) {
-					continue
+			lockCtx, cancel := restartLockContext(cmd.Context(), generation)
+			defer cancel()
+			running, release, err := lockLiveDaemons(lockCtx, ns, cmd.ErrOrStderr())
+			if err != nil {
+				return err
+			}
+			defer release()
+			if generation != "" {
+				record, err := selectRestartGeneration(running, generation)
+				if err != nil {
+					return err
 				}
-				if err := daemon.SignalDaemonStop(rec, ns.DBHash); err != nil {
-					return fmt.Errorf("restart: stop pid %d: %w", rec.PID, err)
+				running = []kitdaemon.RuntimeRecord{record}
+			}
+			if err := requireRestartable(running); err != nil {
+				return err
+			}
+			pids := make([]int, 0, len(running))
+			var out daemonStartOutput
+			if len(running) == 0 {
+				if _, err := preflightDaemonStartup(cmd.Context(), listen, insecureReadonly, noAutoToken); err != nil {
+					return fmt.Errorf("restart: validate replacement: %w", err)
 				}
-				pids = append(pids, rec.PID)
-			}
-			if err := waitForDaemonProcesses(cmd.Context(), pids, daemonRestartProcessWaitTimeout); err != nil {
-				return err
-			}
-			out, err := startDetachedDaemon(cmd.Context(), listen, insecureReadonly, noAutoToken)
-			if err != nil {
-				return err
+				out, err = startDetachedDaemon(cmd.Context(), listen, insecureReadonly, noAutoToken)
+				if err != nil {
+					return err
+				}
+			} else {
+				var flags []string
+				for _, name := range []string{"listen", "insecure-readonly", "no-auto-token"} {
+					if f := cmd.Flags().Lookup(name); f.Changed {
+						flags = append(flags, "--"+name+"="+f.Value.String())
+					}
+				}
+				pids, out, err = restartRunningDaemons(cmd.Context(), ns, running, flags)
+				if err != nil {
+					return err
+				}
 			}
 			switch currentOutputMode() {
 			case outputJSON:
@@ -799,14 +1006,17 @@ func daemonRestartCmd() *cobra.Command {
 	cmd.Flags().BoolVar(&noAutoToken, "no-auto-token", false, "disable creating a persisted daemon token; eligible existing tokens are still reused")
 	cmd.Flags().BoolVar(&insecureReadonly, "insecure-readonly", false,
 		"permit unauthenticated GETs on non-loopback TCP when no token is configured (DEV ONLY)")
+	cmd.Flags().StringVar(&generation, "generation", "", "restart only this daemon generation")
+	_ = cmd.Flags().MarkHidden("generation")
 	return cmd
 }
 
 type daemonStartupPreflight struct {
 	Config         *config.DaemonConfig
 	Web            config.WebConfig
+	MCPToken       string
 	Listen         string
-	Namespace      *daemon.Namespace
+	Namespace      *daemonruntime.Namespace
 	Endpoint       kitdaemon.Endpoint
 	DBPath         string
 	StoreConfig    storeopen.Config
@@ -815,6 +1025,8 @@ type daemonStartupPreflight struct {
 	HookConfig     hooks.LoadedConfig
 	Embedder       *embedding.Client
 	VectorsPath    string
+	SavedEmbedding config.EmbeddingsConfig
+	ChoiceErr      error
 }
 
 func preflightDaemonStartup(ctx context.Context, listen string, insecureReadonly, noAutoToken bool) (daemonStartupPreflight, error) {
@@ -836,11 +1048,15 @@ func preflightDaemonStartup(ctx context.Context, listen string, insecureReadonly
 	if err != nil {
 		return daemonStartupPreflight{}, err
 	}
-	ns, err := daemon.NewNamespace()
+	ns, err := daemonruntime.NewNamespace()
 	if err != nil {
 		return daemonStartupPreflight{}, err
 	}
 	endpoint, err := chooseEndpoint(ns, listen)
+	if err != nil {
+		return daemonStartupPreflight{}, err
+	}
+	mcpToken, err := resolveDaemonMCPStartup(ctx, dcfg, endpoint)
 	if err != nil {
 		return daemonStartupPreflight{}, err
 	}
@@ -886,6 +1102,13 @@ func preflightDaemonStartup(ctx context.Context, listen string, insecureReadonly
 			return daemonStartupPreflight{}, err
 		}
 	}
+	if backend == storeopen.BackendSQLite {
+		storeConfig.SQLiteBusyTimeout, err = dcfg.Storage.SQLite.BusyTimeoutDuration()
+		if err != nil {
+			return daemonStartupPreflight{}, err
+		}
+	}
+
 	hookCfgPath, err := config.HookConfigPath()
 	if err != nil {
 		return daemonStartupPreflight{}, err
@@ -894,13 +1117,24 @@ func preflightDaemonStartup(ctx context.Context, listen string, insecureReadonly
 	if err != nil {
 		return daemonStartupPreflight{}, fmt.Errorf("hooks: %w", err)
 	}
+	savedEmbeddings := dcfg.Search.Embeddings
+	chosen, choiceErr := applySharedEmbeddingChoice(ctx, savedEmbeddings, dbPath)
+	if choiceErr == nil {
+		dcfg.Search.Embeddings = chosen
+	}
 	embedder, vectorsPath, err := preflightEmbeddingStartup(dcfg.Search.Embeddings, dbPath)
+	if err != nil && chosen != savedEmbeddings {
+		choiceErr = fmt.Errorf("preflight: %w", err)
+		dcfg.Search.Embeddings = savedEmbeddings
+		embedder, vectorsPath, err = preflightEmbeddingStartup(savedEmbeddings, dbPath)
+	}
 	if err != nil {
 		return daemonStartupPreflight{}, err
 	}
 	return daemonStartupPreflight{
 		Config:         dcfg,
 		Web:            dcfg.Web,
+		MCPToken:       mcpToken,
 		Listen:         listen,
 		Namespace:      ns,
 		Endpoint:       endpoint,
@@ -911,6 +1145,8 @@ func preflightDaemonStartup(ctx context.Context, listen string, insecureReadonly
 		HookConfig:     loadedHooks,
 		Embedder:       embedder,
 		VectorsPath:    vectorsPath,
+		SavedEmbedding: savedEmbeddings,
+		ChoiceErr:      choiceErr,
 	}, nil
 }
 
@@ -924,14 +1160,14 @@ type daemonRestartOutput struct {
 	WebURL  string `json:"web_url,omitempty"`
 }
 
-func waitForDaemonProcesses(ctx context.Context, pids []int, timeout time.Duration) error {
+func waitForDaemonProcesses(ctx context.Context, pids []int, timeout time.Duration, alive func(int) bool) error {
 	deadline := time.NewTimer(timeout)
 	defer deadline.Stop()
 	tick := time.NewTicker(50 * time.Millisecond)
 	defer tick.Stop()
 
 	for {
-		allStopped := !slices.ContainsFunc(pids, kitdaemon.ProcessAlive)
+		allStopped := !slices.ContainsFunc(pids, alive)
 		if allStopped {
 			return nil
 		}
@@ -961,7 +1197,7 @@ func daemonReloadCmd() *cobra.Command {
 			if err := requireCurrentHomeDaemonCommand(); err != nil {
 				return err
 			}
-			ns, err := daemon.NewNamespace()
+			ns, err := daemonruntime.NewNamespace()
 			if err != nil {
 				return err
 			}
@@ -969,13 +1205,14 @@ func daemonReloadCmd() *cobra.Command {
 			if err != nil {
 				return err
 			}
+			noteSkippedDaemons(cmd.ErrOrStderr(), recs)
 			for _, r := range recs {
-				if !daemon.RuntimeProcessAlive(r) {
+				if !daemonruntime.RuntimeProcessAlive(r) {
 					continue
 				}
 				// SignalDaemonReload is platform-specific: SIGHUP on Unix,
 				// a named reload event on Windows.
-				if err := daemon.SignalDaemonReload(r, ns.DBHash); err != nil {
+				if err := daemonruntime.SignalDaemonReload(r, ns.DBHash); err != nil {
 					return &cliError{
 						Kind: kindInternal, ExitCode: ExitInternal,
 						Message: fmt.Sprintf("reload pid %d: %v", r.PID, err),
@@ -1066,15 +1303,25 @@ func announceIdleShutdown(w io.Writer, timeout time.Duration) {
 // re-executes itself only after every listener and the runtime record have
 // been released.
 func runDaemonWithListen(ctx context.Context, listen string, insecureReadonly, noAutoToken bool) error {
-	restart := newDaemonRestart(os.Stderr)
-	if err := runDaemonProcess(ctx, listen, insecureReadonly, noAutoToken, restart); err != nil {
-		return err
+	reapRestartHelper()
+	diagnostics, errorFile, closeLog := startDaemonLogging(ctx)
+	// Keep crash output alive during panic unwinding; close only on normal return.
+	restart := newDaemonRestart(diagnostics)
+	err := runDaemonProcess(ctx, listen, insecureReadonly, noAutoToken, restart, diagnostics)
+	if err != nil {
+		err = reportRestartFailure(startedForRestartReply, err)
+	} else {
+		err = restart.exec(ctx)
 	}
-	return restart.exec(ctx)
+	if err != nil && errorFile != nil {
+		_, _ = fmt.Fprintln(errorFile, err)
+	}
+	closeLog()
+	return err
 }
 
 func runDaemonProcess(
-	ctx context.Context, listen string, insecureReadonly, noAutoToken bool, restart *daemonRestart,
+	ctx context.Context, listen string, insecureReadonly, noAutoToken bool, restart *daemonRestart, diagnostics io.Writer,
 ) (returnErr error) {
 	startup, err := preflightDaemonStartup(ctx, listen, insecureReadonly, noAutoToken)
 	if err != nil {
@@ -1085,14 +1332,32 @@ func runDaemonProcess(
 	ns := startup.Namespace
 	endpoint := startup.Endpoint
 	if msg, ok := daemon.TrustPrivateNetworkWarning(listen, dcfg.Auth); ok {
-		fmt.Fprintln(os.Stderr, msg)
+		_, _ = fmt.Fprintln(diagnostics, msg)
 	}
 	if msg, ok := daemon.UnauthenticatedPrivateNetworkWritesWarning(listen, dcfg.Auth); ok {
-		fmt.Fprintln(os.Stderr, msg)
+		_, _ = fmt.Fprintln(diagnostics, msg)
 	}
 	if err := ns.EnsureDirs(); err != nil {
 		return err
 	}
+
+	// A foreground launch must reject an existing daemon before opening
+	// storage: a cutover cannot replace a database still owned by its writer.
+	runtimeStore := kitdaemon.RuntimeStore{Dir: ns.DataDir}
+	records, err := runtimeStore.List()
+	if err != nil {
+		return err
+	}
+	for _, record := range records {
+		if daemonruntime.RuntimeRecordBlocksStart(record) {
+			return fmt.Errorf("daemon already running pid=%d; wait for it to exit before starting another daemon; runtime record: %s; remove that file if no kata daemon owns that PID", record.PID, record.SourcePath)
+		}
+	}
+	listener, err := kitdaemon.Listen(ctx, endpoint, kitdaemon.WithRuntimeStore(runtimeStore))
+	if err != nil {
+		return err
+	}
+	defer func() { _ = listener.Close() }()
 
 	// Wrap ctx with a local cancel so platform-specific shutdown watchers
 	// (e.g. the Windows named-event fired by `kata daemon stop`) can drive
@@ -1104,6 +1369,29 @@ func runDaemonProcess(
 	workers := newDaemonWorkerGroup()
 	closeDependencies := true
 	hooksClosed := false
+
+	// A daemon in another PID namespace can share this store while its record
+	// does not block startup and its socket sits under a different runtime dir.
+	// The kernel file lock is visible across namespaces.
+	ownerLocks := daemonruntime.StoreOwnerLockPaths(ns.DataDir, startup.DBPath)
+	if err := daemonruntime.RefuseForeignStoreOwner(ctx, ns.DataDir, ownerLocks); err != nil {
+		return err
+	}
+	ownerCtx, ownerCancel := context.WithTimeout(ctx, daemonOwnerLockWait)
+	releaseOwner, err := daemonruntime.AcquireStoreOwnerLock(ownerCtx, ownerLocks)
+	ownerCancel()
+	if err != nil {
+		if ctx.Err() == nil && errors.Is(err, context.DeadlineExceeded) {
+			return fmt.Errorf("another kata daemon owns this store, possibly in another PID namespace; stop it before starting another daemon (owner lock %s)", strings.Join(ownerLocks, ", "))
+		}
+		return fmt.Errorf("acquire store owner lock %s: %w", strings.Join(ownerLocks, ", "), err)
+	}
+	defer func() {
+		// Unjoined workers still use storage, so ownership lasts until exit.
+		if closeDependencies {
+			releaseOwner()
+		}
+	}()
 
 	dbPath := startup.DBPath
 	store, err := storeopen.OpenWithConfig(ctx, dbPath, startup.StoreConfig, db.Serving())
@@ -1125,15 +1413,8 @@ func runDaemonProcess(
 		return fmt.Errorf("check root attribution signing key: %w", err)
 	}
 	if rootSigningHealth != nil {
-		fmt.Fprintln(os.Stderr, "kata daemon: "+daemon.RootSigningWarning(*rootSigningHealth))
+		_, _ = fmt.Fprintln(diagnostics, "kata daemon: "+daemon.RootSigningWarning(*rootSigningHealth))
 	}
-
-	runtimeStore := kitdaemon.RuntimeStore{Dir: ns.DataDir}
-	listener, err := kitdaemon.Listen(ctx, endpoint, kitdaemon.WithRuntimeStore(runtimeStore))
-	if err != nil {
-		return err
-	}
-	defer func() { _ = listener.Close() }()
 
 	runtimeEndpoint := runtimeEndpointForListener(endpoint, listener)
 	webEndpoint, err := daemon.ResolveWebEndpoint(daemon.WebEndpointOptions{
@@ -1150,11 +1431,11 @@ func runDaemonProcess(
 	}
 	idleController, idleIneligible, err := newAutostartIdleController(
 		*dcfg,
-		os.Getenv(daemon.AutoStartMarkerEnv) == "1",
+		os.Getenv(daemonruntime.AutoStartMarkerEnv) == "1",
 		runtimeEndpoint,
 		webEndpoint,
 		func(timeout time.Duration) {
-			announceIdleShutdown(os.Stderr, timeout)
+			announceIdleShutdown(diagnostics, timeout)
 			shutdownTrigger.Call()
 		},
 	)
@@ -1162,26 +1443,31 @@ func runDaemonProcess(
 		return err
 	}
 	if idleIneligible {
-		fmt.Fprintln(os.Stderr,
+		_, _ = fmt.Fprintln(diagnostics,
 			"kata daemon: auto-start idle shutdown disabled because the daemon is not owner-local")
 	}
 	var acquireHookDrain hooks.AcquireActivity
 	var waitableDrainAdmission activity.WaitableAdmission
+	var idleHealth func() daemon.IdleSnapshot
+	var idleAdmission daemon.IdleForegroundAdmission
 	if idleController != nil {
 		acquireHookDrain = idleController.DrainAdmission()
 		waitableDrainAdmission = idleController.WaitableDrainAdmission()
+		idleHealth = idleController.Snapshot
+		idleAdmission = idleController
 	}
 
 	disp, daemonLog, err := setupHooks(
 		store, ns.DBHash, startup.KataHome, startup.HookConfig, acquireHookDrain,
-		withoutEnvironmentKey(os.Environ(), daemon.AutoStartMarkerEnv),
+		withoutEnvironmentKey(os.Environ(), daemonruntime.AutoStartMarkerEnv), diagnostics,
 	)
 	if err != nil {
 		return err
 	}
 	defer func() {
 		if closeDependencies && !hooksClosed {
-			fallbackCtx, fallbackCancel := context.WithTimeout(context.Background(), 10*time.Second)
+			// ctx may already be canceled; shutdown still gets its own budget.
+			fallbackCtx, fallbackCancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
 			defer fallbackCancel()
 			_ = disp.Shutdown(fallbackCtx)
 		}
@@ -1196,9 +1482,7 @@ func runDaemonProcess(
 		if !closeDependencies {
 			return
 		}
-		if err := telemetryReporter.Close(); err != nil {
-			daemonLog.Printf("telemetry: close: %v", err)
-		}
+		_ = telemetryReporter.Close()
 	}()
 	closeThrottleWindow, err := dcfg.Close.Throttle.ThrottleWindow()
 	if err != nil {
@@ -1215,6 +1499,13 @@ func runDaemonProcess(
 		insecureReadonly, allowLocalSession, allowTrustedProxySession, dcfg.Auth.Token,
 	)
 	webCapabilities := []string{webAuthentication, updates}
+	webHandler, releaseAssets, err := kataweb.NewEmbeddedHandlerWithReleaseStatus()
+	if err != nil {
+		return fmt.Errorf("build embedded web handler: %w", err)
+	}
+	if !releaseAssets {
+		webCapabilities = append(webCapabilities, daemonruntime.WebCapabilityPlaceholderAssets)
+	}
 	webRuntime, err := daemon.NewWebRuntime(daemon.WebRuntimeOptions{
 		Origin:       webEndpoint.Origin,
 		OriginStable: webEndpoint.OriginStable,
@@ -1238,12 +1529,17 @@ func runDaemonProcess(
 	rec := kitdaemon.NewRuntimeRecord("kata", version.Version, runtimeEndpoint)
 	rec.Address = runtimeEndpoint.ConfigAddress()
 	rec.Metadata = map[string]string{"db_path": redactRuntimeDSN(dbPath)}
+	if os.Getenv(daemonruntime.AutoStartMarkerEnv) == "1" {
+		rec.Metadata[daemonruntime.RuntimeAutoStartKey] = "1"
+	}
 	for key, source := range dcfg.Sources {
 		rec.Metadata["config_"+key+"_source"] = source
 	}
 	maps.Copy(rec.Metadata, webRuntime.Metadata())
-	if restart != nil {
-		rec.Metadata[daemon.RuntimeRestartMetadataKey] = "1"
+	maps.Copy(rec.Metadata, restart.metadata())
+
+	if startup.ChoiceErr != nil {
+		daemonLog.Printf("shared embeddings choice: %v", startup.ChoiceErr)
 	}
 
 	broadcaster := daemon.NewEventBroadcaster()
@@ -1252,7 +1548,11 @@ func runDaemonProcess(
 		ctx, workers, waitableDrainAdmission, dcfg.Search.Embeddings, startup.Embedder, startup.VectorsPath, store, broadcaster, daemonLog, publisher,
 	)
 	if err != nil {
-		return err
+		if dcfg.Search.Embeddings == startup.SavedEmbedding {
+			return err
+		}
+		daemonLog.Printf("shared embeddings choice: %v", err)
+		dcfg.Search.Embeddings = startup.SavedEmbedding
 	}
 	defer func() {
 		if closeDependencies && vectorIndex != nil {
@@ -1262,6 +1562,7 @@ func runDaemonProcess(
 
 	captureDaemonStartedTelemetry(ctx, store, telemetryReporter)
 	startDaemonTelemetryHeartbeat(ctx, workers, store, telemetryReporter)
+	startSetupFinished(ctx, workers, store, telemetryReporter)
 	stopCleanup := installStopWatcher(ns.DBHash, shutdownTrigger.Call)
 	// installReloadSource is platform-specific: SIGHUP delivery on Unix,
 	// a named reload event pumped onto the channel on Windows. See
@@ -1269,7 +1570,7 @@ func runDaemonProcess(
 	sigs, reloadCleanup := installReloadSource(ctx, ns.DBHash)
 	workers.Go(func() {
 		runReloadLoop(ctx, sigs, hookCfgPath, disp, daemonLog, func() {
-			if err := reloadEmbeddingCredentials(dcfg.Search.Embeddings, embedder, embeddingWake); err != nil {
+			if err := reloadEmbeddingCredentials(ctx, dcfg.Search.Embeddings, startup.DBPath, embedder, embeddingWake); err != nil {
 				daemonLog.Printf("embedding credential reload failed: %v", err)
 			}
 		})
@@ -1279,11 +1580,13 @@ func runDaemonProcess(
 		var restartSignals <-chan os.Signal
 		restartSignals, restartCleanup = installRestartSource(ctx, ns.DBHash)
 		workers.Go(func() {
-			restart.watch(ctx, restartSignals, shutdownTrigger.Call)
+			restart.watch(ctx, restartSignals, idleAdmission, func() error { return restart.accept(ctx, ns.DataDir, rec) }, daemonLog, shutdownTrigger.Call)
 		})
 	}
+	syncOutcome := daemon.NewSyncOutcomeObserver(telemetryReporter)
+	federationRetries := federation.NewSyncRetries()
 	federationWake := startFederationRunner(
-		ctx, workers, waitableDrainAdmission, store, publisher, daemonLog, embeddingWake,
+		ctx, workers, waitableDrainAdmission, store, publisher, daemonLog, federationRetries, syncOutcome, embeddingWake,
 	)
 	startDueNotificationSweeper(
 		ctx, workers, waitableDrainAdmission, store, publisher, dcfg.Timezone, daemonLog,
@@ -1292,41 +1595,48 @@ func runDaemonProcess(
 	federationConfigHealth := startFederationConfigReconciler(
 		ctx, workers, waitableDrainAdmission, dcfg, store, federationWake, func(event db.Event, fork activity.Admission) {
 			publisher.EventFrom(event.ProjectID, event, fork)
-		}, daemonLog,
+		}, publisher.Reset, daemonLog,
 	)
 	gitHubSyncFetcher := newConfiguredGitHubSyncFetcher(dcfg.GitHubSync)
 	gitHubSyncProgress := githubsync.NewProgressTracker()
+	gitHubSyncProgress.OnResult = syncOutcome
 	gitHubSyncWake := startGitHubSyncRunner(
 		ctx, workers, waitableDrainAdmission, store, gitHubSyncFetcher, publisher, daemonLog, gitHubSyncProgress,
 	)
 	notionSyncFetcher := newConfiguredNotionSyncFetcher(dcfg.NotionSync)
 	notionSyncProgress := issuesync.NewProgressTracker()
+	notionSyncProgress.OnResult = syncOutcome
 	notionSyncWake := startNotionSyncRunner(
 		ctx, workers, waitableDrainAdmission, store, notionSyncFetcher, publisher, daemonLog, notionSyncProgress,
 	)
 
 	planeSyncFetcher := newConfiguredPlaneSyncFetcher(dcfg.PlaneSync)
 	planeSyncProgress := issuesync.NewProgressTracker()
+	planeSyncProgress.OnResult = syncOutcome
 	planeSyncWake := startPlaneSyncRunner(
 		ctx, workers, waitableDrainAdmission, store, planeSyncFetcher, publisher, daemonLog, planeSyncProgress,
 	)
 	linearSyncFetcher := newConfiguredLinearSyncFetcher(dcfg.LinearSync)
 	linearSyncProgress := issuesync.NewProgressTracker()
+	linearSyncProgress.OnResult = syncOutcome
 	linearSyncWake := startLinearSyncRunner(
 		ctx, workers, waitableDrainAdmission, store, linearSyncFetcher, publisher, daemonLog, linearSyncProgress,
 	)
 	twentySyncFetcher := newConfiguredTwentySyncFetcher(dcfg.TwentySync)
 	twentySyncProgress := issuesync.NewProgressTracker()
+	twentySyncProgress.OnResult = syncOutcome
 	twentySyncWake := startTwentySyncRunner(
 		ctx, workers, waitableDrainAdmission, store, twentySyncFetcher, publisher, daemonLog, twentySyncProgress,
 	)
 	todoistSyncFetcher := newConfiguredTodoistSyncFetcher(dcfg.TodoistSync)
 	todoistSyncProgress := issuesync.NewProgressTracker()
+	todoistSyncProgress.OnResult = syncOutcome
 	todoistSyncWake := startTodoistSyncRunner(
 		ctx, workers, waitableDrainAdmission, store, todoistSyncFetcher, publisher, daemonLog, todoistSyncProgress,
 	)
 	tickTickSyncFetcher := newConfiguredTickTickSyncFetcher(dcfg.TickTickSync)
 	tickTickSyncProgress := issuesync.NewProgressTracker()
+	tickTickSyncProgress.OnResult = syncOutcome
 	tickTickSyncWake := startTickTickSyncRunner(
 		ctx, workers, waitableDrainAdmission, store, tickTickSyncFetcher, publisher, daemonLog, tickTickSyncProgress,
 	)
@@ -1372,12 +1682,6 @@ func runDaemonProcess(
 		}
 	})
 	startExternalRootEventWake(ctx, workers, store, broadcaster, externalRootWake)
-	var idleHealth func() daemon.IdleSnapshot
-	var idleAdmission daemon.IdleForegroundAdmission
-	if idleController != nil {
-		idleHealth = idleController.Snapshot
-		idleAdmission = idleController
-	}
 
 	var signingVerifier *federationsigning.Verifier
 	if dcfg.Federation.Signing.ExternalURL != "" {
@@ -1388,11 +1692,55 @@ func runDaemonProcess(
 		}
 		defer func() { _ = signingVerifier.Close() }()
 	}
-	webHandler, err := kataweb.NewEmbeddedHandler()
-	if err != nil {
-		return fmt.Errorf("build embedded web handler: %w", err)
+	docbankClient := docbank.New(dcfg.Docbank)
+	var mcpHandler http.Handler
+	if dcfg.MCP.Enabled {
+		mcpHandler, err = newDaemonMCPHandler(ctx, store, dcfg.MCP, startup.MCPToken, runtimeEndpoint, dcfg.Auth)
+		rec.Metadata["mcp"] = "serving"
+		if err != nil {
+			mcpHandler = daemonMCPUnavailableHandler(err)
+			rec.Metadata["mcp"] = "unavailable"
+		}
 	}
+	localSetup := &localEmbeddingsSetup{
+		embeddings: dcfg.Search.Embeddings, idle: idleAdmission,
+		start: func(work func(context.Context)) bool { return workers.Go(func() { work(ctx) }) },
+	}
+	if restart != nil {
+		localSetup.restart = func() error {
+			var output bytes.Buffer
+			// The helper acquires the start lock before replacing this daemon.
+			return kitdaemon.StartDetached(context.WithoutCancel(ctx), kitdaemon.StartDetachedOptions{
+				Executable: restart.executable,
+				Args:       []string{"daemon", "restart", "--generation", restartGeneration(rec)},
+				Env:        os.Environ(), Stdout: &output, Stderr: &output,
+				AfterStart: func(cmd *exec.Cmd) { restart.helperPID.Store(int64(cmd.Process.Pid)) },
+				Exited: func(err error) {
+					restart.helperPID.Store(0)
+					if err == nil {
+						return
+					}
+					localSetup.restartExited(fmt.Errorf("restart failed: %w: %s", err, strings.TrimSpace(output.String())))
+				},
+			})
+		}
+	}
+	if pg, ok := store.(*pgstore.Store); ok {
+		localSetup.vectorReady = func(ctx context.Context) error {
+			idx, err := vector.OpenPostgres(ctx, pg.DB)
+			if err != nil {
+				return fmt.Errorf("install pgvector in this daemon's database, then try again: %w", err)
+			}
+			return idx.Close()
+		}
+	}
+
+	// Start the Events worker only after the last fallible startup step, so an
+	// earlier failure cannot leave it running past the store closing.
+	mcpEvents, mcpEventsReason := startDaemonMCPEvents(ctx, workers, dcfg, ns.DBHash, store, broadcaster, daemonLog)
 	srv := daemon.NewServer(daemon.ServerConfig{
+		LocalEmbeddings:           localSetup,
+		MCPHandler:                mcpHandler,
 		FederationSigning:         signingVerifier,
 		FederationSigningRequired: dcfg.Federation.Signing.Required,
 		DB:                        store,
@@ -1402,43 +1750,54 @@ func runDaemonProcess(
 		Endpoint:                  &endpoint,
 		Hooks:                     disp,
 		Broadcaster:               broadcaster,
+		MCPEvents:                 mcpEvents,
+		MCPEventsDisabledReason:   mcpEventsReason,
 		FederationWake:            federationWake,
-		EmbeddingWake:             embeddingWake,
-		FederationCatalog:         append([]config.CatalogDaemonConfig(nil), dcfg.Daemons...),
-		WebDaemons:                append([]config.CatalogDaemonConfig(nil), dcfg.Daemons...),
-		ActiveWebDaemon:           dcfg.ActiveDaemon,
-		GitHubSyncFetcher:         gitHubSyncFetcher,
-		GitHubSyncConfig:          dcfg.GitHubSync,
-		GitHubSyncWake:            gitHubSyncWake,
-		GitHubSyncProgress:        gitHubSyncProgress,
-		NotionSyncFetcher:         notionSyncFetcher,
-		NotionSyncConfig:          dcfg.NotionSync,
-		NotionSyncWake:            notionSyncWake,
-		NotionSyncProgress:        notionSyncProgress,
-		TickTickSyncFetcher:       tickTickSyncFetcher,
-		TickTickSyncConfig:        dcfg.TickTickSync,
-		TickTickSyncWake:          tickTickSyncWake,
-		TickTickSyncProgress:      tickTickSyncProgress,
-		PlaneSyncFetcher:          planeSyncFetcher,
-		PlaneSyncConfig:           dcfg.PlaneSync,
-		PlaneSyncWake:             planeSyncWake,
-		PlaneSyncProgress:         planeSyncProgress,
-		LinearSyncFetcher:         linearSyncFetcher,
-		LinearSyncConfig:          dcfg.LinearSync,
-		LinearSyncWake:            linearSyncWake,
-		LinearSyncProgress:        linearSyncProgress,
-		TwentySyncFetcher:         twentySyncFetcher,
-		TwentySyncConfig:          dcfg.TwentySync,
-		TwentySyncWake:            twentySyncWake,
-		TwentySyncProgress:        twentySyncProgress,
-		TodoistSyncFetcher:        todoistSyncFetcher,
-		TodoistSyncConfig:         dcfg.TodoistSync,
-		TodoistSyncWake:           todoistSyncWake,
-		TodoistSyncProgress:       todoistSyncProgress,
-		ExternalRootRegistry:      externalRootRegistry,
-		ExternalRootService:       externalRootService,
-		ExternalRootReconciler:    externalRootReconciler,
-		ExternalRootWake:          externalRootWake,
+		FederationSyncOnce: func(ctx context.Context, binding db.FederationBinding, credential config.FederationCredential) error {
+			return federation.SyncFederationOnceWithPulledEvents(ctx, store, binding, credential, client.Opts{}, publisher.Events)
+		},
+		FederationPullOnce: func(ctx context.Context, binding db.FederationBinding, credential config.FederationCredential) error {
+			return federation.SyncFederationPullOnlyOnceWithPulledEvents(ctx, store, binding, credential, client.Opts{}, publisher.Events)
+		},
+		EmbeddingWake:          embeddingWake,
+		FederationCatalog:      append([]config.CatalogDaemonConfig(nil), dcfg.Daemons...),
+		WebDaemons:             append([]config.CatalogDaemonConfig(nil), dcfg.Daemons...),
+		WebSyncHubs:            dcfg.WebSyncHubs(),
+		ActiveWebDaemon:        dcfg.ActiveDaemon,
+		GitHubSyncFetcher:      gitHubSyncFetcher,
+		GitHubSyncConfig:       dcfg.GitHubSync,
+		GitHubSyncWake:         gitHubSyncWake,
+		GitHubSyncProgress:     gitHubSyncProgress,
+		NotionSyncFetcher:      notionSyncFetcher,
+		NotionSyncConfig:       dcfg.NotionSync,
+		NotionSyncWake:         notionSyncWake,
+		NotionSyncProgress:     notionSyncProgress,
+		TickTickSyncFetcher:    tickTickSyncFetcher,
+		TickTickSyncConfig:     dcfg.TickTickSync,
+		TickTickSyncWake:       tickTickSyncWake,
+		TickTickSyncProgress:   tickTickSyncProgress,
+		PlaneSyncFetcher:       planeSyncFetcher,
+		PlaneSyncConfig:        dcfg.PlaneSync,
+		PlaneSyncWake:          planeSyncWake,
+		PlaneSyncProgress:      planeSyncProgress,
+		LinearSyncFetcher:      linearSyncFetcher,
+		LinearSyncConfig:       dcfg.LinearSync,
+		LinearSyncWake:         linearSyncWake,
+		LinearSyncProgress:     linearSyncProgress,
+		TwentySyncFetcher:      twentySyncFetcher,
+		TwentySyncConfig:       dcfg.TwentySync,
+		TwentySyncWake:         twentySyncWake,
+		TwentySyncProgress:     twentySyncProgress,
+		TodoistSyncFetcher:     todoistSyncFetcher,
+		TodoistSyncConfig:      dcfg.TodoistSync,
+		TodoistSyncWake:        todoistSyncWake,
+		TodoistSyncProgress:    todoistSyncProgress,
+		ExternalRootRegistry:   externalRootRegistry,
+		ExternalRootService:    externalRootService,
+		ExternalRootReconciler: externalRootReconciler,
+		ExternalRootWake:       externalRootWake,
+		FederationPushPending:  federation.DirectSpokePushPending(store),
+		FederationHubClient:    federation.CredentialHTTPClient,
 		CloseThrottle: daemon.CloseThrottlePolicy{
 			SiblingBurstEnabled: dcfg.Close.Throttle.ThrottleEnabled(),
 			SiblingBurstWindow:  closeThrottleWindow,
@@ -1449,9 +1808,12 @@ func runDaemonProcess(
 		WebHandler:             webHandler,
 		InsecureReadonly:       insecureReadonly,
 		Embedder:               embedder,
+		Docbank:                docbankClient,
+		DocbankFolder:          dcfg.Docbank.Folder,
 		VectorIndex:            vectorIndex,
 		ReconcilerHealth:       reconcilerHealth,
 		FederationConfigHealth: federationConfigHealth,
+		FederationSyncRetry:    federationRetries.FederationSyncRetry,
 		IdleAdmission:          idleAdmission,
 		IdleShutdownHealth:     idleHealth,
 	})
@@ -1515,7 +1877,7 @@ func runDaemonProcess(
 
 	var federationIngressAddress string
 	if dcfg.Federation.Ingress.Enabled {
-		ingress, err := net.Listen("tcp", dcfg.Federation.Ingress.Listen)
+		ingress, err := new(net.ListenConfig).Listen(ctx, "tcp", dcfg.Federation.Ingress.Listen)
 		if err != nil {
 			return fmt.Errorf("listen for restricted federation: %w", err)
 		}
@@ -1537,13 +1899,13 @@ func runDaemonProcess(
 			}
 			runtimeFile = path
 			if federationIngressAddress != "" {
-				fmt.Fprintf(os.Stderr, "federation ingress listening at %s\n", federationIngressAddress)
+				_, _ = fmt.Fprintf(diagnostics, "federation ingress listening at %s\n", federationIngressAddress)
 			}
 			if idleController != nil {
 				idleController.Start()
 			}
 			if listen != "" {
-				fmt.Fprintf(os.Stderr, "kata daemon: listening on %s\n", rec.Endpoint().ConfigAddress())
+				_, _ = fmt.Fprintf(diagnostics, "kata daemon: listening on %s\n", rec.Endpoint().ConfigAddress())
 			}
 			return nil
 		})
@@ -1617,7 +1979,7 @@ func startExternalRootEventWake(
 		return
 	}
 	wakeTypes := map[string]bool{
-		"issue.commented": true, "issue.comment_edited": true, "issue.updated": true,
+		"issue.commented": true, "issue.comment_edited": true, "issue.updated": true, db.RepeatedImportEventType: true,
 		"issue.metadata_updated": true, "issue.closed": true, "issue.reopened": true,
 	}
 	sub := bcast.Subscribe(daemon.SubFilter{})
@@ -1694,7 +2056,6 @@ func newDaemonTelemetryReporter(ctx context.Context, store db.Storage) telemetry
 	installedAt, err := store.InstanceCreatedAt(ctx)
 	if err != nil {
 		// Zero sends events without an install age instead of going silent.
-		slog.Warn("telemetry install age unavailable: read instance creation time", "err", err)
 		installedAt = time.Time{}
 	}
 	return newTelemetryReporter(telemetry.Options{
@@ -1757,11 +2118,9 @@ func captureDaemonTelemetryEvent(ctx context.Context, store db.Storage, reporter
 	}
 	properties := map[string]any{}
 	if projects, err := store.ListProjects(ctx); err == nil {
-		properties["project_count"] = len(projects)
+		properties["project_count"] = telemetry.ProjectCountBucket(len(projects))
 	}
-	if err := reporter.Capture(event, properties); err != nil {
-		slog.Warn("capture telemetry event", "err", err)
-	}
+	_ = reporter.Capture(event, properties)
 }
 
 func startFederationRunner(
@@ -1771,6 +2130,8 @@ func startFederationRunner(
 	store db.Storage,
 	publisher daemon.EventPublisher,
 	daemonLog *log.Logger,
+	retries *federation.SyncRetries,
+	onSpokeResult func(string, int64, error),
 	onSyncComplete ...func(),
 ) func() {
 	wake := make(chan struct{}, 1)
@@ -1786,9 +2147,11 @@ func startFederationRunner(
 		Interval:       federationRunnerInterval(),
 		Wake:           wake,
 		DrainAdmission: drainAdmission,
+		Retries:        retries,
 		OnError: func(err error) {
 			daemonLog.Printf("federation: %v", err)
 		},
+		OnSpokeResult: func(projectID int64, err error) { onSpokeResult("federation", projectID, err) },
 		OnPulledEventsFrom: func(projectID int64, events []db.Event, fork activity.Admission) {
 			publisher.EventsFrom(projectID, events, fork)
 		},
@@ -1844,28 +2207,30 @@ func preflightEmbeddingStartup(
 	if !ec.Enabled() {
 		return nil, "", nil
 	}
-	embedder, err := embedding.New(embedding.Config{
-		BaseURL:             ec.BaseURL,
-		Model:               ec.Model,
-		Credential:          ec.ResolveCredential(),
-		Salt:                ec.FingerprintSalt,
-		DocumentPrefix:      ec.DocumentPrefix,
-		DocumentSuffix:      ec.DocumentSuffix,
-		QueryPrefix:         ec.QueryPrefix,
-		QuerySuffix:         ec.QuerySuffix,
-		RequestDimensions:   ec.RequestDimensions,
-		Dims:                ec.Dims,
-		BatchSize:           ec.BatchSize,
-		Timeout:             time.Duration(ec.TimeoutSeconds) * time.Second,
-		TrustPrivateNetwork: ec.TrustPrivateNetwork,
-	})
+	cfg := embedding.ClientConfig(ec)
+	if ec.UsesLocal() {
+		cfg.Endpoint = func(ctx context.Context) (string, error) {
+			return resolveLocalEmbeddings(ctx, func(context.Context, int64) (bool, error) {
+				backend, err := storeopen.BackendForDSN(dbPath)
+				if err != nil {
+					return false, err
+				}
+				chosen := false
+				if backend == storeopen.BackendSQLite {
+					chosen, err = embedlocal.ChoiceRecorded()
+				}
+				if err == nil && !chosen {
+					err = errors.New("run kata daemon local-embeddings to approve the download")
+				}
+				return chosen, err
+			})
+		}
+	}
+	embedder, err := embedding.New(cfg)
 	if err != nil {
 		return nil, "", fmt.Errorf("embedding client: %w", err)
 	}
-	batchOptions := embeddingBatchOptions(ec, embedder.BatchSize())
-	if _, err := kitvec.EncodeBatched(
-		context.Background(), embedder.EncodeFunc(), nil, batchOptions...,
-	); err != nil {
+	if err := embedding.ValidateBatching(context.Background(), ec, embedder); err != nil {
 		return nil, "", fmt.Errorf("embedding batching: %w", err)
 	}
 	vectorsPath, err := vectorsPathForDSN(dbPath)
@@ -1873,15 +2238,6 @@ func preflightEmbeddingStartup(
 		return nil, "", fmt.Errorf("embedding index: %w", err)
 	}
 	return embedder, vectorsPath, nil
-}
-
-func embeddingBatchOptions(ec config.EmbeddingsConfig, batchSize int) []kitvec.BatchOption {
-	options := []kitvec.BatchOption{kitvec.WithBatchSize(batchSize)}
-	if ec.MaxBatchTokens != 0 || ec.ModelContextTokens != 0 {
-		options = append(options,
-			kitvec.WithBatchTokenBudget(ec.MaxBatchTokens, ec.ModelContextTokens))
-	}
-	return options
 }
 
 // startEmbeddingReconciler opens the sidecar vector index for the embedding
@@ -1915,18 +2271,7 @@ func startEmbeddingReconciler(
 	if len(publishers) > 0 {
 		publisher = publishers[0]
 	}
-	reconciler := daemon.NewReconciler(store, idx, embedder, daemon.ReconcilerConfig{
-		BatchSize:      ec.BatchSize,
-		BatchOptions:   embeddingBatchOptions(ec, embedder.BatchSize()),
-		DrainAdmission: drainAdmission,
-		OnProjectEvent: func(event db.Event, fork activity.Admission) { publisher.EventFrom(event.ProjectID, event, fork) },
-		FederationProducerAllowed: func(ctx context.Context, projectUID string, recipe embedding.ArtifactIdentity, _ activity.Admission, syncArtifacts bool) (bool, error) {
-			if !syncArtifacts {
-				return federation.EmbeddingProducerAuthorized(ctx, store, config.DefaultFederationCredentialStore(), projectUID, recipe)
-			}
-			return federation.EmbeddingProducerConnected(ctx, store, config.DefaultFederationCredentialStore(), projectUID, recipe)
-		},
-	})
+	reconciler := daemon.NewConfiguredEmbeddingReconciler(store, idx, embedder, ec, publisher, drainAdmission, config.DefaultFederationCredentialStore(), federation.EmbeddingProducerConnected, federation.EmbeddingProducerAuthorized, nil)
 	workers.Go(func() {
 		if err := reconciler.Run(ctx); err != nil && !errors.Is(err, context.Canceled) {
 			daemonLog.Printf("reconciler: %v", err)
@@ -2203,24 +2548,24 @@ func githubSyncRunnerInterval() time.Duration {
 // race with another process or, with port 0, lose the bound port.
 // The actual bind happens once in runDaemonWithListen, before the runtime file
 // is published, so port 0 can be recorded as its concrete bound port.
-func chooseEndpoint(ns *daemon.Namespace, listen string) (kitdaemon.Endpoint, error) {
+func chooseEndpoint(ns *daemonruntime.Namespace, listen string) (kitdaemon.Endpoint, error) {
 	if listen == "" {
 		return defaultEndpoint(ns), nil
 	}
 	if _, _, err := net.SplitHostPort(listen); err != nil {
 		return kitdaemon.Endpoint{}, fmt.Errorf("kata daemon: invalid --listen value %q: %v", listen, err)
 	}
-	if err := daemon.ValidateNonPublicAddress(listen); err != nil {
+	if err := daemonruntime.ValidateNonPublicAddress(listen); err != nil {
 		return kitdaemon.Endpoint{}, fmt.Errorf("kata daemon: invalid --listen value %q: %v", listen, err)
 	}
 	return kitdaemon.Endpoint{Network: kitdaemon.NetworkTCP, Address: listen}, nil
 }
 
-func defaultEndpoint(ns *daemon.Namespace) kitdaemon.Endpoint {
+func defaultEndpoint(ns *daemonruntime.Namespace) kitdaemon.Endpoint {
 	return defaultEndpointForOS(ns, runtime.GOOS)
 }
 
-func defaultEndpointForOS(ns *daemon.Namespace, goos string) kitdaemon.Endpoint {
+func defaultEndpointForOS(ns *daemonruntime.Namespace, goos string) kitdaemon.Endpoint {
 	if goos == "windows" {
 		return kitdaemon.Endpoint{Network: kitdaemon.NetworkTCP, Address: "127.0.0.1:0"}
 	}
@@ -2256,10 +2601,10 @@ func runtimeEndpointForListener(endpoint kitdaemon.Endpoint, listener net.Listen
 // The auto-start child inherits the parent environment, so a stray PORT
 // in a developer's shell would otherwise hijack every implicit daemon
 // onto wildcard TCP. We refuse to act on PORT when the auto-start marker
-// (daemon.AutoStartMarkerEnv) is set on the process; daemonclient stamps
+// (daemonruntime.AutoStartMarkerEnv) is set on the process; daemonclient stamps
 // it on the child to identify itself.
 func listenFromPortEnv() (string, bool) {
-	if os.Getenv(daemon.AutoStartMarkerEnv) == "1" {
+	if os.Getenv(daemonruntime.AutoStartMarkerEnv) == "1" {
 		return "", false
 	}
 	port := strings.TrimSpace(os.Getenv("PORT"))
@@ -2278,11 +2623,12 @@ func setupHooks(
 	loaded hooks.LoadedConfig,
 	acquireDrain hooks.AcquireActivity,
 	environment []string,
+	diagnostics io.Writer,
 ) (*hooks.Dispatcher, *log.Logger, error) {
 	if err := os.MkdirAll(home, 0o700); err != nil {
 		return nil, nil, err
 	}
-	daemonLog := log.New(os.Stderr, "kata-daemon: ", log.LstdFlags)
+	daemonLog := log.New(diagnostics, "kata-daemon: ", log.LstdFlags)
 	deps := hooks.DispatcherDeps{
 		DBHash:          dbHash,
 		KataHome:        home,

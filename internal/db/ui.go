@@ -2,6 +2,7 @@ package db
 
 import (
 	"context"
+	"encoding/json/v2"
 
 	"go.kenn.io/kata/internal/metadata"
 )
@@ -71,18 +72,12 @@ func MatchUICalendarView(
 	query UISnapshotQuery,
 	scheduledDefaultTimezone string,
 ) (string, string, bool, error) {
-	scheduledDate, scheduled, err := metadata.ScheduledOnCalendarDate(
-		raw, query.TimeZone, scheduledDefaultTimezone,
-	)
-	if err != nil {
+	dates := resolvePlanningCalendarDates(raw, &query.TimeZone, scheduledDefaultTimezone, query.DefaultTimezone)
+	if err := dates.err(); err != nil {
 		return "", "", false, err
 	}
-	deadlineDate, deadline, err := metadata.DeadlineOnCalendarDate(
-		raw, query.TimeZone, query.DefaultTimezone,
-	)
-	if err != nil {
-		return "", "", false, err
-	}
+	scheduledDate, scheduled := dates.scheduledOn, dates.hasScheduledOn
+	deadlineDate, deadline := dates.deadlineOn, dates.hasDeadlineOn
 	switch query.View {
 	case "upcoming":
 		return scheduledDate, deadlineDate, scheduled && scheduledDate > query.LocalDate, nil
@@ -97,26 +92,38 @@ func MatchUICalendarView(
 	}
 }
 
-// ProjectUIDeadlineDate gives a selected issue the same browser-calendar
-// deadline projection as collection rows.
-func ProjectUIDeadlineDate(issue *UIIssue, query UISnapshotQuery) error {
-	deadlineDate, _, err := metadata.DeadlineOnCalendarDate(
-		string(issue.Metadata), query.TimeZone, query.DefaultTimezone,
-	)
-	if err != nil {
-		return err
+// ProjectUIPlanningDates gives a selected issue the same dates as collection rows.
+func ProjectUIPlanningDates(issue *UIIssue, query UISnapshotQuery) error {
+	dates := resolvePlanningCalendarDates(string(issue.Metadata), &query.TimeZone, query.DefaultTimezone, query.DefaultTimezone)
+	// A legacy schedule may be unreadable; it must not hide the selected issue.
+	if dates.deadlineErr != nil {
+		return dates.deadlineErr
 	}
-	issue.DeadlineOnDate = deadlineDate
+	issue.ScheduledOnDate = selectedZonedScheduleDate(issue.Metadata, dates.scheduledOn)
+	issue.DeadlineOnDate = dates.deadlineOn
 	return nil
+}
+
+func selectedZonedScheduleDate(raw JSONBlob, date string) string {
+	var value struct {
+		ScheduledOn string `json:"scheduled_on"`
+	}
+	if json.Unmarshal([]byte(raw), &value) != nil {
+		return ""
+	}
+	if _, zone := metadata.SplitScheduleZone(value.ScheduledOn); zone != "" {
+		return date
+	}
+	return ""
 }
 
 // UILink enriches a stored link with stable display references for each end.
 type UILink struct {
 	Link
 	FromQualifiedID string `json:"from_qualified_id"`
-	FromStatus      string `json:"from_status"`
+	FromStatus      string `json:"from_status" doc:"Current status of the from_issue_uid issue."`
 	ToQualifiedID   string `json:"to_qualified_id"`
-	ToStatus        string `json:"to_status"`
+	ToStatus        string `json:"to_status" doc:"Current status of the to_issue_uid issue."`
 }
 
 // UIGraphEdge carries a canonical directed edge when one endpoint is not

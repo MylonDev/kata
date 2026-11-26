@@ -15,8 +15,9 @@ import (
 const (
 	// DefaultStaleLockTTL is the recovery horizon for an abandoned sync claim.
 	DefaultStaleLockTTL = 30 * time.Minute
-	// DefaultInitialBatchSize limits the number of imported issues per batch.
-	DefaultInitialBatchSize = 5000
+	// DefaultInitialBatchSize limits the number of issues per import chunk.
+	// Smaller chunks release SQLite's single writer more often.
+	DefaultInitialBatchSize = 200
 )
 
 const (
@@ -134,6 +135,9 @@ func (r *Runner) runOnce(
 		r.config.Progress.Update(bindingID, syncStartedAt, phase, completed, total, r.now())
 	})
 	result, err := r.runClaimed(ctx, binding, syncStartedAt, eventFork)
+	if r.config.Progress != nil && r.config.Progress.OnResult != nil {
+		r.config.Progress.OnResult(binding.Provider, binding.ID, err)
+	}
 	if err != nil {
 		return result, err
 	}

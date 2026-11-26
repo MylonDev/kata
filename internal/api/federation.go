@@ -8,6 +8,39 @@ import (
 	"go.kenn.io/kata/internal/db"
 )
 
+// FederationSearchRequest searches a shared project on its hub.
+type FederationSearchRequest struct {
+	ProjectID     int64    `path:"project_id"`
+	Authorization string   `header:"Authorization"`
+	Query         string   `query:"q" required:"true"`
+	Auto          bool     `query:"auto,omitempty" doc:"Fall back to keyword search when the hub cannot run semantic search. Absent means strict semantic."`
+	Limit         int      `query:"limit,omitempty"`
+	Status        string   `query:"status,omitempty" enum:"open,closed"`
+	Labels        []string `query:"label,explode"`
+	ExcludeLabels []string `query:"exclude_label,explode"`
+}
+
+// FederationSearchHit contains a ranked issue from a hub search.
+type FederationSearchHit struct {
+	Issue     db.Issue `json:"issue"`
+	Score     float64  `json:"score"`
+	WebURL    string   `json:"web_url,omitempty"`
+	MatchedIn []string `json:"matched_in,omitempty"`
+}
+
+// FederationSearchResponseBody contains the hub's search results and mode.
+type FederationSearchResponseBody struct {
+	Hits           []FederationSearchHit `json:"hits"`
+	Bounded        bool                  `json:"bounded"`
+	Mode           string                `json:"mode,omitempty"`
+	DegradedReason string                `json:"degraded_reason,omitempty"`
+}
+
+// FederationSearchResponse contains the hub's ranked issues and search bound.
+type FederationSearchResponse struct {
+	Body FederationSearchResponseBody
+}
+
 // EnableProjectFederationRequest enables pull federation on one hub project.
 type EnableProjectFederationRequest struct {
 	ProjectID int64 `path:"project_id"`
@@ -18,7 +51,8 @@ type EnableProjectFederationRequest struct {
 
 // ProjectFederationRequest reads federation metadata for one project.
 type ProjectFederationRequest struct {
-	ProjectID int64 `path:"project_id"`
+	ProjectID            int64 `path:"project_id"`
+	RelayProtocolVersion int   `query:"relay_protocol_version" minimum:"1" maximum:"1" doc:"Check existing cross-project links before relay enrollment. Links within a shared group are allowed; other links return 409 relay_cross_project_links."`
 }
 
 // RewriteAuthorIdentityRequest rewrites one exact author identity across a
@@ -44,7 +78,9 @@ type FederationStatusRequest struct {
 // ProjectFederationStatusRequest reads status for one locally bound
 // federation project through the normal local/admin daemon auth surface.
 type ProjectFederationStatusRequest struct {
-	ProjectID int64 `path:"project_id"`
+	ProjectID  int64 `path:"project_id"`
+	Compact    bool  `query:"compact,omitempty" doc:"Omit relay checkpoint capacity measurement. Error details are unchanged unless omit_errors is also set."`
+	OmitErrors bool  `query:"omit_errors,omitempty" doc:"Remove error text from the status: the sync error, held-back batch errors, the embedding producer error, and the relay checkpoint error. State, timestamps, and counts remain, and has_sync_error reports whether a sync error was removed."`
 }
 
 // SkipFederationQuarantineRequest skips one quarantined federation batch
@@ -83,12 +119,14 @@ type FederationProjectMetadataRequest struct {
 // ProjectFederationBody is the hub metadata a trusted spoke needs before it
 // begins project-scoped event polling.
 type ProjectFederationBody struct {
+	NativeCronWrites       bool            `json:"native_cron_writes,omitempty" doc:"Supports native recurring job writes using direct project-scoped push enrollments."`
 	Relay                  *RelayHandshake `json:"relay,omitempty"`
 	ProjectID              int64           `json:"project_id"`
 	ProjectUID             string          `json:"project_uid"`
 	ProjectName            string          `json:"project_name"`
 	ReplayHorizonEventID   int64           `json:"replay_horizon_event_id"`
 	BaselineThroughEventID int64           `json:"baseline_through_event_id"`
+	RelayLinksChecked      bool            `json:"relay_links_checked,omitempty" doc:"True when relay_protocol_version was requested and all existing cross-project links are allowed within the shared group. Older daemons omit it."`
 }
 
 // ProjectFederationResponse wraps ProjectFederationBody.
@@ -157,7 +195,18 @@ type FederationProjectStatus struct {
 	LastPushSuccessAt           *time.Time                    `json:"last_push_success_at,omitempty"`
 	LastErrorAt                 *time.Time                    `json:"last_error_at,omitempty"`
 	LastError                   *string                       `json:"last_error,omitempty"`
+	HasSyncError                bool                          `json:"has_sync_error,omitempty" doc:"True when a sync error was recorded and omit_errors removed its text."`
 	LastResetAt                 *time.Time                    `json:"last_reset_at,omitempty"`
+	SyncRetry                   *FederationSyncRetry          `json:"sync_retry,omitempty" doc:"Present while this daemon's federation runner waits before it contacts the hub for this spoke binding again."`
+}
+
+// FederationSyncRetry is a spoke binding's automatic retry schedule after the
+// hub refused, throttled, or could not serve its last attempt.
+type FederationSyncRetry struct {
+	Reason        string    `json:"reason" enum:"refused,unavailable,relay_cross_project_links" doc:"refused: the hub rejected the credential (401 or 403); it waits up to 15 minutes between attempts, or longer when the hub also sent Retry-After, and retries at once when the credential or binding changes. unavailable: the hub throttled the request or was unavailable (429 or 503); it waits up to 5 minutes, or longer when the hub sent Retry-After. relay_cross_project_links: a relay hub refused the project's cross-project issue links."`
+	HTTPStatus    int       `json:"http_status" doc:"Hub response status of the last attempt."`
+	Failures      int       `json:"failures" doc:"Consecutive attempts that ended for this reason."`
+	NextAttemptAt time.Time `json:"next_attempt_at" doc:"Earliest time the runner contacts the hub again. The attempt happens on the runner's first pass at or after this time."`
 }
 
 // FederationQuarantineSummary is an unresolved poisoned federation batch shown
@@ -201,6 +250,7 @@ type FederationViolationSummary struct {
 // credential for one spoke.
 type CreateFederationEnrollmentRequest struct {
 	Body struct {
+		SpokeName                    string                  `json:"spoke_name,omitempty"`
 		HubURL                       string                  `json:"hub_url,omitempty"`
 		AllowInsecure                bool                    `json:"allow_insecure,omitempty,omitzero"`
 		SpokeInstanceUID             string                  `json:"spoke_instance_uid"`
@@ -241,6 +291,7 @@ type RelayHandshake struct {
 
 // RelayOfferRequest selects an authenticated stream prefix or exact offered artifact misses.
 type RelayOfferRequest struct {
+	EventFeatures   string   `header:"X-Kata-Event-Features"`
 	ProjectID       int64    `path:"project_id"`
 	Authorization   string   `header:"Authorization"`
 	Stream          string   `query:"stream" enum:"events,receipts,artifacts"`
@@ -251,15 +302,24 @@ type RelayOfferRequest struct {
 
 // RelayResetRequest requests a checkpoint for the presented project transport grant.
 type RelayResetRequest struct {
+	EventFeatures string `header:"X-Kata-Event-Features"`
 	ProjectID     int64  `path:"project_id"`
 	Authorization string `header:"Authorization"`
 }
 
 // RelayResetResponse returns the retained signed checkpoint and its hop translation.
-type RelayResetResponse struct{ Body db.RelayResetCheckpoint }
+type RelayResetResponse struct {
+	EventFeatures         string `header:"X-Kata-Event-Features"`
+	RequiredEventFeatures string `header:"X-Kata-Required-Event-Features"`
+	Body                  db.RelayResetCheckpoint
+}
 
 // RelayOfferResponse returns the emitted prefix retained for retry.
-type RelayOfferResponse struct{ Body db.RelayBatch }
+type RelayOfferResponse struct {
+	EventFeatures         string `header:"X-Kata-Event-Features"`
+	RequiredEventFeatures string `header:"X-Kata-Required-Event-Features"`
+	Body                  db.RelayBatch
+}
 
 // RelayAcceptRequest submits an authenticated batch for durable prefix acceptance.
 type RelayAcceptRequest struct {
@@ -293,6 +353,7 @@ type RelayAckResponse struct {
 // FederationEnrollmentOut is the API-owned enrollment representation. It
 // deliberately omits token_hash; Token is populated only on creation.
 type FederationEnrollmentOut struct {
+	SpokeName        string                      `json:"spoke_name,omitempty"`
 	ID               int64                       `json:"id"`
 	SpokeInstanceUID string                      `json:"spoke_instance_uid"`
 	ProjectID        *int64                      `json:"project_id"`
@@ -460,7 +521,61 @@ type FederationPollEventsRequest struct {
 	ProjectID     int64       `path:"project_id"`
 	Authorization string      `header:"Authorization"`
 	AfterID       int64       `query:"after_id,omitempty"`
+	IssueUID      string      `query:"issue_uid,omitempty" doc:"Read retained history only for an issue currently owned by this project, independently of the project cursor."`
 	Limit         OptionalInt `query:"limit,omitempty"`
+	Wait          OptionalInt `query:"wait,omitempty" doc:"Seconds the hub may hold a caught-up project poll until an event commits. The hub caps it at the value in X-Kata-Federation-Poll-Wait-Max and answers at once when it cannot hold the request."`
+}
+
+// FederationPollEventsResponse is a project event page. It advertises how long
+// the hub may hold a caught-up poll.
+type FederationPollEventsResponse struct {
+	IssueUID              string `header:"X-Kata-Events-Issue-UID" doc:"Resolved subject UID when the issue filter is applied, including empty pages."`
+	EventFeatures         string `header:"X-Kata-Event-Features"`
+	RequiredEventFeatures string `header:"X-Kata-Required-Event-Features"`
+	PollWaitMax           int    `header:"X-Kata-Federation-Poll-Wait-Max" doc:"Longest wait, in seconds, this hub accepts on a project event poll."`
+	WatchMax              int    `header:"X-Kata-Federation-Watch-Max" doc:"Most projects, counting the route project, one federation event watch may name. Absent or 0 when this hub does not accept watches."`
+	Body                  PollEventsBody
+}
+
+// FederationWatchEventsRequest waits on several projects at one hub, so a
+// spoke bound to many projects holds one request instead of one per project.
+// The route bearer authorizes the route project; every other project carries
+// the token of its own enrollment.
+type FederationWatchEventsRequest struct {
+	EventFeatures string      `header:"X-Kata-Event-Features"`
+	ProjectID     int64       `path:"project_id"`
+	Authorization string      `header:"Authorization"`
+	Wait          OptionalInt `query:"wait,omitempty" doc:"Seconds the hub may hold the watch while no named project has events after its cursor. The hub caps it at X-Kata-Federation-Poll-Wait-Max and answers at once when it cannot hold the request."`
+	Body          FederationWatchEventsRequestBody
+}
+
+// FederationWatchEventsRequestBody names the route project's cursor and the
+// other projects to watch.
+type FederationWatchEventsRequestBody struct {
+	AfterID  int64                    `json:"after_id" doc:"Cursor for the route project."`
+	Projects []FederationWatchProject `json:"projects,omitempty" doc:"Other projects to watch, each with its own cursor and enrollment token."`
+}
+
+// FederationWatchProject is one project a watch names besides the route
+// project.
+type FederationWatchProject struct {
+	ProjectID int64  `json:"project_id"`
+	AfterID   int64  `json:"after_id"`
+	Token     string `json:"token" doc:"Federation enrollment token that authorizes pulls from this project. Transport-only; the hub checks it like a route bearer and never stores it."`
+}
+
+// FederationWatchEventsResponse says which watched projects have events after
+// their cursors. It carries no events; the spoke pulls those projects.
+type FederationWatchEventsResponse struct {
+	PollWaitMax int `header:"X-Kata-Federation-Poll-Wait-Max" doc:"Longest wait, in seconds, this hub accepts on a project event poll or watch."`
+	WatchMax    int `header:"X-Kata-Federation-Watch-Max" doc:"Most projects, counting the route project, one watch may name."`
+	Body        FederationWatchEventsBody
+}
+
+// FederationWatchEventsBody lists watched projects by hub project ID.
+type FederationWatchEventsBody struct {
+	Ready     []int64 `json:"ready" doc:"Projects the spoke should poll now: they have events or a reset after their cursor, or their own poll will report why it cannot read them."`
+	Unwatched []int64 `json:"unwatched" doc:"Projects the hub did not watch because their token does not authorize pulls from them now, or because this request cannot carry supplemental tokens. Poll them individually."`
 }
 
 // FederationIngestEventsRequest is the enrollment-authenticated push transport
@@ -474,6 +589,10 @@ type FederationIngestEventsRequest struct {
 
 // FederationIngestEventsRequestBody carries an all-or-nothing push batch.
 type FederationIngestEventsRequestBody struct {
+	// MoveSourceTokens proves authority outside the route enrollment's scope:
+	// move sources and current owners of historical-envelope subjects or peers.
+	// These credentials are transport-only, never events.
+	MoveSourceTokens           map[string]string               `json:"move_source_tokens,omitempty" doc:"Supplemental project credentials proving move-source or current-project authority for fresh delayed events; transport-only, never persisted in event history."`
 	SchemaVersion              int                             `json:"schema_version"`
 	AdoptionBaseline           string                          `json:"adoption_baseline,omitempty"`
 	AdoptionBaselineEndEventID int64                           `json:"adoption_baseline_end_event_id,omitempty,omitzero"`
@@ -515,6 +634,10 @@ type FederationIngestEventsBody struct {
 	Accepted          int   `json:"accepted"`
 	Duplicates        int   `json:"duplicates"`
 	PushCursorEventID int64 `json:"push_cursor_event_id"`
+	// SupersededEventUIDs lists pushed adoption snapshots the hub did not
+	// store because its project already holds the issue. The spoke deletes
+	// them and takes the hub's state on its next pull.
+	SupersededEventUIDs []string `json:"superseded_event_uids,omitempty"`
 }
 
 // FederationIngestEventsResponse wraps FederationIngestEventsBody.
@@ -652,6 +775,20 @@ type LeaveFederationReplicaRequestBody struct {
 	// connections also stop local transport. It does not revoke, detach,
 	// archive, or delete credentials.
 	Prepare bool `json:"prepare,omitempty,omitzero"`
+	// Abort releases the prepared leave named by PreparationID after it
+	// stopped before local teardown, such as when the hub revoke failed, so
+	// rebind and join work again without a daemon restart. Releasing an
+	// unknown or already released preparation succeeds without changing
+	// anything. It refuses with federation_leave_started when a durable leave
+	// marker exists or teardown has begun; finish those leaves instead.
+	Abort bool `json:"abort,omitempty,omitzero"`
+	// PreparationID names the leave preparation. Abort requires the ID that
+	// prepare used. A client should choose a random ID and send it with
+	// prepare, so it can abort the preparation even if the prepare response
+	// is lost; repeating prepare with the same ID holds the same preparation.
+	// Without one, prepare picks an ID and returns it. Preflight and commit
+	// refuse it.
+	PreparationID string `json:"preparation_id,omitempty" maxLength:"128"`
 }
 
 // LeaveFederationReplicaResultBody reports the outcome of a leave.
@@ -665,6 +802,9 @@ type LeaveFederationReplicaResultBody struct {
 	// PendingEnrollment identifies a config-managed enrollment that may have
 	// committed before local adoption. It omits the enrollment credential.
 	PendingEnrollment *PendingFederationEnrollmentCleanup `json:"pending_enrollment,omitempty"`
+	// PreparationID identifies the leave a prepare call prepared. Send it with
+	// abort to release that leave if it stops before local teardown.
+	PreparationID string `json:"preparation_id,omitempty"`
 }
 
 // PendingFederationEnrollmentCleanup gives leave clients the non-secret hub
@@ -739,3 +879,25 @@ type FederationEmbeddingArtifactStatus struct {
 	State    string `json:"state"`
 	Reason   string `json:"reason,omitempty"`
 }
+
+// SetFederationSpokeNameRequest changes a hub-local label for an enrolled instance.
+type SetFederationSpokeNameRequest struct {
+	SpokeInstanceUID string `path:"spoke_instance_uid"`
+	Body             struct {
+		Name string `json:"name" minLength:"1" doc:"Lowercase spoke name: a letter, then up to 31 lowercase letters, digits or hyphens."`
+	}
+}
+
+// ClearFederationSpokeNameRequest removes an enrolled instance's hub-local label.
+type ClearFederationSpokeNameRequest struct {
+	SpokeInstanceUID string `path:"spoke_instance_uid"`
+}
+
+// FederationSpokeNameOut confirms the current label without exposing a credential.
+type FederationSpokeNameOut struct {
+	SpokeInstanceUID string `json:"spoke_instance_uid"`
+	SpokeName        string `json:"spoke_name,omitempty"`
+}
+
+// SetFederationSpokeNameResponse wraps the updated label.
+type SetFederationSpokeNameResponse struct{ Body FederationSpokeNameOut }

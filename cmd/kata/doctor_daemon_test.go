@@ -13,12 +13,16 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/require"
 	"go.kenn.io/kata/internal/client"
 	"go.kenn.io/kata/internal/config"
 	"go.kenn.io/kata/internal/daemon"
+	"go.kenn.io/kata/internal/daemonruntime"
 	"go.kenn.io/kata/internal/db/sqlitestore"
+	"go.kenn.io/kata/internal/docbank"
+	"go.kenn.io/kata/internal/docbank/docbanktest"
 	"go.kenn.io/kata/internal/testenv"
 	"go.kenn.io/kata/internal/version"
 	kitdaemon "go.kenn.io/kit/daemon"
@@ -27,7 +31,7 @@ import (
 
 func doctorServerContext(t *testing.T, replies map[string]string, statuses map[string]int) context.Context {
 	ts := doctorTestServer(t, replies, statuses)
-	return context.WithValue(context.Background(), client.BaseURLKey{}, ts.URL)
+	return context.WithValue(t.Context(), client.BaseURLKey{}, ts.URL)
 }
 
 func doctorTestServer(t *testing.T, replies map[string]string, statuses map[string]int) *httptest.Server {
@@ -67,7 +71,7 @@ func TestDoctorRejectsOversizedResponses(t *testing.T) {
 	t.Cleanup(server.Close)
 	apiClient, err := newDoctorAPIClient(server.URL, server.Client())
 	require.NoError(t, err)
-	_, err = apiClient.PingWithResponse(context.Background())
+	_, err = apiClient.PingWithResponse(t.Context())
 	require.ErrorIs(t, err, errDoctorResponseTooLarge, "doctor's generated client must preserve the bounded read budget")
 }
 
@@ -89,7 +93,7 @@ func TestDoctorRejectsOversizedDecompressedResponses(t *testing.T) {
 	t.Cleanup(transport.CloseIdleConnections)
 	apiClient, err := newDoctorAPIClient(server.URL, &http.Client{Transport: transport})
 	require.NoError(t, err)
-	_, err = apiClient.PingWithResponse(context.Background())
+	_, err = apiClient.PingWithResponse(t.Context())
 	require.ErrorIs(t, err, errDoctorResponseTooLarge, "doctor must cap the decoded response body")
 }
 
@@ -140,7 +144,7 @@ func TestDoctorWarnsWhenScopedCatalogCannotConfirmProject(t *testing.T) {
 	t.Setenv("KATA_SERVER", server.URL)
 	flags = globalFlags{Workspace: workspace, Project: "example-project"}
 
-	report := collectDoctor(context.Background())
+	report := collectDoctor(t.Context())
 	require.EqualValues(t, "ok", doctorFinding(t, report, "daemon.connection").Status)
 	require.EqualValues(t, "warn", doctorFinding(t, report, "workspace.project").Status,
 		"a scoped catalog cannot prove that an unlisted project is absent")
@@ -171,6 +175,143 @@ func TestDoctorReportsLexicalSearchWhenEmbeddingsAreDisabled(t *testing.T) {
 	require.Contains(t, finding.Summary, "lexical search remains available")
 }
 
+func TestDoctorReportsUnresolvableDocbankKey(t *testing.T) {
+	_, workspace := doctorTestEnv(t)
+	keyFile := filepath.Join(t.TempDir(), "missing", "docbank.key")
+	env := testenv.New(t, func(cfg *daemon.ServerConfig) {
+		cfg.Docbank = docbank.NewClient("http://127.0.0.1:9", config.DocbankConfig{APIKeyFile: keyFile}.ResolveKey)
+	})
+	ctx := context.WithValue(t.Context(), client.BaseURLKey{}, env.URL)
+	flags = globalFlags{Workspace: workspace}
+
+	finding := doctorFinding(t, collectDoctor(ctx), "daemon.docbank")
+
+	require.EqualValues(t, "warn", finding.Status)
+	require.Equal(t, []string{"source: file:" + keyFile, "reason: cannot read credential file"}, finding.Details)
+}
+
+func TestDoctorDocbankCheckFollowsHealth(t *testing.T) {
+	for _, tc := range []struct {
+		name, health, status, summary string
+	}{
+		{"key resolves", `{"ok":true,"schema_version":28,"api_schema_version":"0.44.0","db_path":"/data/kata.db","docbank":{"credential":"ok"}}`, "ok", "resolves its Docbank API key"},
+		{"no key source", `{"ok":true,"schema_version":28,"api_schema_version":"0.44.0","db_path":"/data/kata.db"}`, "info", "no Docbank key source to check"},
+		{"daemon predates key health", `{"ok":true,"schema_version":28,"api_schema_version":"0.43.0","db_path":"/data/kata.db"}`, "info", "Docbank key health requires daemon API 0.44.0 or newer; this daemon reports 0.43.0; upgrade the daemon"},
+		{"daemon reports no API version", `{"ok":true,"schema_version":28,"db_path":"/data/kata.db"}`, "info", "this daemon reports no api_schema_version"},
+		{"health without diagnostics", `{"ok":true,"schema_version":28,"api_schema_version":"0.44.0"}`, "info", "did not provide Docbank health details"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			_, workspace := doctorTestEnv(t)
+			flags = globalFlags{Workspace: workspace, Project: "example-project"}
+			ctx := doctorServerContext(t, map[string]string{"/api/v1/health": tc.health}, nil)
+			finding := doctorFinding(t, collectDoctor(ctx), "daemon.docbank")
+			require.EqualValues(t, tc.status, finding.Status)
+			require.Contains(t, finding.Summary, tc.summary)
+		})
+	}
+}
+
+func TestDoctorDocbankProbeFollowsDaemonReport(t *testing.T) {
+	const prefix = `{"ok":true,"schema_version":28,"db_path":"/data/kata.db","docbank":{"credential":"ok"},`
+	const keyUnavailable = `{"status":503,"error":{"code":"docbank_key_unavailable","message":"Docbank API key unavailable","hint":"Run kata doctor on the daemon host to see which [docbank] key source failed."}}`
+	const noRoute = "404 page not found\n"
+	for _, tc := range []struct {
+		name, apiVersion, probe string
+		probeStatus             int
+		status, summary, detail string
+	}{
+		{"answered and accepted the key", "0.54.0", `{"reachable":true,"key_accepted":true}`, 0, "ok", "Docbank answered and accepted the daemon's API key", ""},
+		{"rejected the key", "0.54.0", `{"reachable":true,"key_accepted":false,"http_status":401}`, 0, "warn", "Docbank rejected the daemon's API key", "HTTP status: 401"},
+		{"forbade the key", "0.54.0", `{"reachable":true,"key_accepted":false,"http_status":403}`, 0, "warn", "Docbank rejected the daemon's API key", "HTTP status: 403"},
+		{"answered with an error status", "0.54.0", `{"reachable":true,"key_accepted":false,"http_status":500}`, 0, "warn", "Docbank answered the daemon with an error", "HTTP status: 500"},
+		{"answered with a body that is not Docbank's", "0.54.0", `{"reachable":true,"key_accepted":false}`, 0, "warn", "Something answered at the [docbank] url, but not as Docbank", ""},
+		{"not reached", "0.54.0", `{"reachable":false,"key_accepted":false}`, 0, "warn", "Daemon cannot reach Docbank", ""},
+		{"daemon predates the probe route", "0.52.0", noRoute, http.StatusNotFound, "ok", "resolves its Docbank API key", "Docbank probe requires daemon API 0.54.0 or newer; this daemon reports 0.52.0; upgrade the daemon"},
+		{"key stopped resolving after health", "0.54.0", keyUnavailable, http.StatusServiceUnavailable, "warn", "probe did not return a result", "HTTP status: 503"},
+		{"daemon with the route cannot answer it", "0.54.0", `not json`, 0, "warn", "probe did not return a result", "HTTP status: 200"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			_, workspace := doctorTestEnv(t)
+			flags = globalFlags{Workspace: workspace, Project: "example-project"}
+			replies := map[string]string{
+				"/api/v1/health":        prefix + `"api_schema_version":"` + tc.apiVersion + `"}`,
+				"/api/v1/docbank/probe": tc.probe,
+			}
+			statuses := map[string]int{}
+			if tc.probeStatus != 0 {
+				statuses["/api/v1/docbank/probe"] = tc.probeStatus
+			}
+			ctx := doctorServerContext(t, replies, statuses)
+			finding := doctorFinding(t, collectDoctor(ctx), "daemon.docbank")
+			require.EqualValues(t, tc.status, finding.Status)
+			require.Contains(t, finding.Summary, tc.summary)
+			if tc.detail != "" {
+				require.Contains(t, finding.Details, tc.detail)
+			} else {
+				require.Empty(t, finding.Details)
+			}
+		})
+	}
+}
+
+// A Docbank that withholds headers makes the daemon answer "unreachable" after
+// its own five-second timeout; doctor must still be waiting for that answer.
+func TestDoctorProbeOutlastsDaemonDocbankTimeout(t *testing.T) {
+	_, workspace := doctorTestEnv(t)
+	flags = globalFlags{Workspace: workspace, Project: "example-project"}
+	health := `{"ok":true,"schema_version":28,"db_path":"/data/kata.db","docbank":{"credential":"ok"},"api_schema_version":"0.54.0"}`
+	ts := doctorTestServer(t, map[string]string{"/api/v1/health": health}, nil)
+	slow := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/api/v1/docbank/probe" {
+			select {
+			// Longer than the daemon's own five-second Docbank limit.
+			case <-time.After(5500 * time.Millisecond):
+			case <-r.Context().Done():
+				return
+			}
+			_, _ = fmt.Fprint(w, `{"reachable":false,"key_accepted":false}`)
+			return
+		}
+		ts.Config.Handler.ServeHTTP(w, r)
+	}))
+	t.Cleanup(slow.Close)
+	ctx := context.WithValue(t.Context(), client.BaseURLKey{}, slow.URL)
+
+	finding := doctorFinding(t, collectDoctor(ctx), "daemon.docbank")
+
+	require.EqualValues(t, "warn", finding.Status)
+	require.Contains(t, finding.Summary, "Daemon cannot reach Docbank")
+}
+
+// One pass-through case against a real daemon; the daemon tests own the
+// outcomes of the probe.
+func TestDoctorProbesDocbankByDefault(t *testing.T) {
+	_, workspace := doctorTestEnv(t)
+	fake := docbanktest.New(t)
+	env := testenv.New(t, func(cfg *daemon.ServerConfig) {
+		cfg.Docbank = docbank.NewClient(fake.Server.URL, func() (string, error) { return "other-key", nil })
+	})
+	ctx := context.WithValue(t.Context(), client.BaseURLKey{}, env.URL)
+	flags = globalFlags{Workspace: workspace}
+
+	finding := doctorFinding(t, collectDoctor(ctx), "daemon.docbank")
+
+	require.EqualValues(t, "warn", finding.Status)
+	require.Contains(t, finding.Summary, "Docbank rejected the daemon's API key")
+}
+
+func TestDoctorStripsTerminalControlsFromReportedAPIVersion(t *testing.T) {
+	_, workspace := doctorTestEnv(t)
+	flags = globalFlags{Workspace: workspace, Project: "example-project"}
+	health := `{"ok":true,"schema_version":28,"api_schema_version":"0.43.0\u001b[2J\n[ok] daemon.docbank: forged","db_path":"/data/kata.db"}`
+	ctx := doctorServerContext(t, map[string]string{"/api/v1/health": health}, nil)
+
+	summary := doctorFinding(t, collectDoctor(ctx), "daemon.docbank").Summary
+
+	require.NotContains(t, summary, "\x1b", "doctor prints summaries unfiltered")
+	require.NotContains(t, summary, "\n")
+}
+
 func TestDoctorProfileIdentityUsesBoundedTimeout(t *testing.T) {
 	instanceCalls := &atomic.Int32{}
 	server := setupDoctorLocalProfileTarget(t, func(uid string, w http.ResponseWriter, _ *http.Request) {
@@ -180,7 +321,7 @@ func TestDoctorProfileIdentityUsesBoundedTimeout(t *testing.T) {
 	t.Cleanup(server.Close)
 	t.Setenv("KATA_HTTP_TIMEOUT", "1ns")
 
-	report := collectDoctor(context.Background())
+	report := collectDoctor(t.Context())
 	require.EqualValues(t, "ok", doctorFinding(t, report, "daemon.connection").Status,
 		"profile identity must use doctor's five-second client budget rather than KATA_HTTP_TIMEOUT")
 	require.EqualValues(t, 1, instanceCalls.Load())
@@ -196,7 +337,7 @@ func TestDoctorProfileIdentityRejectsOversizedResponse(t *testing.T) {
 	t.Cleanup(server.Close)
 	t.Setenv("KATA_HTTP_TIMEOUT", "10s")
 
-	report := collectDoctor(context.Background())
+	report := collectDoctor(t.Context())
 	require.EqualValues(t, "fail", doctorFinding(t, report, "daemon.connection").Status,
 		"the profile identity response must obey doctor's eight-MiB body limit")
 	require.EqualValues(t, 1, instanceCalls.Load())
@@ -233,7 +374,7 @@ func setupDoctorLocalProfileTarget(t *testing.T, instanceHandler func(string, ht
 	require.NoError(t, os.WriteFile(filepath.Join(home, "config.toml"), []byte(profileConfig), 0600))
 	profile, err := config.ResolveLocalProfile(config.CatalogDaemonConfig{Name: "example-local", Local: true, Home: profileHome, InstanceUID: uid})
 	require.NoError(t, err)
-	ns, err := daemon.NewNamespaceForHome(profile.Home, profile.StorageID)
+	ns, err := daemonruntime.NewNamespaceForHome(profile.Home, profile.StorageID)
 	require.NoError(t, err)
 	require.NoError(t, ns.EnsureDirs())
 	_, err = (kitdaemon.RuntimeStore{Dir: ns.DataDir}).Write(kitdaemon.RuntimeRecord{
@@ -250,7 +391,7 @@ func TestDoctorStoppedLocalProfileDoesNotCreateFiles(t *testing.T) {
 	config := fmt.Sprintf("[[daemon]]\nname='example-local'\nlocal=true\nhome=%q\ninstance_uid='01HZZZZZZZZZZZZZZZZZZZZZ01'\n", profileHome)
 	require.NoError(t, os.WriteFile(filepath.Join(home, "config.toml"), []byte(config), 0600))
 	flags = globalFlags{Workspace: workspace, Daemon: "example-local"}
-	report := collectDoctor(context.Background())
+	report := collectDoctor(t.Context())
 	require.EqualValues(t, "info", doctorFinding(t, report, "daemon.connection").Status)
 	require.False(t, report.Failed(), "a stopped local profile starts on its next command")
 	_, err := os.Stat(profileHome)
@@ -281,7 +422,7 @@ func TestDoctorChecksExplicitDaemonWhenWorkspaceCannotResolve(t *testing.T) {
 	require.NoError(t, os.WriteFile(filepath.Join(home, "config.toml"), []byte(config), 0600))
 	flags = globalFlags{Workspace: filepath.Join(workspace, "missing"), Daemon: "example-remote"}
 
-	report := collectDoctor(context.Background())
+	report := collectDoctor(t.Context())
 	require.EqualValues(t, "ok", doctorFinding(t, report, "daemon.connection").Status)
 	require.True(t, pinged, "doctor must contact the explicitly selected daemon without a valid workspace")
 	require.EqualValues(t, "fail", doctorFinding(t, report, "config.workspace").Status)
@@ -293,7 +434,7 @@ func TestDoctorUsesKataServerWhenWorkspaceCannotResolve(t *testing.T) {
 	t.Setenv("KATA_SERVER", server.URL)
 	flags = globalFlags{Workspace: filepath.Join(workspace, "missing")}
 
-	report := collectDoctor(context.Background())
+	report := collectDoctor(t.Context())
 	require.EqualValues(t, "ok", doctorFinding(t, report, "daemon.connection").Status)
 	require.EqualValues(t, "fail", doctorFinding(t, report, "config.workspace").Status)
 }
@@ -307,7 +448,7 @@ func TestDoctorUsesExplicitProjectWhenWorkspaceCannotResolve(t *testing.T) {
 		Project:   "example-project",
 	}
 
-	report := collectDoctor(context.Background())
+	report := collectDoctor(t.Context())
 	require.EqualValues(t, "fail", doctorFinding(t, report, "config.workspace").Status)
 	require.EqualValues(t, "ok", doctorFinding(t, report, "daemon.connection").Status)
 	require.EqualValues(t, "ok", doctorFinding(t, report, "workspace.project").Status,
@@ -317,11 +458,11 @@ func TestDoctorUsesExplicitProjectWhenWorkspaceCannotResolve(t *testing.T) {
 func TestDoctorUsesActiveDaemonWhenWorkspaceCannotResolve(t *testing.T) {
 	home, workspace := doctorTestEnv(t)
 	server := doctorTestServer(t, nil, nil)
-	config := fmt.Sprintf("active_daemon = \"example-remote\"\n[[daemon]]\nname = \"example-remote\"\nurl = %q\n", server.URL)
+	config := fmt.Sprintf("active_daemon = \"example-remote\"\n[[daemon]]\nname = \"example-remote\"\nurl = %q\n", server.URL) + untrustedWebConfig
 	require.NoError(t, os.WriteFile(filepath.Join(home, "config.toml"), []byte(config), 0600))
 	flags = globalFlags{Workspace: filepath.Join(workspace, "missing")}
 
-	report := collectDoctor(context.Background())
+	report := collectDoctor(t.Context())
 	require.EqualValues(t, "ok", doctorFinding(t, report, "daemon.connection").Status)
 	require.EqualValues(t, "fail", doctorFinding(t, report, "config.workspace").Status)
 }
@@ -350,20 +491,20 @@ func TestDoctorBoundsNamedDaemonResolutionPingResponse(t *testing.T) {
 	require.NoError(t, os.WriteFile(filepath.Join(home, "config.toml"), []byte(config), 0600))
 	flags = globalFlags{Workspace: workspace, Daemon: "example-remote"}
 
-	report := collectDoctor(context.Background())
+	report := collectDoctor(t.Context())
 	require.EqualValues(t, 1, pingRequests.Load(), "named discovery must not issue an unbounded ping before doctor's capped request")
 	require.EqualValues(t, "fail", doctorFinding(t, report, "daemon.connection").Status)
 }
 
 func TestDoctorNamedLocalDiscoveryDoesNotRepairRuntimePermissions(t *testing.T) {
 	home, workspace := doctorTestEnv(t)
-	ns, err := daemon.NewNamespace()
+	ns, err := daemonruntime.NewNamespace()
 	require.NoError(t, err)
 	assertUnchanged := makeDoctorRuntimeDirectoryInsecureForTest(t, ns.DataDir)
 	require.NoError(t, os.WriteFile(filepath.Join(home, "config.toml"), []byte("[[daemon]]\nname='example-local'\nlocal=true\n"), 0600))
 	flags = globalFlags{Workspace: workspace, Daemon: "example-local"}
 
-	require.EqualValues(t, "warn", doctorFinding(t, collectDoctor(context.Background()), "daemon.connection").Status)
+	require.EqualValues(t, "warn", doctorFinding(t, collectDoctor(t.Context()), "daemon.connection").Status)
 	assertUnchanged()
 }
 
@@ -375,12 +516,12 @@ func TestDoctorFailsForLocalProfileDirectoryWithLoosePermissions(t *testing.T) {
 	require.NoError(t, os.WriteFile(filepath.Join(home, "config.toml"), []byte(profileConfig), 0600))
 	profile, err := config.ResolveLocalProfile(config.CatalogDaemonConfig{Name: "example-local", Local: true, Home: profileHome, InstanceUID: uid})
 	require.NoError(t, err)
-	ns, err := daemon.NewNamespaceForHome(profile.Home, profile.StorageID)
+	ns, err := daemonruntime.NewNamespaceForHome(profile.Home, profile.StorageID)
 	require.NoError(t, err)
 	assertUnchanged := makeDoctorRuntimeDirectoryInsecureForTest(t, ns.DataDir)
 	flags = globalFlags{Workspace: workspace, Daemon: "example-local"}
 
-	report := collectDoctor(context.Background())
+	report := collectDoctor(t.Context())
 	check := doctorFinding(t, report, "daemon.connection")
 	require.EqualValues(t, "fail", check.Status,
 		"ordinary commands reject a local profile directory with loose permissions instead of repairing it")
@@ -391,7 +532,7 @@ func TestDoctorFailsForLocalProfileDirectoryWithLoosePermissions(t *testing.T) {
 
 func TestDoctorFailsWhenLiveLocalRuntimeIsUnreachable(t *testing.T) {
 	_, workspace := doctorTestEnv(t)
-	ns, err := daemon.NewNamespace()
+	ns, err := daemonruntime.NewNamespace()
 	require.NoError(t, err)
 	require.NoError(t, ns.EnsureDirs())
 	_, err = (kitdaemon.RuntimeStore{Dir: ns.DataDir}).Write(kitdaemon.RuntimeRecord{
@@ -400,7 +541,7 @@ func TestDoctorFailsWhenLiveLocalRuntimeIsUnreachable(t *testing.T) {
 	require.NoError(t, err)
 	flags = globalFlags{Workspace: workspace}
 
-	require.EqualValues(t, "fail", doctorFinding(t, collectDoctor(context.Background()), "daemon.connection").Status,
+	require.EqualValues(t, "fail", doctorFinding(t, collectDoctor(t.Context()), "daemon.connection").Status,
 		"a live runtime record whose endpoint does not answer is a real failure, not a stopped daemon")
 }
 
@@ -421,7 +562,7 @@ func TestDoctorDiscoveryRejectsRedirects(t *testing.T) {
 	}))
 	t.Cleanup(source.Close)
 	t.Setenv("KATA_SERVER", source.URL)
-	require.EqualValues(t, "fail", doctorFinding(t, collectDoctor(context.Background()), "daemon.connection").Status)
+	require.EqualValues(t, "fail", doctorFinding(t, collectDoctor(t.Context()), "daemon.connection").Status)
 	require.False(t, contacted, "discovery must never contact a redirected origin")
 }
 
@@ -470,7 +611,7 @@ func TestDoctorUnavailableRemoteDoesNotCreateLocalRuntime(t *testing.T) {
 	home, workspace := doctorTestEnv(t)
 	t.Setenv("KATA_SERVER", "http://127.0.0.1:1")
 	flags = globalFlags{Workspace: workspace}
-	require.EqualValues(t, "fail", doctorFinding(t, collectDoctor(context.Background()), "daemon.connection").Status)
+	require.EqualValues(t, "fail", doctorFinding(t, collectDoctor(t.Context()), "daemon.connection").Status)
 	entries, err := os.ReadDir(home)
 	require.NoError(t, err)
 	require.Empty(t, entries)

@@ -8,6 +8,8 @@ import (
 
 	"github.com/charmbracelet/x/ansi"
 	"github.com/mattn/go-runewidth"
+
+	"go.kenn.io/kata/internal/authorname"
 )
 
 // View renders the stacked detail view as a single scrolling document.
@@ -116,6 +118,11 @@ func (dm detailModel) documentHeader(width int, chrome viewChrome) []string {
 	) {
 		lines = append(lines, withGutter(row))
 	}
+	if dm.recurrence != nil {
+		for _, row := range renderRecurrenceRows(dm.recurrence, width) {
+			lines = append(lines, withGutter(row))
+		}
+	}
 	return lines
 }
 
@@ -163,7 +170,7 @@ func renderDocumentByline(width int, iss Issue) string {
 func documentBylineParts(iss Issue, includeCreated, includeAuthor bool) []string {
 	parts := []string{}
 	if includeAuthor && iss.Author != "" {
-		parts = append(parts, "authored by "+sanitizeForDisplay(iss.Author))
+		parts = append(parts, "authored by "+sanitizeForDisplay(authorname.Display(iss.Author)))
 	}
 	if includeCreated && !iss.CreatedAt.IsZero() {
 		parts = append(parts, "created "+formatDocumentTime(iss.CreatedAt))
@@ -208,6 +215,18 @@ func renderDocumentMetadata(
 	}
 	priorityText := metadataLabel("priority:") + " " + priorityDocumentText(iss.Priority)
 	rows = append(rows, truncate(priorityText, width))
+	if scheduled, deadline := iss.scheduledOn(), iss.deadlineOn(); scheduled != "" || deadline != "" {
+		rows = append(rows, joinMetadataRow(
+			metadataLabel("scheduled:")+" "+datesDocumentText(scheduled),
+			metadataLabel("deadline:")+" "+datesDocumentText(deadline), width)...)
+	}
+	if level, msg := iss.workAttention(); level != "" {
+		text := level
+		if msg != "" {
+			text += " - " + msg
+		}
+		rows = append(rows, truncate(metadataLabel("attention:")+" "+sanitizeForLine(text), width))
+	}
 	if len(iss.Labels) > 0 {
 		labelsBudget := width - runewidth.StringWidth("labels: ")
 		labels := metadataLabel("labels:") + " " + labelsDocumentText(iss.Labels, labelsBudget)
@@ -291,6 +310,14 @@ func parentDocumentText(parent *IssueRef) string {
 		return "none"
 	}
 	return fmt.Sprintf("#%s %s", parent.ShortID, sanitizeForDisplay(parent.Title))
+}
+
+// datesDocumentText renders a stored planning date as typed, "none" when unset.
+func datesDocumentText(raw string) string {
+	if raw == "" {
+		return "none"
+	}
+	return sanitizeForDisplay(raw)
 }
 
 // priorityDocumentText renders the priority value for the detail

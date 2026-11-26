@@ -12,6 +12,7 @@ import (
 	"unicode/utf8"
 
 	"go.kenn.io/kata/internal/metadata"
+	"go.kenn.io/kata/internal/teammate"
 )
 
 const (
@@ -35,9 +36,40 @@ const (
 
 // Value is the JSON payload stored in a notify.* metadata entry.
 type Value struct {
-	From     string `json:"from"`
-	Teammate string `json:"teammate,omitempty"`
-	Message  string `json:"message"`
+	From      string `json:"from"`
+	Teammate  string `json:"teammate,omitempty"`
+	Message   string `json:"message"`
+	Re        string `json:"re,omitempty"`
+	Kind      string `json:"kind,omitempty"`
+	Broadcast bool   `json:"broadcast,omitzero"`
+}
+
+// DecodeValue reads an inbox entry without letting malformed optional fields
+// hide a usable request. invalidTeammate lets clients report discarded attribution.
+func DecodeValue(raw jsontext.Value) (value Value, invalidTeammate bool, err error) {
+	var fields struct {
+		From      string         `json:"from"`
+		Message   string         `json:"message"`
+		Teammate  jsontext.Value `json:"teammate"`
+		Re        jsontext.Value `json:"re"`
+		Kind      jsontext.Value `json:"kind"`
+		Broadcast jsontext.Value `json:"broadcast"`
+	}
+	if err := json.Unmarshal(raw, &fields); err != nil {
+		return Value{}, false, err
+	}
+	if strings.TrimSpace(fields.From) == "" || strings.TrimSpace(fields.Message) == "" {
+		return Value{}, false, errors.New("notification requires a sender and message")
+	}
+	value.From, value.Message = fields.From, fields.Message
+	if len(fields.Teammate) > 0 && (json.Unmarshal(fields.Teammate, &value.Teammate) != nil || teammate.Validate(value.Teammate) != nil) {
+		value.Teammate = ""
+		invalidTeammate = true
+	}
+	_ = json.Unmarshal(fields.Re, &value.Re)
+	_ = json.Unmarshal(fields.Kind, &value.Kind)
+	_ = json.Unmarshal(fields.Broadcast, &value.Broadcast)
+	return value, invalidTeammate, nil
 }
 
 // Automatic describes a system-generated notification recognized from metadata.
@@ -139,4 +171,22 @@ func messagePrefix(kind Kind) (string, bool) {
 	default:
 		return "", false
 	}
+}
+
+// AttentionOnlyDiff reports whether an issue.metadata_updated payload changes
+// only notification slots. Such a change asks someone to look at an issue; it
+// is communication like a comment, not leased work on the issue.
+func AttentionOnlyDiff(payload jsontext.Value) bool {
+	var decoded struct {
+		Diff map[string]jsontext.Value `json:"diff"`
+	}
+	if json.Unmarshal(payload, &decoded) != nil || len(decoded.Diff) == 0 {
+		return false
+	}
+	for key := range decoded.Diff {
+		if !strings.HasPrefix(key, KeyPrefix) {
+			return false
+		}
+	}
+	return true
 }

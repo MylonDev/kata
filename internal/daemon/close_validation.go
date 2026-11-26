@@ -36,6 +36,13 @@ func isHexSHA(s string) bool {
 // {"type":"duplicate-of","issue":0} would slip through.
 func validateEvidenceShape(index int, e api.Evidence) error {
 	switch e.Type {
+	case api.EvidenceAttachment:
+		if strings.TrimSpace(e.AttachmentID) == "" {
+			return fmt.Errorf("evidence[%d] attachment requires non-empty attachment_id", index)
+		}
+		if e.SHA != "" || e.URL != "" || e.Command != "" || len(e.Paths) != 0 || e.Account != "" || e.Rationale != "" || e.IssueRef != "" {
+			return fmt.Errorf("evidence[%d] attachment accepts only attachment_id", index)
+		}
 	case api.EvidenceCommit:
 		sha := strings.TrimSpace(e.SHA)
 		if sha == "" {
@@ -133,8 +140,8 @@ func ValidateCloseInput(reason, message string, evidence []api.Evidence) error {
 	norm := NormalizeMessage(message)
 	if _, isTrivial := TrivialMessages[norm]; isTrivial {
 		return fmt.Errorf("message rejected as trivial (%q). "+
-			"If the work is not actually complete, do not close — use "+
-			"`kata label add <ref> needs-review --comment \"<what remains>\"`", norm)
+			"If the work is not actually complete, do not close — leave it open, "+
+			"update work.attention and work.attention_msg, and add the needs-review label", norm)
 	}
 	if len(norm) < messageFloor(reason) {
 		return fmt.Errorf("message too short for reason=%s (need >=%d chars after normalization, got %d)",
@@ -168,17 +175,17 @@ func ValidateCloseInput(reason, message string, evidence []api.Evidence) error {
 	switch reason {
 	case "done":
 		if err := onlyAllow(api.EvidenceCommit, api.EvidencePR,
-			api.EvidenceTest, api.EvidenceReviewedPaths, api.EvidenceExternal); err != nil {
+			api.EvidenceTest, api.EvidenceReviewedPaths, api.EvidenceExternal, api.EvidenceAttachment); err != nil {
 			return err
 		}
 		if !has(api.EvidenceCommit) && !has(api.EvidencePR) &&
 			!has(api.EvidenceTest) && !has(api.EvidenceReviewedPaths) &&
-			!has(api.EvidenceExternal) {
+			!has(api.EvidenceExternal) && !has(api.EvidenceAttachment) {
 			return fmt.Errorf("evidence required for reason=done. " +
 				"Accepted: commit:<sha>, pr:<url>, test:<cmd>, reviewed-paths:<path>, " +
-				"external:<account>. " +
-				"If the work is not actually complete, do not close — use " +
-				"`kata label add <ref> needs-review --comment \"<what remains>\"`")
+				"external:<account>, attachment:<id>. " +
+				"If the work is not actually complete, do not close — leave it open, " +
+				"update work.attention and work.attention_msg, and add the needs-review label")
 		}
 	case "wontfix":
 		if len(evidence) > 0 {

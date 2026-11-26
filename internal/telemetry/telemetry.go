@@ -1,38 +1,47 @@
-// Package telemetry emits anonymous, opt-out daemon, web UI, TUI and CLI usage events.
+// Package telemetry emits anonymous daemon, web UI, TUI and CLI usage events
+// when Kenn's recorded answer is yes or TELEMETRY_ENABLED=1.
 package telemetry
 
 import (
+	"context"
 	"log/slog"
 	"strings"
-	"testing"
 	"time"
 
+	"go.kenn.io/kata/internal/version"
 	"go.kenn.io/kit/telemetry/posthog"
 )
 
 const (
+	// ExitWait caps how long a completed command or TUI session waits for telemetry.
+	ExitWait = 50 * time.Millisecond
+
 	applicationName = "kata"
 	envPrefix       = "KATA"
-	// EnabledEnv controls anonymous telemetry; 0/false/no/off disable reporting.
-	EnabledEnv = "KATA_TELEMETRY_ENABLED"
-	// PostHog project API keys are public ingest identifiers, not credentials.
-	postHogAPIKey   = "phc_AzHd9YvuHR7M5poKzC6eW654d3SgKyBdoQPuwkWhimUf" // #nosec G101
+	// EnabledEnv can disable reporting with 0/false/no/off.
+	EnabledEnv      = "KATA_TELEMETRY_ENABLED"
 	postHogEndpoint = "https://us.i.posthog.com"
 )
 
 // ErrUnsupportedEvent is returned when callers try to capture an event outside the allowlist.
 var ErrUnsupportedEvent = posthog.ErrUnsupportedEvent
 
+// ErrInvalidProperty is returned when an event lacks a required property or its filter rejects it.
+var ErrInvalidProperty = posthog.ErrInvalidProperty
+
 // Client is the daemon-facing telemetry reporter contract. EventAllowed lets
 // the UI capture route reject events outside the allowlist.
 type Client interface {
 	posthog.Client
+	CaptureConfirmed(context.Context, string, map[string]any, posthog.Delivery) (posthog.Status, error)
 	EventAllowed(event string) bool
 	SanitizeProperties(event string, properties map[string]any) (map[string]any, error)
 }
 
 // Reporter sanitizes and submits anonymous telemetry events to PostHog.
-type Reporter = posthog.Reporter
+type Reporter struct {
+	*posthog.Reporter
+}
 
 // Options configures a telemetry reporter instance.
 type Options struct {
@@ -45,16 +54,18 @@ type Options struct {
 	Commit      string
 }
 
-// NewReporter builds an enabled reporter, or a disabled one that keeps the
-// allowlist when telemetry is opted out or running under go test.
-func NewReporter(opts Options) (*Reporter, error) {
-	if testing.Testing() {
-		// Go tests never send telemetry; kit's disabled reporter still admits allowed events.
-		posthog.DisableProcess()
-	}
+// Eligible reports whether this build can forward usage events.
+func Eligible() bool {
+	// Tagged Go installs have a release version but no embedded revision.
+	return version.Commit != "unknown" && posthog.Eligible(envPrefix, version.Version)
+}
 
-	return posthog.NewReporter(posthog.Options{
-		APIKey:      postHogAPIKey,
+// NewReporter builds an enabled reporter, or a disabled one that keeps the
+// allowlist when telemetry is opted out or the build has no PostHog project
+// key. Release builds set that key at link time.
+func NewReporter(opts Options) (*Reporter, error) {
+	reporter, err := posthog.NewReporter(posthog.Options{
+		Logger:      slog.New(slog.DiscardHandler),
 		Endpoint:    postHogEndpoint,
 		Application: applicationName,
 		EnvPrefix:   envPrefix,
@@ -64,11 +75,12 @@ func NewReporter(opts Options) (*Reporter, error) {
 		Commit:      opts.Commit,
 		Source:      "daemon",
 	},
+		posthog.WithAllowedEvent("setup_finished"),
 		posthog.WithAllowedEvent("daemon_active",
-			posthog.AllowProperty("project_count", posthog.AllowNumber),
+			posthog.AllowProperty("project_count", projectCountBuckets),
 		),
 		posthog.WithAllowedEvent("daemon_started",
-			posthog.AllowProperty("project_count", posthog.AllowNumber),
+			posthog.AllowProperty("project_count", projectCountBuckets),
 		),
 		posthog.WithAllowedEvent("app_opened",
 			posthog.AllowProperty("surface", validSurfaces),
@@ -78,6 +90,15 @@ func NewReporter(opts Options) (*Reporter, error) {
 		),
 		posthog.WithAllowedEvent("issue_closed",
 			posthog.RequireProperty("surface", validSurfaces),
+		),
+		posthog.WithAllowedEvent("search_empty", posthog.RequireProperty("surface", validSurfaces)),
+		posthog.WithAllowedEvent("error_shown",
+			posthog.RequireProperty("surface", validSurfaces),
+			posthog.RequireProperty("kind", outcomeValues("issue_created", "issue_closed")),
+		),
+		posthog.WithAllowedEvent("sync_failed",
+			posthog.RequireProperty("sync_source", outcomeValues("github", "linear", "notion", "plane", "ticktick", "todoist", "twenty", "federation")),
+			posthog.RequireProperty("reason", outcomeValues("auth", "rate_limit", "server", "network", "timeout")),
 		),
 		posthog.WithAllowedEvent("session_ended",
 			posthog.AllowProperty("surface", posthog.AllowStringValues("web", "tui")),
@@ -94,6 +115,10 @@ func NewReporter(opts Options) (*Reporter, error) {
 			posthog.AllowProperty("surface", screenSurfaces),
 		),
 	)
+	if err != nil {
+		return nil, err
+	}
+	return &Reporter{Reporter: reporter}, nil
 }
 
 // DurationBucket groups elapsed time without sending an exact duration.
@@ -109,6 +134,29 @@ func DurationBucket(elapsed time.Duration) string {
 		return "over_30m"
 	}
 }
+
+const (
+	projectCount0To5    = "0-5"
+	projectCount6To20   = "6-20"
+	projectCount21To100 = "21-100"
+	projectCountOver100 = "over-100"
+)
+
+// ProjectCountBucket groups project totals without sending an exact count.
+func ProjectCountBucket(count int) string {
+	switch {
+	case count <= 5:
+		return projectCount0To5
+	case count <= 20:
+		return projectCount6To20
+	case count <= 100:
+		return projectCount21To100
+	default:
+		return projectCountOver100
+	}
+}
+
+var projectCountBuckets = posthog.AllowStringValues(projectCount0To5, projectCount6To20, projectCount21To100, projectCountOver100)
 
 var agentCallCountBuckets = posthog.AllowStringValues("1-10", "11-100", "over-100")
 
@@ -131,18 +179,28 @@ func AppOpenedSurface(properties map[string]any) string {
 
 // DisabledReporter returns a reporter that drops events without network calls.
 func DisabledReporter() *Reporter {
-	return posthog.DisabledReporter()
+	return &Reporter{Reporter: posthog.DisabledReporter()}
 }
 
 // NewReporterOrDisabled builds a reporter and falls back to a disabled reporter on errors.
 func NewReporterOrDisabled(opts Options) *Reporter {
 	reporter, err := NewReporter(opts)
 	if err != nil {
-		slog.Warn("telemetry disabled", "err", err)
 		return DisabledReporter()
 	}
 	return reporter
 }
 
-var screenNames = posthog.AllowStringValues("inbox", "today", "delegated", "scheduled", "issues", "logbook", "issue", "graph", "credentials", "projects", "daemons", "federation", "help", "empty")
+var screenNames = posthog.AllowStringValues("inbox", "today", "delegated", "scheduled", "issues", "logbook", "issue", "graph", "attention", "credentials", "projects", "daemons", "federation", "help", "empty")
 var screenSurfaces = posthog.AllowStringValues("web", "tui")
+
+// outcomeValues collapses unlisted values without sending free text.
+func outcomeValues(values ...string) func(any) (any, bool) {
+	allowed := posthog.AllowStringValues(values...)
+	return func(value any) (any, bool) {
+		if kept, ok := allowed(value); ok {
+			return kept, true
+		}
+		return "other", true
+	}
+}

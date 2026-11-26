@@ -119,7 +119,7 @@ func workspaceStartForRemote() string {
 //     discovery-time probe. If the later request cannot reach the selected
 //     remote, it reports a daemonTransportError mapped to exit 7; discovery
 //     never falls through to a local runtime. A named remote selected with
-//     --daemon is still probed during catalog discovery and can return
+//     --daemon is still probed during discovery and can return
 //     ErrRemoteUnavailable here.
 //  4. Local Discover (runtime files).
 //
@@ -129,21 +129,14 @@ func discoverDaemonResolved(ctx context.Context) (client.ResolvedDaemon, error) 
 	if v, ok := ctx.Value(client.BaseURLKey{}).(string); ok && v != "" {
 		return client.EnsureResolvedInWorkspace(ctx, "")
 	}
-	var resolved client.ResolvedDaemon
-	var found bool
-	var err error
-	if flags.Daemon != "" {
-		resolved, err = client.DiscoverResolvedNamed(ctx, flags.Daemon)
-		found = resolved.BaseURL != ""
-	} else {
-		resolved, found, err = client.DiscoverResolvedInWorkspace(ctx, workspaceStartForRemote())
-	}
+	resolved, found, err := client.DiscoverSelected(ctx, client.DiscoverRequest{
+		WorkspaceStart: workspaceStartForRemote(),
+		Name:           flags.Daemon,
+		ProbeRemote:    flags.Daemon != "",
+	})
 	if err != nil || !found {
-		if resolved.LocalProfile != nil {
-			diagnosis, _, diagnoseErr := diagnoseDaemon(ctx, "")
-			if diagnoseErr != nil {
-				return resolved, diagnoseErr
-			}
+		if resolved.LocalProfile != nil && !errors.Is(err, client.ErrLocalDaemonUnreachable) {
+			diagnosis, _, _ := diagnoseDaemon(ctx, "")
 			return resolved, diagnosisError(diagnosis)
 		}
 		if err != nil {
@@ -191,9 +184,23 @@ func cliDaemonTargetError(err error) error {
 		}
 	}
 	if errors.Is(err, client.ErrRemoteUnavailable) ||
-		errors.Is(err, client.ErrLocalDaemonUnreachable) {
+		errors.Is(err, client.ErrLocalDaemonUnreachable) ||
+		errors.Is(err, client.ErrDaemonManagedExternally) {
+		message, hint, code := err.Error(), "", ""
+		if advised, ok := errors.AsType[interface {
+			error
+			Summary() string
+			RecoveryAdvice() string
+		}](err); ok {
+			message, hint = advised.Summary(), advised.RecoveryAdvice()
+			if !errors.Is(err, client.ErrDaemonManagedExternally) {
+				code = "local_unreachable"
+			}
+		}
 		return &cliError{
-			Message:  err.Error(),
+			Message:  message,
+			Hint:     hint,
+			Code:     code,
 			Kind:     kindDaemonUnavail,
 			ExitCode: ExitDaemonUnavail,
 		}
@@ -212,7 +219,7 @@ func httpClientFor(ctx context.Context, baseURL string) (*http.Client, error) {
 	workspaceStart := workspaceStartForRemote()
 	hc, err := client.NewHTTPClient(ctx, baseURL, client.Opts{
 		Timeout:        envHTTPTimeout(defaultHTTPTimeout),
-		AllowInsecure:  client.RemoteAllowInsecureForBaseURL(baseURL, workspaceStart), //nolint:staticcheck // URL-only compatibility caller awaits resolved-target migration.
+		AllowInsecure:  client.RemoteAllowInsecureForBaseURL(ctx, baseURL, workspaceStart), //nolint:staticcheck // URL-only compatibility caller awaits resolved-target migration.
 		WorkspaceStart: workspaceStart,
 		DaemonName:     flags.Daemon,
 	})
@@ -241,7 +248,7 @@ func longRunningClientFor(ctx context.Context, baseURL string) (*http.Client, er
 	}
 	workspaceStart := workspaceStartForRemote()
 	hc, err := client.NewHTTPClient(ctx, baseURL, client.Opts{
-		AllowInsecure:  client.RemoteAllowInsecureForBaseURL(baseURL, workspaceStart), //nolint:staticcheck // URL-only compatibility caller awaits resolved-target migration.
+		AllowInsecure:  client.RemoteAllowInsecureForBaseURL(ctx, baseURL, workspaceStart), //nolint:staticcheck // URL-only compatibility caller awaits resolved-target migration.
 		WorkspaceStart: workspaceStart,
 		DaemonName:     flags.Daemon,
 	})
@@ -269,7 +276,7 @@ func streamingClientFor(ctx context.Context, baseURL string) (*http.Client, erro
 	hc, err := client.NewHTTPClient(ctx, baseURL, client.Opts{
 		ResponseHeaderTimeout: sseHandshakeTimeout,
 		AllowInsecure: client.RemoteAllowInsecureForBaseURL( //nolint:staticcheck // URL-only compatibility caller awaits resolved-target migration.
-			baseURL, workspaceStart,
+			ctx, baseURL, workspaceStart,
 		),
 		WorkspaceStart: workspaceStart,
 		DaemonName:     flags.Daemon,
@@ -444,6 +451,14 @@ type daemonErrorTransport struct {
 	http.RoundTripper
 	origin  *url.URL
 	timeout time.Duration
+}
+
+// CloseIdleConnections lets http.Client.CloseIdleConnections reach the
+// wrapped transport.
+func (t daemonErrorTransport) CloseIdleConnections() {
+	if closer, ok := t.RoundTripper.(interface{ CloseIdleConnections() }); ok {
+		closer.CloseIdleConnections()
+	}
 }
 
 func (t daemonErrorTransport) RoundTrip(req *http.Request) (*http.Response, error) {
@@ -623,7 +638,8 @@ type resolvedIssueRef struct {
 	// ProjectName is the project the ref binds to: a qualified ref
 	// ("kata#abc4") overrides; a bare short_id / ULID inherits the
 	// workspace's project name.
-	ProjectName string
+	ProjectName      string
+	CurrentProjectID int64
 	// QualifiedID is "<project_name>#<short_id>" for the resolved issue.
 	// Populated by resolveIssueRefForCommandResolved (and its variants),
 	// empty otherwise.

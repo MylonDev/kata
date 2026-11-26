@@ -23,7 +23,9 @@ nav = [
   {"Guide" = [
     {"Concepts" = "guide/concepts.md"},
     {"Web UI" = "guide/web-ui.md"},
+    {"Issue attachments" = "guide/attachments.md"},
     {"Workspaces and projects" = "guide/workspaces-projects.md"},
+    {"Cron failure alerts" = "guide/cron-failure-alerts.md"},
     {"Share projects between hubs" = "guide/project-relays.md"},
     {"Semantic search" = "guide/semantic-search.md"},
     {"Comparisons" = "guide/comparisons.md"},
@@ -34,7 +36,7 @@ nav = [
     {"Daemon discovery" = "reference/daemon-discovery.md"},
     {"Model Context Protocol" = "reference/mcp.md"},
     {"Configuration" = "reference/configuration.md"},
-    {"Native cron" = "reference/cron.md"},
+    {"Cron" = "reference/cron.md"},
     {"Connector author contract" = "reference/connector-protocol.md"},
     {"Metadata" = "reference/metadata.md"},
     {"Agent output format" = "reference/agent-output.md"},
@@ -43,6 +45,7 @@ nav = [
   ]},
   {"Workflows" = [
     {"Agent workflows" = "workflows/agents.md"},
+    {"Gated workflows" = "workflows/gated-workflows.md"},
     {"Sharing models" = "workflows/sharing.md"},
   ]},
   {"Operations" = [
@@ -60,6 +63,7 @@ nav = [
     {"Federation" = "operations/federation.md"},
     {"Federation request signing" = "operations/federation-signing.md"},
     {"Agent orchestration" = "operations/agent-orchestration.md"},
+    {"MCP Events webhooks" = "operations/mcp-events.md"},
     {"Hosted mode" = "operations/hosted-mode.md"},
     {"Containers" = "operations/containers.md"},
     {"PostgreSQL" = "operations/postgres.md"},
@@ -86,6 +90,9 @@ nav = [
 [project.theme]
 variant = "modern"
 custom_dir = "overrides"
+# extra.css sets the docs faces; the theme's default Google Fonts request
+# would only delay first paint.
+font = false
 features = [
   "navigation.instant",
   "navigation.instant.progress",

@@ -2,7 +2,6 @@ package jsonl_test
 
 import (
 	"bytes"
-	"context"
 	"strings"
 	"testing"
 
@@ -26,7 +25,7 @@ type nativeJSONLFixture struct {
 
 func buildNativeCronJSONLFixture(t *testing.T) nativeJSONLFixture {
 	t.Helper()
-	ctx := context.Background()
+	ctx := t.Context()
 	source := openExportTestDB(t)
 	project, err := source.CreateProject(ctx, "example-cron")
 	require.NoError(t, err)
@@ -48,7 +47,7 @@ func buildNativeCronJSONLFixture(t *testing.T) nativeJSONLFixture {
 		require.NoError(t, err)
 		result, err := source.ObserveCronRun(ctx, db.ObserveCronRun{ProjectID: project.ID, UID: runUID, JobUID: &job.UID, DefinitionEventUID: &job.DefinitionEventUID, OccurrenceKey: &occurrence, IssueUID: &issue.UID, Actor: "worker", Status: "running", Summary: cron.Summary{Version: 1, Message: "Review started", InputTokens: 123}})
 		require.NoError(t, err)
-		run := db.CronRunExport(result.Run)
+		run := db.CronRunExport(result.Run.CronRun)
 		runRecords = append(runRecords, &run)
 	}
 	var exported bytes.Buffer
@@ -82,7 +81,7 @@ func TestNativeCronJSONLRoundTrip(t *testing.T) {
 
 func TestNativeCronJSONLRoundTripAcrossPostgres(t *testing.T) {
 	fixture := buildNativeCronJSONLFixture(t)
-	ctx := context.Background()
+	ctx := t.Context()
 	dsn, cleanup := pgstoretest.NewDatabase(t, ctx)
 	t.Cleanup(cleanup)
 	postgres, err := pgstore.Open(ctx, dsn)

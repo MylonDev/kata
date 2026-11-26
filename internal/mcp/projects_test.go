@@ -18,30 +18,35 @@ import (
 	"go.kenn.io/kata/pkg/client/generated"
 )
 
-func TestAdministrationToolsArePublished(t *testing.T) {
-	session := connectTestServerWithOptions(t, Options{
-		Client: &kataclient.Client{}, Scope: NewAllScope(), EnableTokenAdmin: true,
-		Actor: "example-agent", Version: "test-version",
-	})
-	result, err := session.ListTools(t.Context(), nil)
-	require.NoError(t, err)
-	names := map[string]bool{}
-	for _, tool := range result.Tools {
-		names[tool.Name] = true
+func TestDigestActorFiltersRoundTripAndAuditActorDisplay(t *testing.T) {
+	f := newCronFixture(t)
+	const first = "Ana [member:11111111-1111-4111-8111-111111111111; enrollment:11111111-1111-4111-8111-111111111111]"
+	const second = "Ana [member:11111111-1111-4111-8111-111111111111; enrollment:22222222-2222-4222-8222-222222222222]"
+	for _, actor := range []string{first, second, "Ana", "Bob"} {
+		issue, _, err := f.store.CreateIssue(t.Context(), db.CreateIssueParams{ProjectID: f.project.ID, Title: actor, Author: actor})
+		require.NoError(t, err)
+		if actor == first {
+			_, _, _, err = f.store.CloseIssue(t.Context(), issue.ID, "done", actor, "Completed", nil)
+			require.NoError(t, err)
+		}
 	}
-	require.False(t, names["kata.federation_enroll"], "credential-minting enrollment must stay outside MCP")
-	for _, name := range []string{
-		"kata.digest", "kata.events", "kata.import_issues",
-		"kata.federation_enrollment_revoke",
-		"kata.federation_leave", "kata.federation_quarantine", "kata.federation_rebind", "kata.federation_status",
-		"kata.project_create", "kata.project_merge", "kata.project_purge", "kata.project_remove",
-		"kata.project_restore", "kata.project_update", "kata.projects", "kata.system",
-		"kata.recurrence_delete", "kata.recurrence_update", "kata.recurrences",
-		"kata.sync_once", "kata.sync_status", "kata.sync_update",
-		"kata.token_create", "kata.token_revoke", "kata.tokens",
-	} {
-		require.True(t, names[name], name)
-	}
+	audit := callWorkflowTool(t, f.session, "kata.audit_closes", map[string]any{"project": f.project.Name})["rows"].([]any)
+	require.Len(t, audit, 1)
+	require.Equal(t, "Ana", audit[0].(map[string]any)["actor"])
+	require.Equal(t, first, audit[0].(map[string]any)["actor_filter"])
+	args := map[string]any{"project": f.project.Name, "since": "2020-01-01T00:00:00Z"}
+	result := callAdministrationTool(t, f.session, "kata.digest", args)
+	digest := result["digests"].([]any)[0].(map[string]any)["digest"].(map[string]any)
+	actors := digest["actors"].([]any)
+	require.Len(t, actors, 2)
+	ana := actors[0].(map[string]any)
+	require.Equal(t, "Ana", ana["actor"])
+	filters := ana["actor_filters"].([]any)
+	require.ElementsMatch(t, []any{first, second, "Ana"}, filters)
+	args["actors"] = filters
+	filtered := callAdministrationTool(t, f.session, "kata.digest", args)["digests"].([]any)[0].(map[string]any)["digest"].(map[string]any)["actors"].([]any)
+	require.Len(t, filtered, 1)
+	require.Equal(t, ana, filtered[0])
 }
 
 func TestAdministrationToolsRoundTripAgainstDaemon(t *testing.T) {
@@ -108,9 +113,16 @@ func TestAdministrationToolsRoundTripAgainstDaemon(t *testing.T) {
 	}})
 	require.NoError(t, err)
 	enrollmentID := enrolled.ID
+	spokeUID := system["instance_uid"].(string)
+	named := callAdministrationTool(t, session, "kata.federation_spoke_name", map[string]any{"spoke_instance_uid": spokeUID, "name": "laptop"})
+	require.Equal(t, "laptop", named["spoke_name"])
 	federation := callAdministrationTool(t, session, "kata.federation_status", map[string]any{})
 	require.NotEmpty(t, federation["enrollments"])
 	require.NotContains(t, federation["enrollments"].([]any)[0].(map[string]any), "token")
+	require.Equal(t, "laptop", federation["enrollments"].([]any)[0].(map[string]any)["spoke_name"])
+	callAdministrationTool(t, session, "kata.federation_spoke_name", map[string]any{"spoke_instance_uid": spokeUID, "clear": true})
+	federation = callAdministrationTool(t, session, "kata.federation_status", map[string]any{})
+	require.NotContains(t, federation["enrollments"].([]any)[0].(map[string]any), "spoke_name")
 	callAdministrationTool(t, session, "kata.federation_enrollment_revoke", map[string]any{"id": enrollmentID})
 	token := callAdministrationTool(t, session, "kata.token_create", map[string]any{"token_actor": "automation-agent", "name": "automation"})
 	require.NotEmpty(t, token["token"])

@@ -3,12 +3,14 @@ package pgstore
 import (
 	"context"
 	"database/sql"
+	"encoding/json/jsontext"
 	"encoding/json/v2"
 	"errors"
 	"fmt"
 	"time"
 
 	"go.kenn.io/kata/internal/db"
+	"go.kenn.io/kata/internal/notification"
 )
 
 type federationIngestClaimAuditIssue struct {
@@ -83,12 +85,9 @@ func federationIngestClaimAuditIssueUIDs(
 		seen[candidate.UID] = struct{}{}
 		output = append(output, candidate)
 	}
-	if claimWorkMutationRequiresClaim(event.Type) || event.Type == "issue.snapshot" {
-		issueUID, err := payloadIssueUID(event, payload)
-		if err != nil {
-			return nil, err
-		}
-		add(federationIngestClaimAuditIssue{UID: issueUID, RequireClaim: true})
+	if (claimWorkMutationRequiresClaim(event.Type) && !attentionOnlyMetadataEvent(event.Type, event.Payload)) ||
+		event.Type == "issue.snapshot" {
+		add(federationIngestClaimAuditIssue{UID: db.EventIssueUID(event.IssueUID), RequireClaim: true})
 	}
 	if event.Type == "issue.created" || event.Type == "issue.snapshot" ||
 		claimWorkMutationRequiresPeerClaim(event.Type) {
@@ -240,7 +239,7 @@ func enabledHubFederationBindingTx(
 
 func claimWorkMutationRequiresClaim(eventType string) bool {
 	switch eventType {
-	case "issue.updated", "issue.assigned", "issue.unassigned", "issue.assignment_renewed",
+	case "issue.moved", "issue.updated", db.RepeatedImportEventType, "issue.assigned", "issue.unassigned", "issue.assignment_renewed",
 		"issue.assignment_expired",
 		"issue.priority_set", "issue.priority_cleared", "issue.closed", "issue.reopened",
 		"issue.soft_deleted", "issue.restored", "issue.labeled", "issue.unlabeled",
@@ -249,6 +248,13 @@ func claimWorkMutationRequiresClaim(eventType string) bool {
 	default:
 		return false
 	}
+}
+
+// attentionOnlyMetadataEvent identifies notification-slot writes, including
+// the ones a typed reply makes in its comment transaction. Comments need no
+// lease, so the attention they raise must not count as uncovered work.
+func attentionOnlyMetadataEvent(eventType string, payload jsontext.Value) bool {
+	return eventType == "issue.metadata_updated" && notification.AttentionOnlyDiff(payload)
 }
 
 func claimWorkMutationRequiresPeerClaim(eventType string) bool {

@@ -56,6 +56,25 @@ func registerEventsHandlers(humaAPI huma.API, mux *http.ServeMux, cfg ServerConf
 		if _, err := activeProjectByID(ctx, cfg.DB, in.ProjectID); err != nil {
 			return nil, err
 		}
+		if in.Issue != "" {
+			// Under a host access controller deleted history stays hidden, so
+			// resolve exactly as before deleted history was readable: a deleted
+			// issue is simply not found, and no other error can reveal it.
+			include := db.IncludeDeletedYes
+			if hostAccessGoverns(ctx) {
+				include = db.IncludeDeletedNo
+			}
+			issue, err := activeIssueByRef(ctx, cfg.DB, in.ProjectID, in.Issue, include)
+			if err != nil {
+				return nil, err
+			}
+			if issue.DeletedAt != nil {
+				if err := requireDeletedHistoryAccess(ctx, cfg, in.ProjectID, issue, in.Actor); err != nil {
+					return nil, err
+				}
+			}
+			return pollIssueHistory(ctx, cfg.DB, in.AfterID, in.Limit, issue, in.IncludeEffectiveCloseEventUID)
+		}
 		return doPollEvents(ctx, cfg, in.AfterID, in.Limit, in.ProjectID)
 	})
 
@@ -135,7 +154,23 @@ func doPollEvents(
 	return out, nil
 }
 
-func readVisibleEvents(
+// Resolve hub-local labels once per visible response batch, including SSE.
+func readVisibleEvents(ctx context.Context, store db.Storage, afterID, projectID, throughID int64, limit int) ([]db.Event, int64, int64, error) {
+	rows, next, reset, err := readVisibleEventsWithoutNames(ctx, store, afterID, projectID, throughID, limit)
+	if err != nil || len(rows) == 0 {
+		return rows, next, reset, err
+	}
+	names, err := store.ListFederationSpokeNames(ctx)
+	if err != nil {
+		return nil, afterID, 0, internalAPIError(err)
+	}
+	for i := range rows {
+		rows[i].OriginSpokeName = names[rows[i].OriginInstanceUID]
+	}
+	return rows, next, reset, nil
+}
+
+func readVisibleEventsWithoutNames(
 	ctx context.Context, store db.Storage, afterID, projectID, throughID int64, limit int,
 ) ([]db.Event, int64, int64, error) {
 	scope := issueScopeFromContext(ctx)
@@ -146,10 +181,15 @@ func readVisibleEvents(
 		if err != nil {
 			return nil, afterID, 0, internalAPIError(err)
 		}
-		for _, event := range rows {
+		for index, event := range rows {
 			if event.Type == db.ProjectScopeResetEventType {
 				return nil, event.ID, event.ID, nil
 			}
+			raw, err := projectNotificationEventPayload(ctx, store, event)
+			if err != nil {
+				return nil, afterID, 0, internalAPIError(err)
+			}
+			rows[index].Payload = string(raw)
 		}
 		next := nextAfterID(rows, afterID)
 		if len(rows) == 0 && throughID > next {
@@ -210,6 +250,11 @@ func readVisibleEvents(
 			}
 			projected, ok := projectedRows[index], visibleRows[index]
 			if ok && event.Type != "issue.links_changed" {
+				raw, err := projectNotificationEventPayload(ctx, store, projected)
+				if err != nil {
+					return nil, cursor, 0, internalAPIError(err)
+				}
+				projected.Payload = string(raw)
 				visible = append(visible, projected)
 				if len(visible) == limit {
 					break
@@ -285,6 +330,10 @@ func hiddenEventRequiresScopedReset(
 		if movedEventTouchesProject(event.Payload, projectUID) {
 			return true, nil
 		}
+		return hiddenIssueTouchesScope(ctx, store, event.IssueID, allowed)
+	case db.RepeatedImportEventType:
+		// A whole copy can close, reopen, or delete a hidden issue, which
+		// changes the readiness of a related issue in scope.
 		return hiddenIssueTouchesScope(ctx, store, event.IssueID, allowed)
 	case "issue.snapshot":
 		// Federation snapshots establish an issue baseline. Later relationship
@@ -451,27 +500,29 @@ func issueScopedEventInScope(event db.Event, allowed map[int64]struct{}, project
 
 func scopedEventPayload(event db.Event) (string, bool) {
 	allowedKeys := map[string]map[string]struct{}{
-		"issue.created":        keySet("title", "body", "owner", "priority", "labels", "metadata", "created_at"),
-		"issue.updated":        keySet("title", "body", "owner", "changes", "updated_at"),
-		"issue.commented":      keySet("comment_uid", "author", "teammate", "body", "created_at"),
-		"issue.comment_edited": keySet("comment_uid", "body", "edited_at"),
-		"issue.assigned":       keySet("owner", "assignment_expires_on", "updated_at"),
-		"issue.unassigned":     keySet("owner"),
+		"issue.created":            keySet("title", "body", "owner", "priority", "labels", "metadata", "created_at"),
+		"issue.updated":            keySet("title", "body", "owner", "changes", "updated_at"),
+		db.RepeatedImportEventType: keySet("title", "body", "owner", "updated_at"),
+		"issue.commented":          keySet("comment_uid", "author", "teammate", "body", "created_at"),
+		"issue.comment_edited":     keySet("comment_uid", "body", "edited_at"),
+		"issue.assigned":           keySet("owner", "assignment_expires_on", "updated_at"),
+		"issue.unassigned":         keySet("owner"),
 		"issue.assignment_renewed": keySet(
 			"owner", "old_assignment_expires_on", "assignment_expires_on", "updated_at",
 		),
 		"issue.assignment_expired": keySet(
 			"previous_owner", "owner", "assignment_expires_on", "updated_at",
 		),
-		"issue.priority_set":     keySet("priority"),
-		"issue.priority_cleared": keySet("old_priority", "updated_at"),
-		"issue.labeled":          keySet("label"),
-		"issue.unlabeled":        keySet("label"),
-		"issue.metadata_updated": keySet("diff", "revision_new", "updated_at"),
-		"issue.linked":           keySet("type", "from_short_id", "from_uid", "to_short_id", "to_uid", "incoming"),
-		"issue.unlinked":         keySet("type", "from_short_id", "from_uid", "to_short_id", "to_uid", "incoming"),
-		"issue.closed":           keySet("reason", "closed_at", "message", "evidence", "transcript"),
-		"issue.reopened":         keySet("reopened_at"),
+		"issue.priority_set":      keySet("priority"),
+		"issue.priority_cleared":  keySet("old_priority", "updated_at"),
+		"issue.labeled":           keySet("label"),
+		"issue.unlabeled":         keySet("label"),
+		"issue.metadata_updated":  keySet("diff", "revision_new", "updated_at"),
+		"issue.scheduled_reached": keySet("field", "value", "timezone", "instant"),
+		"issue.linked":            keySet("type", "from_short_id", "from_uid", "to_short_id", "to_uid", "incoming"),
+		"issue.unlinked":          keySet("type", "from_short_id", "from_uid", "to_short_id", "to_uid", "incoming"),
+		"issue.closed":            keySet("reason", "closed_at", "message", "evidence", "transcript"),
+		"issue.reopened":          keySet("reopened_at"),
 		// Ladder verbs carry only mutation timestamps.
 		"issue.soft_deleted": keySet("deleted_at"),
 		"issue.restored":     keySet("restored_at", "updated_at"),
@@ -566,6 +617,7 @@ func eventToEnvelope(e db.Event) api.EventEnvelope {
 		EventID:           e.ID,
 		EventUID:          e.UID,
 		OriginInstanceUID: e.OriginInstanceUID,
+		OriginSpokeName:   e.OriginSpokeName,
 		Type:              e.Type,
 		ProjectID:         e.ProjectID,
 		ProjectUID:        e.ProjectUID,
@@ -677,10 +729,13 @@ func registerEventsStream(humaAPI huma.API, cfg ServerConfig) {
 		if err != nil {
 			return nil, err
 		}
+		var projectUID string
 		if projectID > 0 {
-			if _, err := activeProjectByID(ctx, cfg.DB, projectID); err != nil {
+			project, err := activeProjectByID(ctx, cfg.DB, projectID)
+			if err != nil {
 				return nil, err
 			}
+			projectUID = project.UID
 		}
 		if err := requireHostAccessLease(ctx); err != nil {
 			return nil, err
@@ -688,7 +743,7 @@ func registerEventsStream(humaAPI huma.API, cfg ServerConfig) {
 
 		return &huma.StreamResponse{
 			Body: func(ctx huma.Context) {
-				runSSEStream(ctx, cfg, cursor, projectID)
+				runSSEStream(ctx, cfg, cursor, projectID, projectUID)
 			},
 		}, nil
 	})
@@ -717,7 +772,7 @@ func registerEventsStreamMethodGuards(mux *http.ServeMux) {
 // Steps 4–6 are Subscribe-first / check-second so a purge that fires between
 // cursor parse and Subscribe lands on sub.Ch via the live channel; one
 // committed before parse is captured by PurgeResetCheck. See spec §5.3.
-func runSSEStream(hctx huma.Context, cfg ServerConfig, cursor, projectID int64) {
+func runSSEStream(hctx huma.Context, cfg ServerConfig, cursor, projectID int64, projectUID string) {
 	w, ok := hctx.BodyWriter().(http.ResponseWriter)
 	if !ok {
 		return
@@ -737,14 +792,13 @@ func runSSEStream(hctx huma.Context, cfg ServerConfig, cursor, projectID int64) 
 		return
 	}
 
-	subscriptionProjectID := projectID
+	filter := SubFilter{ProjectID: projectID, ProjectUID: projectUID}
 	if issueScopeFromContext(ctx) != nil {
-		// Hidden blockers can live in another project. Scoped filtering still
-		// happens against the durable log; the global subscription is only the
-		// wakeup needed to notice an identity-free invalidation promptly.
-		subscriptionProjectID = 0
+		// Hidden blockers can affect issue-scoped streams across projects;
+		// their durable read still applies the issue authority filter.
+		filter = SubFilter{}
 	}
-	sub := cfg.Broadcaster.Subscribe(SubFilter{ProjectID: subscriptionProjectID})
+	sub := cfg.Broadcaster.Subscribe(filter)
 	defer sub.Unsub()
 
 	if projectID > 0 {
@@ -943,6 +997,9 @@ func runLivePhase(base context.Context, deps livePhaseDeps, projectID, lastSent 
 			}
 			switch msg.Kind {
 			case StreamKindReset:
+				if resetProjectID != 0 && msg.ProjectID != 0 && msg.ProjectID != resetProjectID {
+					continue
+				}
 				if _, err := revalidateEventStreamAuthority(base, deps.cfg.DB); err != nil {
 					return
 				}
@@ -1040,7 +1097,7 @@ func writeRevalidatedEventFrame(
 
 func scopedEventStillVisible(ctx context.Context, store db.Storage, event db.Event) (bool, error) {
 	if issueScopeFromContext(ctx) == nil {
-		return true, nil
+		return notificationEventStillVisible(ctx, store, event)
 	}
 	if event.IssueID == nil {
 		return false, nil
@@ -1089,7 +1146,7 @@ func scopedEventStillVisible(ctx context.Context, store db.Storage, event db.Eve
 			}
 		}
 	}
-	return true, nil
+	return notificationEventStillVisible(ctx, store, event)
 }
 
 // eventStillInAuthorizedProjects re-reads one event under the caller's current
@@ -1126,7 +1183,7 @@ func revalidateEventStreamFrameAuthority(ctx context.Context, store db.Storage) 
 }
 
 func revalidateEventStream(ctx context.Context, store db.Storage, adoptGained bool) (context.Context, error) {
-	if decision, _ := ctx.Value(projectAccessContextKey{}).(*ProjectAccessDecision); decision != nil && !decision.owner {
+	if decision, _ := ctx.Value(projectAccessContextKey{}).(*ProjectAccessDecision); decision != nil && (!decision.owner || decision.fixedUIDs != nil) {
 		gained, kept, _, err := decision.refresh(ctx)
 		if err != nil {
 			return ctx, err
@@ -1224,4 +1281,39 @@ func sseFrameBytes(id int64, eventType string, data []byte) []byte {
 	buf.Write(data)
 	buf.WriteString("\n\n")
 	return buf.Bytes()
+}
+
+// requireDeletedHistoryAccess lets a soft-deleted issue's history be read by
+// whoever the restore action would accept: the same attributed-actor and claim
+// checks restore runs, with requestActor standing in for restore's body actor.
+// An insecure-readonly caller is anonymous, and restore refuses it before any
+// handler runs, so it is refused here too. Under a host access controller the
+// caller never reaches this function: its restore decisions carry transaction
+// fences this read cannot honor, so the handler resolves with deleted issues
+// excluded and deleted history answers issue_not_found as it did before this
+// feature. Every refusal (an API error below 500 other than a hub
+// error) answers issue_not_found; 5xx, federation_offline and hub_claim_failed
+// keep their status.
+func requireDeletedHistoryAccess(ctx context.Context, cfg ServerConfig, projectID int64, issue db.Issue, requestActor string) error {
+	notFound := api.NewError(404, "issue_not_found", "issue not found", "", nil)
+	if insecureReadonlyRequest(ctx) {
+		return notFound
+	}
+	actor, err := attributedActor(ctx, requestActor)
+	if err != nil {
+		return notFound
+	}
+	err = requireFederatedIssueClaim(ctx, cfg, projectID, issue, actor)
+	return refuseDeletedHistory(err, notFound)
+}
+
+// refuseDeletedHistory maps an API error below 500 (other than a hub error) to
+// notFound and passes every other error, including nil, through.
+func refuseDeletedHistory(err, notFound error) error {
+	var apiErr *api.APIError
+	if errors.As(err, &apiErr) && apiErr.Status < http.StatusInternalServerError &&
+		apiErr.Code != "hub_claim_failed" {
+		return notFound
+	}
+	return err
 }

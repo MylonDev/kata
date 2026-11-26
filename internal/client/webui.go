@@ -16,8 +16,7 @@ import (
 	"github.com/doordash-oss/oapi-codegen-dd/v3/pkg/runtime"
 	"go.kenn.io/kata/pkg/client/generated"
 
-	"go.kenn.io/kata/internal/api"
-	"go.kenn.io/kata/internal/daemon"
+	"go.kenn.io/kata/internal/daemonruntime"
 	kitdaemon "go.kenn.io/kit/daemon"
 )
 
@@ -26,8 +25,9 @@ var errRemoteWebUILoginRequired = errors.New("remote web UI login required")
 // PrepareWebUIOptions selects the browser gateway or an explicitly named
 // daemon target.
 type PrepareWebUIOptions struct {
-	WorkspaceStart string
-	DaemonName     string
+	WorkspaceStart   string
+	DaemonName       string
+	RequireWebAssets bool
 }
 
 // PreparedWebUI is a validated daemon target ready for resolution and launch.
@@ -55,6 +55,9 @@ type WebUIOpener func(context.Context, WebUILaunch) error
 // PrepareWebUI resolves and probes the selected daemon and validates local
 // browser runtime metadata.
 func PrepareWebUI(ctx context.Context, opts PrepareWebUIOptions) (PreparedWebUI, error) {
+	if opts.RequireWebAssets {
+		ctx = context.WithValue(ctx, requireWebAssetsKey{}, true)
+	}
 	resolved, err := resolveWebUIHostTarget(ctx, opts)
 	if err != nil {
 		return PreparedWebUI{}, err
@@ -98,7 +101,7 @@ func PrepareWebUI(ctx context.Context, opts PrepareWebUIOptions) (PreparedWebUI,
 	if resolved.LocalProfile != nil {
 		dataDir = resolved.LocalProfile.DataDir
 	} else {
-		namespace, err := daemon.NewNamespace()
+		namespace, err := daemonruntime.NewNamespace()
 		if err != nil {
 			return PreparedWebUI{}, err
 		}
@@ -145,11 +148,16 @@ func discoverWebRuntimeForBaseURL(ctx context.Context, dataDir, baseURL, address
 		if address != "" && record.Endpoint().ConfigAddress() != address {
 			continue
 		}
-		if !daemon.RuntimeProcessAlive(record) {
+		if !daemonruntime.RuntimeRecordWorthProbing(record) {
 			continue
 		}
-		candidate, _, ok := probeAddress(ctx, record.Endpoint().ConfigAddress())
+		candidate, info, ok := probeAddress(ctx, record.Endpoint().ConfigAddress())
 		if !ok || candidate != baseURL {
+			continue
+		}
+		// A stale record can share an endpoint another daemon now owns. An
+		// unverifiable record must prove it is that daemon by its PID.
+		if info.PID != record.PID && (info.PID != 0 || !daemonruntime.RuntimeProcessAlive(record)) {
 			continue
 		}
 		discovered, err := DiscoverWebRuntime(record)
@@ -264,7 +272,7 @@ func probeAnonymousReadonlyWebUI(
 	}
 	response := result.HTTPResponse
 	if response.StatusCode == http.StatusUnauthorized {
-		canonicalOrigin := response.Header.Get(daemon.WebOriginHeader)
+		canonicalOrigin := response.Header.Get(daemonruntime.WebOriginHeader)
 		if canonicalOrigin == "" {
 			return nil, errors.New("remote daemon did not advertise its canonical browser origin")
 		}
@@ -275,7 +283,7 @@ func probeAnonymousReadonlyWebUI(
 		if err != nil {
 			return nil, err
 		}
-		switch response.Header.Get(daemon.WebAuthenticationHeader) {
+		switch response.Header.Get(daemonruntime.WebAuthenticationHeader) {
 		case "loopback":
 			if !isLoopbackWebOrigin(origin) {
 				return nil, errors.New("remote daemon advertised loopback authentication on a non-loopback origin")
@@ -293,8 +301,11 @@ func probeAnonymousReadonlyWebUI(
 		return nil, fmt.Errorf("probe anonymous web UI returned HTTP %d", response.StatusCode)
 	}
 	var snapshot struct {
-		Capabilities api.UICapabilities `json:"capabilities"`
-		Origin       string             `json:"origin"`
+		Capabilities struct {
+			Writable bool   `json:"writable"`
+			Updates  string `json:"updates"`
+		} `json:"capabilities"`
+		Origin string `json:"origin"`
 	}
 	if err := json.Unmarshal(result.Body, &snapshot); err != nil {
 		return nil, errors.New("anonymous web UI snapshot was invalid")

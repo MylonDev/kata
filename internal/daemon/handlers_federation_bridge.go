@@ -49,11 +49,19 @@ func registerRelayHandlers(humaAPI huma.API, cfg ServerConfig) {
 		if cfg.RootSigning != nil {
 			signer = cfg.RootSigning.Signer()
 		}
+		ctx = db.WithRelayPeerEventFeatures(ctx, in.EventFeatures)
 		checkpoint, err := store.CreateRelayReset(ctx, principal.RelayBindingUID, signer)
+		if err != nil {
+			return nil, relayTransportError(finishPeerFenceRejection(ctx, err))
+		}
+		required, err := db.RelayResetRequiredFeatures(checkpoint.Snapshot)
 		if err != nil {
 			return nil, relayTransportError(err)
 		}
-		return &api.RelayResetResponse{Body: checkpoint}, nil
+		if err := db.RequireEventFeatures(in.EventFeatures, required); err != nil {
+			return nil, federationFeatureError(err)
+		}
+		return &api.RelayResetResponse{Body: checkpoint, EventFeatures: db.SupportedEventFeatures, RequiredEventFeatures: required}, nil
 	})
 	huma.Register(humaAPI, huma.Operation{OperationID: "offerRelayDeliveries", Method: http.MethodGet, Path: "/api/v1/projects/{project_id}/federation/relay"}, func(ctx context.Context, in *api.RelayOfferRequest) (*api.RelayOfferResponse, error) {
 		ctx, principal, err := authorizeRelayRequest(ctx, cfg, in.Authorization, in.ProjectID, "pull", "offerRelayDeliveries")
@@ -74,14 +82,23 @@ func registerRelayHandlers(humaAPI huma.API, cfg ServerConfig) {
 			}
 			return &api.RelayOfferResponse{Body: db.RelayBatch{Stream: db.RelayStreamArtifact, Artifacts: artifacts}}, nil
 		}
+		ctx = db.WithRelayPeerEventFeatures(ctx, in.EventFeatures)
 		ctx = db.WithRelayRequestedEpoch(ctx, in.Epoch)
 		envelopes, err := cfg.DB.PendingRelayDeliveries(ctx, principal.RelayBindingUID, in.Stream, in.Limit)
 		if err != nil {
-			return nil, relayTransportError(err)
+			return nil, relayTransportError(finishPeerFenceRejection(ctx, err))
 		}
 		// Zero is a valid replay baseline. Durable per-hop acceptance rejects
 		// skipped prefixes and deduplicates the retained envelopes after lost ACKs.
-		return &api.RelayOfferResponse{Body: db.RelayBatch{Stream: in.Stream, Envelopes: envelopes}}, nil
+		batch := db.RelayBatch{Stream: in.Stream, Envelopes: envelopes}
+		required, err := db.RelayBatchRequiredFeatures(batch)
+		if err != nil {
+			return nil, relayTransportError(err)
+		}
+		if err := db.RequireEventFeatures(in.EventFeatures, required); err != nil {
+			return nil, federationFeatureError(err)
+		}
+		return &api.RelayOfferResponse{Body: batch, EventFeatures: db.SupportedEventFeatures, RequiredEventFeatures: required}, nil
 	})
 	huma.Register(humaAPI, huma.Operation{OperationID: "acceptRelayDeliveries", Method: http.MethodPost, Path: "/api/v1/projects/{project_id}/federation/relay:accept", MaxBodyBytes: 128 << 20}, func(ctx context.Context, in *api.RelayAcceptRequest) (*api.RelayAcceptResponse, error) {
 		ctx, principal, err := authorizeRelayRequest(ctx, cfg, in.Authorization, in.ProjectID, "push", "acceptRelayDeliveries")
@@ -134,6 +151,12 @@ func authorizeRelayRequest(ctx context.Context, cfg ServerConfig, auth string, p
 }
 
 func relayTransportError(err error) error {
+	if errors.Is(err, db.ErrUnsupportedEventFeatures) {
+		return federationFeatureError(err)
+	}
+	if apiErr := relayCrossProjectLinksAPIError(err); apiErr != nil {
+		return apiErr
+	}
 	if apiErr := rootSigningKeyAPIError(err); apiErr != nil {
 		return apiErr
 	}
@@ -145,6 +168,9 @@ func relayTransportError(err error) error {
 	}
 	if errors.Is(err, db.ErrFederationResetBlockedByPendingPush) || errors.Is(err, db.ErrFederationResetBlockedByQuarantine) || errors.Is(err, db.ErrFederationResetBlockedByExternalRoot) {
 		return api.NewError(http.StatusConflict, "relay_reset_blocked", "relay reset is blocked by retained work or bindings", "", nil)
+	}
+	if errors.Is(err, db.ErrTransactionFinalizationFailed) || errors.Is(err, errHostFederationAccessUnavailable) {
+		return api.NewError(http.StatusServiceUnavailable, "access_unavailable", "relay storage or authorization is unavailable", "", nil)
 	}
 	if errors.Is(err, db.ErrNotFound) {
 		return federationCredentialDenied()
@@ -159,9 +185,6 @@ func relayTransportError(err error) error {
 		// Do not expose source, constraint or project details in protocol errors.
 		return api.NewError(http.StatusBadRequest, "relay_invalid", "relay batch, epoch or acknowledgement is invalid", "", nil)
 	}
-	if errors.Is(err, db.ErrTransactionFinalizationFailed) || errors.Is(err, errHostFederationAccessUnavailable) {
-		return api.NewError(http.StatusServiceUnavailable, "access_unavailable", "relay storage or authorization is unavailable", "", nil)
-	}
 	if apiErr, ok := errors.AsType[*api.APIError](err); ok {
 		if apiErr.Status == http.StatusForbidden || apiErr.Status == http.StatusNotFound {
 			return projectAccessDenied()
@@ -173,7 +196,31 @@ func relayTransportError(err error) error {
 	return api.NewError(http.StatusInternalServerError, "internal", "relay storage is unavailable", "", nil)
 }
 
+// relayCrossProjectLinksAPIError intentionally omits endpoints: a project
+// member may not be allowed to see the other project involved in a link.
+func relayCrossProjectLinksAPIError(err error) *api.APIError {
+	if !errors.Is(err, db.ErrFederationCrossProjectBoundary) {
+		return nil
+	}
+	return api.NewRelayCrossProjectLinksError("local")
+}
+
+// relayProjectLinksCheckError maps a read-only link check outside relay
+// transport. A project archived since its lookup is not a credential failure.
+func relayProjectLinksCheckError(err error) error {
+	if apiErr := relayCrossProjectLinksAPIError(err); apiErr != nil {
+		return apiErr
+	}
+	if errors.Is(err, db.ErrNotFound) {
+		return api.NewError(http.StatusNotFound, "project_not_found", "project not found", "", nil)
+	}
+	return internalAPIError(err)
+}
+
 func createRelayEnrollment(ctx context.Context, cfg ServerConfig, in *api.CreateFederationEnrollmentRequest) (*api.CreateFederationEnrollmentResponse, error) {
+	if in.Body.SpokeName != "" {
+		return nil, api.NewError(http.StatusBadRequest, "validation", "spoke_name requires daemon-owner enrollment; ask the hub owner to name an existing relay spoke", "", nil)
+	}
 	options := in.Body.Relay
 	if options.ProtocolVersion != db.RelayProtocolVersion || in.Body.ProjectID == nil || *in.Body.ProjectID <= 0 || !uid.Valid(in.Body.SpokeInstanceUID) || in.Body.AllowAdoptionSnapshotAuthors {
 		return nil, api.NewError(http.StatusBadRequest, "validation", "relay requires a supported protocol, one project and a valid peer", "", nil)

@@ -1,4 +1,4 @@
-import { cleanup, render, screen } from '@testing-library/svelte'
+import { cleanup, fireEvent, render, screen } from '@testing-library/svelte'
 import { afterEach, describe, expect, it } from 'vitest'
 
 import type { KataTaskEvent } from '../lib/kata/types'
@@ -18,23 +18,34 @@ function event(uid: string, created_at: string): KataTaskEvent {
   }
 }
 
-describe('IssueHistory', () => {
-  afterEach(cleanup)
+async function renderHistory(options: Parameters<typeof render<typeof IssueHistory>>[1]) {
+  const result = render(IssueHistory, options)
+  await fireEvent.click(screen.getByRole('button', { name: 'Show history' }))
+  return result
+}
 
-  it('shows the closing session and its optional AgentsView link', () => {
+afterEach(cleanup)
+
+describe('IssueHistory', () => {
+  it.each([
+    ['pi', '00000000-0000-4000-8000-000000000001'],
+    ['opencode', 'ses_0123456789AbCd'],
+  ])('shows the closing session and its optional AgentsView link: %s', async (agent, id) => {
     const closed = {
       ...event('close-a', '2026-08-01T12:00:00Z'),
       type: 'issue.closed',
       payload: {
         transcript: {
-          agent: 'codex',
-          session_id: '00000000-0000-4000-8000-000000000001',
-          url: 'https://agentsview.example/sessions/codex/00000000-0000-4000-8000-000000000001',
+          agent,
+          session_id: id,
+          url: `https://agentsview.example/sessions/${agent}/${id}`,
         },
       },
     }
-    render(IssueHistory, { props: { events: [closed] } })
-    const link = screen.getByRole('link', { name: /codex.*00000000-0000-4000-8000-000000000001/ })
+    await renderHistory({ props: { events: [closed] } })
+    const link = screen.getByRole('link', {
+      name: `Session: ${agent} ${id}`,
+    })
     expect(link.getAttribute('href')).toBe(closed.payload.transcript.url)
     expect(link.getAttribute('rel')).toContain('noreferrer')
   })
@@ -45,8 +56,8 @@ describe('IssueHistory', () => {
     'https://user:secret@agentsview.example',
     'https://agentsview.example?token=secret',
     'https://agentsview.example/#secret',
-  ])('keeps provenance readable without an unsafe link: %s', (url) => {
-    render(IssueHistory, {
+  ])('keeps provenance readable without an unsafe link: %s', async (url) => {
+    await renderHistory({
       props: {
         events: [
           {
@@ -63,17 +74,27 @@ describe('IssueHistory', () => {
         ],
       },
     })
-    expect(screen.getByText(/claude.*00000000-0000-4000-8000-000000000002/)).toBeTruthy()
+    expect(screen.getByText(/Session: claude 00000000-0000-4000-8000-000000000002/)).toBeTruthy()
     expect(screen.queryByRole('link')).toBeNull()
   })
 
   it.each([
     null,
     [],
-    { agent: 'unknown', session_id: '00000000-0000-4000-8000-000000000001' },
-    { agent: 'codex', session_id: '/private/chat.jsonl' },
-  ])('omits malformed session coordinates: %s', (transcript) => {
-    render(IssueHistory, {
+    ...['/private/chat.jsonl', '..', 'session other', 'session#other', '', 'a'.repeat(129)].map(
+      (session_id) => ({ agent: 'codex', session_id }),
+    ),
+    ...[undefined, '', '-pi', 'pi/omp', 'a'.repeat(33)].map((agent) => ({
+      agent,
+      session_id: '00000000-0000-4000-8000-000000000001',
+    })),
+    {
+      agent: 'Pi',
+      session_id: '00000000-0000-4000-8000-000000000001',
+      url: 'https://agentsview.example/sessions/pi/00000000-0000-4000-8000-000000000001',
+    },
+  ])('omits malformed session coordinates: %s', async (transcript) => {
+    await renderHistory({
       props: {
         events: [
           {
@@ -88,8 +109,8 @@ describe('IssueHistory', () => {
     expect(screen.queryByRole('link')).toBeNull()
   })
 
-  it('shows when each event happened beside its description', () => {
-    const { container } = render(IssueHistory, {
+  it('shows when each event happened beside its description', async () => {
+    const { container } = await renderHistory({
       props: { events: [event('event-a', '2026-08-01T12:00:00Z')] },
     })
 
@@ -101,12 +122,87 @@ describe('IssueHistory', () => {
     expect(container.querySelectorAll('time')).toHaveLength(1)
   })
 
-  it('omits the time for an event without a readable timestamp', () => {
-    const { container } = render(IssueHistory, {
+  it('omits the time for an event without a readable timestamp', async () => {
+    const { container } = await renderHistory({
       props: { events: [event('event-b', 'not-a-date')] },
     })
 
     expect(screen.getByRole('listitem')).not.toBeNull()
     expect(container.querySelector('time')).toBeNull()
   })
+})
+
+const attachmentID = '01K7E222222222222222222222'
+const frozenAttachment = {
+  name: 'report.pdf',
+  media_type: 'application/pdf',
+  size: 12,
+  docbank_version: '6f1c2e8a-2222-4222-8222-222222222222',
+}
+function attachmentEvent(snapshot: unknown = frozenAttachment): KataTaskEvent {
+  return {
+    ...event('close-document', '2026-08-01T12:00:00Z'),
+    type: 'issue.closed',
+    payload: {
+      evidence: [
+        {
+          type: 'attachment',
+          attachment_id: attachmentID,
+          ...(snapshot === undefined ? {} : { attachment: snapshot }),
+        },
+      ],
+    },
+  }
+}
+it('links frozen attachment evidence to the matching panel entry', async () => {
+  await renderHistory({
+    props: {
+      events: [attachmentEvent()],
+      metadata: { [`attachment.${attachmentID}`]: frozenAttachment },
+    },
+  })
+  expect(screen.getByRole('link', { name: /report.pdf/ }).getAttribute('href')).toBe(
+    `#kata-attachment-${attachmentID}`,
+  )
+  expect(screen.getByRole('link', { name: 'report.pdf · 12 bytes' })).toBeTruthy()
+})
+it.each(['removed', 'changed'])(
+  'retains the frozen descriptor when the reference is %s',
+  async (state) => {
+    await renderHistory({
+      props: {
+        events: [attachmentEvent()],
+        metadata:
+          state === 'removed'
+            ? {}
+            : {
+                [`attachment.${attachmentID}`]: {
+                  ...frozenAttachment,
+                  name: 'new.pdf',
+                  docbank_version: '6f1c2e8a-3333-4333-8333-333333333333',
+                },
+              },
+      },
+    })
+    expect(screen.getByText(new RegExp(`report.pdf.*${state}`))).toBeTruthy()
+    expect(screen.queryByRole('link')).toBeNull()
+  },
+)
+it('renders legacy id-only evidence from current metadata', async () => {
+  const closed = attachmentEvent()
+  closed.payload = { evidence: [{ type: 'attachment', attachment_id: attachmentID }] }
+  await renderHistory({
+    props: { events: [closed], metadata: { [`attachment.${attachmentID}`]: frozenAttachment } },
+  })
+  expect(screen.getByRole('link', { name: /report.pdf/ })).toBeTruthy()
+})
+it('does not retarget malformed historical descriptors', async () => {
+  await renderHistory({
+    props: {
+      events: [attachmentEvent({ name: 'bad', docbank_version: frozenAttachment.docbank_version })],
+      metadata: { [`attachment.${attachmentID}`]: frozenAttachment },
+    },
+  })
+  expect(screen.queryByRole('link')).toBeNull()
+  expect(screen.getByText('Invalid attachment')).toBeTruthy()
 })

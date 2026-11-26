@@ -2,6 +2,8 @@ package vector
 
 import (
 	"context"
+	"errors"
+	"fmt"
 	"path/filepath"
 	"testing"
 
@@ -11,9 +13,13 @@ import (
 type fakeStorage struct {
 	db.Storage // nil embed: only ListIssueContent may be called
 	issues     []db.IssueContent
+	pageErr    error
 }
 
 func (f *fakeStorage) ListIssueContent(_ context.Context, afterID int64, limit int) ([]db.IssueContent, error) {
+	if afterID > 0 && f.pageErr != nil {
+		return nil, f.pageErr
+	}
 	var out []db.IssueContent
 	for _, ic := range f.issues {
 		if ic.ID > afterID {
@@ -26,9 +32,35 @@ func (f *fakeStorage) ListIssueContent(_ context.Context, afterID int64, limit i
 	return out, nil
 }
 
+func TestRefreshMirrorFeedFailureKeepsUnseenRows(t *testing.T) {
+	ctx := t.Context()
+	ix := openTestIndex(t)
+	st := &fakeStorage{issues: []db.IssueContent{
+		{ID: 1, UID: "u1", ProjectUID: "p1", Title: "a", ContentRevision: 1},
+		{ID: 2, UID: "u2", ProjectUID: "p1", Title: "b", Body: "body", ContentRevision: 1},
+	}}
+	if _, err := ix.RefreshMirror(ctx, st, nil); err != nil {
+		t.Fatal(err)
+	}
+	st.issues = st.issues[:1]
+	st.issues[0].ContentRevision = 2
+	st.pageErr = errors.New("feed interrupted")
+	changed, err := ix.RefreshMirror(ctx, st, nil)
+	if !errors.Is(err, st.pageErr) || changed != 1 {
+		t.Fatalf("interrupted refresh = (%d, %v), want (1, feed error)", changed, err)
+	}
+	var content string
+	if err := ix.db.QueryRowContext(ctx, `SELECT content FROM issue_mirror WHERE issue_uid = 'u2'`).Scan(&content); err != nil {
+		t.Fatal(err)
+	}
+	if content != "b\n\nbody" {
+		t.Fatalf("unseen row content = %q, want original title and body", content)
+	}
+}
+
 func openTestIndex(t *testing.T) *Index {
 	t.Helper()
-	ix, err := Open(context.Background(), filepath.Join(t.TempDir(), "vectors.db"))
+	ix, err := Open(t.Context(), filepath.Join(t.TempDir(), "vectors.db"))
 	if err != nil {
 		t.Fatalf("open index: %v", err)
 	}
@@ -36,11 +68,30 @@ func openTestIndex(t *testing.T) *Index {
 	return ix
 }
 
+func TestRefreshMirrorWithNothingChangedWritesNothing(t *testing.T) {
+	ctx := t.Context()
+	ix := openTestIndex(t)
+	st := &fakeStorage{issues: []db.IssueContent{
+		{ID: 1, UID: "u1", ProjectUID: "p1", Title: "a", Body: "b", ContentRevision: 1},
+	}}
+	if _, err := ix.RefreshMirror(ctx, st, nil); err != nil {
+		t.Fatal(err)
+	}
+	ix.db.SetMaxOpenConns(1)
+	if _, err := ix.db.ExecContext(ctx, `PRAGMA query_only = ON`); err != nil {
+		t.Fatal(err)
+	}
+	changed, err := ix.RefreshMirror(ctx, st, nil)
+	if err != nil || changed != 0 {
+		t.Fatalf("unchanged refresh = (%d, %v), want (0, nil)", changed, err)
+	}
+}
+
 // TestClosePostgresIndexLeavesTheCallersPoolOpen pins that a Postgres-backed
 // Index does not close a handle it does not own. The sidecar handle stands in
 // for the caller's pool here so the test needs no database container.
 func TestClosePostgresIndexLeavesTheCallersPoolOpen(t *testing.T) {
-	ctx := context.Background()
+	ctx := t.Context()
 	owner := openTestIndex(t)
 	borrowed := &Index{db: owner.db, pg: &postgresIndex{db: owner.db}}
 
@@ -53,19 +104,19 @@ func TestClosePostgresIndexLeavesTheCallersPoolOpen(t *testing.T) {
 }
 
 func TestRefreshMirrorUpdatesProjectMoveWithoutRevisionBump(t *testing.T) {
-	ctx := context.Background()
+	ctx := t.Context()
 	ix := openTestIndex(t)
 	st := &fakeStorage{issues: []db.IssueContent{
 		{ID: 1, UID: "u1", ProjectUID: "p1", Title: "a", Body: "b", ContentRevision: 1},
 	}}
-	if _, err := ix.RefreshMirror(ctx, st); err != nil {
+	if _, err := ix.RefreshMirror(ctx, st, nil); err != nil {
 		t.Fatal(err)
 	}
 
 	// Move the issue to another project without a content edit: same
 	// content_revision, changed ProjectUID. The mirror row must follow.
 	st.issues[0].ProjectUID = "p2"
-	if _, err := ix.RefreshMirror(ctx, st); err != nil {
+	if _, err := ix.RefreshMirror(ctx, st, nil); err != nil {
 		t.Fatal(err)
 	}
 	var projectUID string
@@ -79,13 +130,13 @@ func TestRefreshMirrorUpdatesProjectMoveWithoutRevisionBump(t *testing.T) {
 }
 
 func TestRefreshMirrorUpsertsAndDeletes(t *testing.T) {
-	ctx := context.Background()
+	ctx := t.Context()
 	ix := openTestIndex(t)
 	st := &fakeStorage{issues: []db.IssueContent{
 		{ID: 1, UID: "u1", ProjectUID: "p1", Title: "a", Body: "b", ContentRevision: 1},
 		{ID: 2, UID: "u2", ProjectUID: "p1", Title: "c", Body: "d", ContentRevision: 1},
 	}}
-	if _, err := ix.RefreshMirror(ctx, st); err != nil {
+	if _, err := ix.RefreshMirror(ctx, st, nil); err != nil {
 		t.Fatal(err)
 	}
 	var content string
@@ -101,7 +152,7 @@ func TestRefreshMirrorUpsertsAndDeletes(t *testing.T) {
 	st.issues = []db.IssueContent{
 		{ID: 1, UID: "u1", ProjectUID: "p1", Title: "a2", Body: "b", ContentRevision: 2},
 	}
-	if _, err := ix.RefreshMirror(ctx, st); err != nil {
+	if _, err := ix.RefreshMirror(ctx, st, nil); err != nil {
 		t.Fatal(err)
 	}
 	var n int
@@ -118,5 +169,56 @@ func TestRefreshMirrorUpsertsAndDeletes(t *testing.T) {
 	}
 	if rev != 2 {
 		t.Fatalf("revision = %d, want 2", rev)
+	}
+}
+
+func TestRefreshMirrorProjectPolicyChangesBetweenPages(t *testing.T) {
+	ctx := t.Context()
+	ix := openTestIndex(t)
+	st := &fakeStorage{}
+	for i := range mirrorPageSize + 1 {
+		st.issues = append(st.issues, db.IssueContent{ID: int64(i + 1), UID: fmt.Sprint(i), ProjectUID: "project", Title: "issue", ContentRevision: 1})
+	}
+	calls := 0
+	_, err := ix.RefreshMirror(ctx, st, func(_ context.Context, project string) (bool, error) {
+		if project != "project" {
+			t.Fatalf("unexpected project %q", project)
+		}
+		calls++
+		return calls == 1, nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	rows, err := ix.MirrorRowsForTest(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(rows) != mirrorPageSize {
+		t.Fatalf("mirror rows = %d, want %d", len(rows), mirrorPageSize)
+	}
+	if _, ok := rows[fmt.Sprint(mirrorPageSize)]; ok {
+		t.Fatal("issue on denied page was mirrored")
+	}
+}
+
+func TestRefreshMirrorProjectPolicyErrorPreservesRows(t *testing.T) {
+	ctx := t.Context()
+	ix := openTestIndex(t)
+	st := &fakeStorage{issues: []db.IssueContent{{ID: 1, UID: "u1", ProjectUID: "p1", Title: "one", ContentRevision: 1}}}
+	if _, err := ix.RefreshMirror(ctx, st, nil); err != nil {
+		t.Fatal(err)
+	}
+	policyErr := errors.New("policy unavailable")
+	_, err := ix.RefreshMirror(ctx, st, func(context.Context, string) (bool, error) { return false, policyErr })
+	if !errors.Is(err, policyErr) {
+		t.Fatalf("error = %v", err)
+	}
+	rows, err := ix.MirrorRowsForTest(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := rows["u1"]; !ok {
+		t.Fatal("policy error removed existing row")
 	}
 }

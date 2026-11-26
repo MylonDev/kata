@@ -127,7 +127,7 @@ func TestBatch_AppliesEveryCommandInOrder(t *testing.T) {
 		"\n" + // blank lines are skipped but still counted
 		batchInput(t, "comment", ref, "--body", "Deferred the retry work.") +
 		batchInput(t, "edit", ref, "--title", "renamed issue") +
-		batchInput(t, "label", "add", ref, "needs-review") +
+		batchInput(t, "label", "add", ref, "debt") +
 		batchInput(t, "close", ref, "--done", "--message", batchCloseMessage, "--commit", "deadbeef")
 
 	stdout, stderr, err := execBatch(t, env, dir, stdin, []string{"--agent"})
@@ -147,7 +147,7 @@ func TestBatch_AppliesEveryCommandInOrder(t *testing.T) {
 	assert.Equal(t, "renamed issue", got.Issue.Title)
 	assert.Equal(t, "closed", got.Issue.Status)
 	require.Len(t, got.Labels, 1)
-	assert.Equal(t, "needs-review", got.Labels[0].Label)
+	assert.Equal(t, "debt", got.Labels[0].Label)
 	assert.Equal(t, []string{"Deferred the retry work."}, batchCommentBodies(t, env, pid, ref))
 	assert.ElementsMatch(t, []string{"renamed issue", "follow-up work"}, batchIssueTitles(t, env, pid))
 	created := strings.Fields(lines[1])[3]

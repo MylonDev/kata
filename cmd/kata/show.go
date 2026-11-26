@@ -13,6 +13,7 @@ import (
 
 	"github.com/charmbracelet/x/ansi"
 	"github.com/spf13/cobra"
+	"go.kenn.io/kata/internal/authorname"
 	"go.kenn.io/kata/internal/commentref"
 	"go.kenn.io/kata/internal/config"
 	"go.kenn.io/kata/internal/db"
@@ -110,8 +111,18 @@ func runShow(cmd *cobra.Command, issueRef, agentOperation string, opts showRunOp
 	if err != nil {
 		return err
 	}
+	apiClient, err := kataclient.NewWithHTTPClient(baseURL, client)
+	if err != nil {
+		return err
+	}
+	recurrence := showRecurrenceFor(ctx, apiClient, bs)
 	mode := currentOutputMode()
 	if mode == outputJSON {
+		if recurrence != nil {
+			if bs, err = withRecurrence(bs, recurrence); err != nil {
+				return err
+			}
+		}
 		var buf bytes.Buffer
 		if err := emitJSON(&buf, jsontext.Value(bs)); err != nil {
 			return err
@@ -123,6 +134,18 @@ func runShow(cmd *cobra.Command, issueRef, agentOperation string, opts showRunOp
 	if err := json.Unmarshal(bs, &b); err != nil {
 		return err
 	}
+	if b.Issue.Status == "closed" {
+		b.CloseEvidence, err = optionalCloseEvidenceForShow(ctx, client, baseURL, pid, b.Issue.UID)
+		if err != nil {
+			return err
+		}
+	}
+	b.Issue.ShortID, err = issueRefForOutput(daemonAPI{ctx: ctx, baseURL: baseURL, client: client}, pid, ref.ProjectName,
+		issueIdentityForOutput{ProjectID: b.Issue.ProjectID, UID: b.Issue.UID, ShortID: b.Issue.ShortID})
+	if err != nil {
+		return err
+	}
+	b.Recurrence = recurrence
 	if mode == outputAgent {
 		return printShowAgent(cmd.OutOrStdout(), b, ref.ProjectName, agentOperation)
 	}
@@ -154,7 +177,7 @@ func printShowHuman(
 		b.Issue.ShortID,
 		textsafe.Line(b.Issue.Title),
 		b.Issue.Status,
-		textsafe.Line(b.Issue.Author)); err != nil {
+		textsafe.Line(authorname.Display(b.Issue.Author))); err != nil {
 		return err
 	}
 	if attribution := showCreationAttribution(b.Issue.AttributionView, b.Issue.Author); attribution != "" {
@@ -173,6 +196,11 @@ func printShowHuman(
 	}
 	if err := printShowClaimViolationLines(out, b.LeaseViolations); err != nil {
 		return err
+	}
+	if b.Recurrence != nil {
+		if _, err := fmt.Fprintln(out, recurrenceLine(b.Recurrence)); err != nil {
+			return err
+		}
 	}
 	if b.Issue.Body != "" {
 		if _, err := fmt.Fprintln(out); err != nil {
@@ -254,7 +282,7 @@ func printShowHuman(
 			}
 		}
 	}
-	return nil
+	return printShowAttachmentEvidence(out, b)
 }
 
 func writeRenderedPrefixedLines(w io.Writer, prefix string, lines []string) error {
@@ -311,13 +339,15 @@ func compactJSON(raw jsontext.Value) string {
 // response. It is shared by both the human and agent renderers; the
 // federation lease fields are zero when the issue is not federated.
 type showResponseForCLI struct {
-	Issue struct {
-		ShortID string `json:"short_id"`
-		UID     string `json:"uid"`
-		Title   string `json:"title"`
-		Body    string `json:"body"`
-		Status  string `json:"status"`
-		Author  string `json:"author"`
+	CloseEvidence []db.Evidence `json:"-"`
+	Issue         struct {
+		ProjectID int64  `json:"project_id"`
+		ShortID   string `json:"short_id"`
+		UID       string `json:"uid"`
+		Title     string `json:"title"`
+		Body      string `json:"body"`
+		Status    string `json:"status"`
+		Author    string `json:"author"`
 		db.AttributionView
 		Owner               *string                   `json:"owner"`
 		AssignmentExpiresOn *time.Time                `json:"assignment_expires_on"`
@@ -339,6 +369,7 @@ type showResponseForCLI struct {
 	PendingLeases   []pendingClaimForCLI   `json:"pending_leases"`
 	LeaseHubNow     *time.Time             `json:"lease_hub_now"`
 	LeaseViolations []claimViolationForCLI `json:"lease_violations"`
+	Recurrence      *recurrenceView        `json:"-"`
 }
 
 type cliShowComment struct {
@@ -479,12 +510,13 @@ func showCreationAttribution(view db.AttributionView, author string) string {
 	}
 	value := "attribution=" + state + " source=" + textsafe.Line(commentAttribution(source, view.Teammate))
 	if state == "verified" && view.AccountableActor != "" {
-		value += " accountable=" + textsafe.Line(view.AccountableActor)
+		value += " accountable=" + textsafe.Line(authorname.Display(view.AccountableActor))
 	}
 	return value
 }
 
 func commentAttribution(author, teammate string) string {
+	author = authorname.Display(author)
 	if teammate == "" {
 		return author
 	}
@@ -492,10 +524,10 @@ func commentAttribution(author, teammate string) string {
 }
 
 func printShowAgent(w io.Writer, b showResponseForCLI, subjectProject, operation string) error {
-	if _, err := fmt.Fprintf(w, "OK %s %s\n", operation, b.Issue.ShortID); err != nil {
+	if _, err := fmt.Fprintf(w, "OK %s %s\n", operation, agentValue(b.Issue.ShortID)); err != nil {
 		return err
 	}
-	if _, err := fmt.Fprintf(w, "Issue: %s %s\n", b.Issue.ShortID, agentValue(b.Issue.Title)); err != nil {
+	if _, err := fmt.Fprintf(w, "Issue: %s %s\n", agentValue(b.Issue.ShortID), agentValue(b.Issue.Title)); err != nil {
 		return err
 	}
 	if b.Issue.Status != "" {
@@ -528,6 +560,11 @@ func printShowAgent(w io.Writer, b showResponseForCLI, subjectProject, operation
 			return err
 		}
 	}
+	if b.Recurrence != nil {
+		if err := writeAgentField(w, "Repeat", agentValue(recurrenceLine(b.Recurrence))); err != nil {
+			return err
+		}
+	}
 	if attribution := showCreationAttribution(b.Issue.AttributionView, b.Issue.Author); attribution != "" {
 		if err := writeAgentField(w, "Creation", agentValue(attribution)); err != nil {
 			return err
@@ -549,6 +586,9 @@ func printShowAgent(w io.Writer, b showResponseForCLI, subjectProject, operation
 			}
 		}
 	}
+	if err := printShowAttachmentEvidence(w, b); err != nil {
+		return err
+	}
 	if err := printShowAgentLeaseLines(w, b.Lease, b.PendingLeases, b.LeaseHubNow); err != nil {
 		return err
 	}
@@ -565,7 +605,7 @@ func printShowAgent(w io.Writer, b showResponseForCLI, subjectProject, operation
 		for _, c := range b.Comments {
 			fields := []agentField{
 				agentRowField("uid", c.UID),
-				agentRowField("author", c.Author),
+				agentRowField("author", authorname.Display(c.Author)),
 			}
 			if c.Handle != "" {
 				fields = append(fields, agentRowField("handle", commentref.HandleForIssue(c.Handle, c.IssueUID, c.IssueShortID, b.Issue.UID)))
@@ -586,6 +626,7 @@ func printShowAgent(w io.Writer, b showResponseForCLI, subjectProject, operation
 			if c.BacklinksTruncated {
 				fields = append(fields, agentRowField("backlinks_truncated", "true"))
 			}
+			fields = append(fields, agentRowField("author_filter", c.Author))
 			if err := writeAgentKVRow(w, fields...); err != nil {
 				return err
 			}
@@ -594,7 +635,7 @@ func printShowAgent(w io.Writer, b showResponseForCLI, subjectProject, operation
 				if _, err := fmt.Fprint(w, "reply "); err != nil {
 					return err
 				}
-				if err := writeAgentKVRow(w, agentRowField("kind", r.Kind), agentRowField("uid", r.UID), agentRowField("handle", r.Handle), agentRowField("author", r.Author), agentRowField("status", r.Status), agentRowField("target_edited", fmt.Sprint(r.TargetEdited))); err != nil {
+				if err := writeAgentKVRow(w, agentRowField("kind", r.Kind), agentRowField("uid", r.UID), agentRowField("handle", r.Handle), agentRowField("author", authorname.Display(r.Author)), agentRowField("status", r.Status), agentRowField("target_edited", fmt.Sprint(r.TargetEdited))); err != nil {
 					return err
 				}
 			}
@@ -672,7 +713,7 @@ func printShowAgentLeaseViolationLines(w io.Writer, violations []claimViolationF
 		if err := writeAgentKVRow(w,
 			agentRowField("lease_violation", v.At.UTC().Format(time.RFC3339)),
 			agentRowField("event", v.OffendingEventType),
-			agentRowField("actor", v.Actor),
+			agentRowField("actor", authorname.Display(v.Actor)),
 			agentRowField("offending_instance", v.OffendingOriginInstanceUID),
 			agentRowField("reason", v.Reason),
 		); err != nil {
@@ -749,7 +790,7 @@ func printShowClaimViolationLines(
 		if _, err := fmt.Fprintf(out, "lease violation: %s %s by %s from instance %s (%s)\n",
 			v.At.UTC().Format(time.RFC3339),
 			textsafe.Line(v.OffendingEventType),
-			textsafe.Line(v.Actor),
+			textsafe.Line(authorname.Display(v.Actor)),
 			textsafe.Line(v.OffendingOriginInstanceUID),
 			textsafe.Line(v.Reason)); err != nil {
 			return err

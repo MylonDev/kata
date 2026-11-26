@@ -1,6 +1,8 @@
 package tui
 
 import (
+	"encoding/json/jsontext"
+	"encoding/json/v2"
 	"errors"
 	"fmt"
 	"net/http"
@@ -12,6 +14,7 @@ import (
 	"github.com/stretchr/testify/require"
 	"go.kenn.io/kata/internal/commentref"
 	"go.kenn.io/kata/internal/db"
+	kataclient "go.kenn.io/kata/pkg/client"
 )
 
 // sseUpdateFixture builds a minimal Model wired for the SSE Update-side
@@ -63,12 +66,18 @@ func sseDetailFixture(projectID int64, issueShortID, issueUID string) Model {
 // assertDetailRefetchBatch fails t unless cmd produces a tea.BatchMsg
 // containing exactly four fetches (issue + comments + events + links) —
 // the shape every detail-tab refetch must dispatch.
-func assertDetailRefetchBatch(t *testing.T, cmd tea.Cmd) {
+func assertDetailRefetchBatch(t *testing.T, m *Model, cmd tea.Cmd) {
 	t.Helper()
 	if cmd == nil {
 		t.Fatal("expected non-nil cmd, got nil")
 	}
 	msg := cmd()
+	if tick, ok := msg.(detailRefreshTickMsg); ok {
+		next, work := m.handleDetailRefreshTick(tick)
+		*m = next
+		require.NotNil(t, work)
+		msg = work()
+	}
 	batch, ok := msg.(tea.BatchMsg)
 	if !ok {
 		t.Fatalf("expected tea.BatchMsg, got %T", msg)
@@ -482,30 +491,6 @@ func TestHandleEventReceived_IssueCreatedWithParentRefetchesOpenParent(t *testin
 	}
 }
 
-// TestSSEUpdate_ReadsIssueShortID pins that the SSE decoder reads the
-// `issue_short_id` field of an event envelope and exposes it as
-// issueShortID on the resulting eventReceivedMsg. UID rides alongside
-// for canonical matching.
-func TestSSEUpdate_ReadsIssueShortID(t *testing.T) {
-	body := []byte(`{
-		"type":"issue.created",
-		"project_id":7,
-		"project_uid":"01JZ0000000000000000000002",
-		"issue_short_id":"d4ex",
-		"issue_uid":"01HZNQ7VFPK1XGD8R5MABCD4EX"
-	}`)
-	got := decodeEventReceived(frame{kind: frameEvent, eventType: "issue.created", data: body})
-	if got.eventType != "issue.created" {
-		t.Fatalf("eventType = %q, want issue.created", got.eventType)
-	}
-	if got.issueShortID != "d4ex" {
-		t.Fatalf("issueShortID = %q, want d4ex", got.issueShortID)
-	}
-	if got.issueUID != "01HZNQ7VFPK1XGD8R5MABCD4EX" {
-		t.Fatalf("issueUID = %q, want the full ULID", got.issueUID)
-	}
-}
-
 // TestDecodeEventReceived_IssueCreatedExtractsParentLink covers the
 // payload-extraction half: the SSE parser must surface the embedded
 // parent link out of the issue.created payload so the dispatcher can
@@ -519,7 +504,7 @@ func TestDecodeEventReceived_IssueCreatedExtractsParentLink(t *testing.T) {
 		"issue_uid":"01UID-NEW",
 		"payload":{"links":[{"type":"parent","to_short_id":"abc4","to_issue_uid":"01UID-PARENT"}]}
 	}`)
-	got := decodeEventReceived(frame{eventType: "issue.created", data: body})
+	got := decodeEventReceived(kataclient.Event{Type: "issue.created", Data: body})
 	if got.eventType != "issue.created" {
 		t.Fatalf("eventType = %q, want issue.created", got.eventType)
 	}
@@ -580,7 +565,7 @@ func TestHandleEventReceived_DetailViewRefetchesAllTabs(t *testing.T) {
 	cmd := m.maybeRefetchOpenDetail(eventReceivedMsg{
 		projectID: 7, issueShortID: "abc4", issueUID: "01UID-OPEN",
 	})
-	assertDetailRefetchBatch(t, cmd)
+	assertDetailRefetchBatch(t, &m, cmd)
 }
 
 // TestHandleEventReceived_DetailViewMismatch_NoRefetch: an event with a
@@ -605,7 +590,7 @@ func checkCommentReplyEventRefreshesRelatedIssue(t *testing.T, relatedIssueUID s
 		relatedIssueUID: relatedIssueUID,
 	})
 	if relatedIssueUID == "target-issue" {
-		assertDetailRefetchBatch(t, cmd)
+		assertDetailRefetchBatch(t, &m, cmd)
 		return
 	}
 	if cmd != nil {
@@ -621,6 +606,7 @@ func TestCommentArrivalMakesPendingReplyTargetNavigable(t *testing.T) {
 	}{
 		{"comment", 7, `{"type":"issue.commented","project_id":7,"issue_uid":"target-issue","payload":{"comment_uid":"target-comment"}}`},
 		{"snapshot", 7, `{"type":"issue.snapshot","project_id":7,"issue_uid":"target-issue","payload":{"uid":"target-issue","comments":[{"comment_uid":"target-comment","author":"worker","body":"Finding","created_at":"2026-10-07T11:00:00Z"}]}}`},
+		{"whole copy", 7, `{"type":"issue.restated","project_id":7,"issue_uid":"target-issue","payload":{"title":"t","status":"open","comments":[{"comment_uid":"target-comment","author":"worker","body":"Finding","created_at":"2026-10-07T11:00:00Z"}]}}`},
 		{"cross-project snapshot", 8, `{"type":"issue.snapshot","project_id":8,"issue_uid":"target-issue","payload":{"uid":"target-issue","comments":[{"comment_uid":"unrelated-comment"},{"comment_uid":"target-comment","author":"worker","body":"Finding","created_at":"2026-10-07T11:00:00Z"}]}}`},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -660,20 +646,20 @@ func TestCommentArrivalMakesPendingReplyTargetNavigable(t *testing.T) {
 				}
 			})
 
-			unrelated := decodeEventReceived(frame{data: []byte(`{
+			unrelated := decodeEventReceived(kataclient.Event{Data: []byte(`{
 				"type":"issue.snapshot","project_id":8,"issue_uid":"other-issue",
 				"payload":{"uid":"other-issue","comments":[{"comment_uid":"unrelated-comment"}]}
 			}`)})
 			require.Nil(t, m.maybeRefetchOpenDetail(unrelated))
-			unrelatedComment := decodeEventReceived(frame{data: []byte(`{
+			unrelatedComment := decodeEventReceived(kataclient.Event{Data: []byte(`{
 				"type":"issue.commented","project_id":7,"issue_uid":"target-issue",
 				"payload":{"comment_uid":"unrelated-comment"}
 			}`)})
 			require.Nil(t, m.maybeRefetchOpenDetail(unrelatedComment))
-			arrival := decodeEventReceived(frame{data: []byte(tc.frame)})
+			arrival := decodeEventReceived(kataclient.Event{Data: []byte(tc.frame)})
 			cmd := m.maybeRefetchOpenDetail(arrival)
 			require.NotNil(t, cmd, "the pending target's arrival must refetch its reply's open detail")
-			for _, fetch := range cmd().(tea.BatchMsg) {
+			for _, fetch := range detailEventBatch(t, &m, cmd) {
 				m, _ = updateModel(m, fetch())
 			}
 			jump, navigable := m.detail.jumpTarget()
@@ -714,12 +700,12 @@ func TestScopedCommentArrivalMakesRedactedReplyTargetNavigable(t *testing.T) {
 		}
 	})
 
-	otherProject := decodeEventReceived(frame{data: []byte(`{
+	otherProject := decodeEventReceived(kataclient.Event{Data: []byte(`{
 		"type":"issue.commented","project_id":8,"issue_uid":"other-issue",
 		"payload":{"comment_uid":"other-comment"}
 	}`)})
 	require.Nil(t, m.maybeRefetchOpenDetail(otherProject))
-	arrival := decodeEventReceived(frame{data: []byte(`{
+	arrival := decodeEventReceived(kataclient.Event{Data: []byte(`{
 		"type":"issue.commented","project_id":7,"issue_uid":"sibling-issue",
 		"payload":{"comment_uid":"target-comment"}
 	}`)})
@@ -730,7 +716,7 @@ func TestScopedCommentArrivalMakesRedactedReplyTargetNavigable(t *testing.T) {
 
 	cmd := m.maybeRefetchOpenDetail(arrival)
 	require.NotNil(t, cmd, "a scoped detail cannot tell which arrival resolves a redacted reply")
-	for _, fetch := range cmd().(tea.BatchMsg) {
+	for _, fetch := range detailEventBatch(t, &m, cmd) {
 		m, _ = updateModel(m, fetch())
 	}
 	jump, navigable := m.detail.jumpTarget()
@@ -778,7 +764,7 @@ func TestCommentEditRefreshesDisplayedReplyAndBacklink(t *testing.T) {
 				eventType: "issue.comment_edited", projectID: 7,
 				issueUID: test.editedIssueUID, commentUID: test.commentUID,
 			})
-			assertDetailRefetchBatch(t, cmd)
+			assertDetailRefetchBatch(t, &m, cmd)
 		})
 	}
 }
@@ -807,7 +793,7 @@ func checkCommentEditRefreshesMovedReplyEndpoint(t *testing.T, commentUID string
 		}
 		return
 	}
-	assertDetailRefetchBatch(t, cmd)
+	assertDetailRefetchBatch(t, &m, cmd)
 }
 
 func TestCommentEditIgnoresUnrepresentedComment(t *testing.T) {
@@ -860,6 +846,15 @@ func TestIssueLifecycleRefreshesDisplayedCommentEndpoints(t *testing.T) {
 			}}}},
 		},
 		{
+			// A whole copy can delete or restore an issue, and it need not
+			// carry the comment the open detail refers to.
+			name:      "whole copy of a reply target's issue",
+			eventType: "issue.restated", issueUID: "restored-target-issue",
+			comments: []CommentEntry{{UID: "reply-comment", Reply: &commentref.Link{
+				UID: "target-comment", IssueUID: "restored-target-issue", Kind: "confirm",
+			}}},
+		},
+		{
 			name:      "restored reply target",
 			eventType: "issue.restored", issueUID: "restored-target-issue",
 			comments: []CommentEntry{{UID: "reply-comment", Reply: &commentref.Link{
@@ -874,7 +869,7 @@ func TestIssueLifecycleRefreshesDisplayedCommentEndpoints(t *testing.T) {
 			cmd := m.maybeRefetchOpenDetail(eventReceivedMsg{
 				eventType: test.eventType, projectID: 8, issueUID: test.issueUID,
 			})
-			assertDetailRefetchBatch(t, cmd)
+			assertDetailRefetchBatch(t, &m, cmd)
 		})
 	}
 }
@@ -935,7 +930,7 @@ func TestIssueRestoreRefreshesAfterRelationsDisappearFromProjection(t *testing.T
 			cmd := m.maybeRefetchOpenDetail(eventReceivedMsg{
 				eventType: "issue.restored", projectID: 9, issueUID: "restored-endpoint-issue",
 			})
-			assertDetailRefetchBatch(t, cmd)
+			assertDetailRefetchBatch(t, &m, cmd)
 		})
 	}
 }
@@ -951,14 +946,17 @@ func TestProjectLifecycleRefreshesDisplayedRelationEndpoints(t *testing.T) {
 	require.NotNil(t, projected[0].Reply)
 	require.Equal(t, "moved", projected[0].Reply.Status)
 	require.Equal(t, int64(9), projected[0].Reply.ProjectID)
-	m := sseDetailFixture(7, "open", "open-issue")
-	m.detail.comments = commentEntriesFromProjectedRecords(projected)
-
 	for _, eventType := range []string{"project.removed", "project.renamed"} {
+		m := sseDetailFixture(7, "open", "open-issue")
+		m.detail.comments = commentEntriesFromProjectedRecords(projected)
 		cmd := m.maybeRefetchOpenDetail(eventReceivedMsg{eventType: eventType, projectID: 9})
-		assertDetailRefetchBatch(t, cmd)
+		assertDetailRefetchBatch(t, &m, cmd)
 
-		cmd = m.maybeRefetchOpenDetail(eventReceivedMsg{eventType: eventType, projectID: 10})
+		// An idle pane schedules a refresh for any match, so a nil result
+		// here proves the unrelated project did not match.
+		idle := sseDetailFixture(7, "open", "open-issue")
+		idle.detail.comments = commentEntriesFromProjectedRecords(projected)
+		cmd = idle.maybeRefetchOpenDetail(eventReceivedMsg{eventType: eventType, projectID: 10})
 		if cmd != nil {
 			t.Fatalf("unrelated %s event must not refresh detail, got %T", eventType, cmd)
 		}
@@ -988,7 +986,7 @@ func TestProjectRestoreRefreshesRelationsAfterArchiveProjection(t *testing.T) {
 	m := sseDetailFixture(7, "open", "open-issue")
 	m.detail.comments = commentEntriesFromProjectedRecords(after)
 	cmd := m.maybeRefetchOpenDetail(eventReceivedMsg{eventType: "project.restored", projectID: 9})
-	assertDetailRefetchBatch(t, cmd)
+	assertDetailRefetchBatch(t, &m, cmd)
 }
 
 func TestIssueMoveIntoDisplayedProjectRefreshesMissingBacklink(t *testing.T) {
@@ -1003,7 +1001,7 @@ func TestIssueMoveIntoDisplayedProjectRefreshesMissingBacklink(t *testing.T) {
 	cmd := m.maybeRefetchOpenDetail(eventReceivedMsg{
 		eventType: "issue.moved", projectID: 7, issueUID: "moved-backlink-source",
 	})
-	assertDetailRefetchBatch(t, cmd)
+	assertDetailRefetchBatch(t, &m, cmd)
 }
 
 func commentEntriesFromProjectedRecords(records []commentref.Record) []CommentEntry {
@@ -1031,6 +1029,104 @@ func tuiCommentGraphRecord(uid, replyToUID, replyKind, issueUID string, projectI
 		IssueUID:  issueUID,
 		ProjectID: projectID,
 	}
+}
+
+func TestFederatedCommentIdentityRefreshesPendingReplyTarget(t *testing.T) {
+	// Cross-project issue.snapshot arrival is covered by
+	// TestCommentArrivalMakesPendingReplyTargetNavigable.
+	for _, eventType := range []string{"issue.commented", "issue.created"} {
+		t.Run(eventType, func(t *testing.T) {
+			m := sseDetailFixture(7, "source", "source-issue")
+			m.detail.comments = []CommentEntry{{UID: "reply-comment", Reply: &commentref.Link{
+				UID: "target-comment", IssueUID: "remote-target-issue", ProjectID: 8,
+				Kind: "reply", Status: "pending",
+			}}}
+			msg := federatedCommentIdentityEvent(t, eventType, "target-comment")
+
+			assertDetailRefetchBatch(t, &m, m.maybeRefetchOpenDetail(msg))
+		})
+	}
+}
+
+func TestFederatedCommentEventIncomingReplyRefreshesDisplayedTarget(t *testing.T) {
+	m := sseDetailFixture(7, "source", "source-issue")
+	m.detail.comments = []CommentEntry{{UID: "displayed-comment"}}
+	msg := federatedCommentIdentityEvent(t, "issue.commented", "incoming-comment", "displayed-comment")
+
+	assertDetailRefetchBatch(t, &m, m.maybeRefetchOpenDetail(msg))
+}
+
+func TestFederatedSnapshotIncomingReplyRefreshesDisplayedTarget(t *testing.T) {
+	tests := []struct {
+		name        string
+		eventType   string
+		replyToUID  string
+		wantRefresh bool
+	}{
+		{name: "reply to displayed comment", eventType: "issue.snapshot", replyToUID: "displayed-comment", wantRefresh: true},
+		{name: "reply to other comment", eventType: "issue.snapshot", replyToUID: "other-comment"},
+		{name: "whole copy reply to displayed comment", eventType: "issue.restated", replyToUID: "displayed-comment", wantRefresh: true},
+		// A whole copy can also delete or restore its issue, so it always
+		// refreshes an open detail, as a restore does.
+		{name: "whole copy reply to other comment", eventType: "issue.restated", replyToUID: "other-comment", wantRefresh: true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			m := sseDetailFixture(7, "source", "source-issue")
+			m.detail.comments = []CommentEntry{{UID: "displayed-comment"}}
+			msg := federatedCommentIdentityEvent(t, tt.eventType, "incoming-comment", tt.replyToUID)
+			cmd := m.maybeRefetchOpenDetail(msg)
+			if tt.wantRefresh {
+				assertDetailRefetchBatch(t, &m, cmd)
+			} else {
+				assert.Nil(t, cmd)
+			}
+		})
+	}
+}
+
+func federatedCommentIdentityEvent(t *testing.T, eventType, commentUID string, replyToUID ...string) eventReceivedMsg {
+	t.Helper()
+	replyTarget := ""
+	if len(replyToUID) > 0 {
+		replyTarget = replyToUID[0]
+	}
+	comment := struct {
+		CommentUID string `json:"comment_uid"`
+		ReplyToUID string `json:"reply_to_uid,omitempty"`
+	}{CommentUID: commentUID, ReplyToUID: replyTarget}
+	var payload any = comment
+	if eventType == "issue.snapshot" || eventType == "issue.created" || eventType == "issue.restated" {
+		payload = struct {
+			UID      string `json:"uid"`
+			Comments []struct {
+				CommentUID string `json:"comment_uid"`
+				ReplyToUID string `json:"reply_to_uid,omitempty"`
+			} `json:"comments"`
+		}{
+			UID: "remote-target-issue",
+			Comments: []struct {
+				CommentUID string `json:"comment_uid"`
+				ReplyToUID string `json:"reply_to_uid,omitempty"`
+			}{{
+				CommentUID: commentUID,
+				ReplyToUID: replyTarget,
+			}},
+		}
+	}
+	payloadJSON, err := json.Marshal(payload)
+	require.NoError(t, err)
+	eventJSON, err := json.Marshal(struct {
+		Type      string         `json:"type"`
+		ProjectID int64          `json:"project_id"`
+		IssueUID  string         `json:"issue_uid"`
+		Payload   jsontext.Value `json:"payload"`
+	}{
+		Type: eventType, ProjectID: 8, IssueUID: "remote-target-issue",
+		Payload: jsontext.Value(payloadJSON),
+	})
+	require.NoError(t, err)
+	return decodeEventReceived(kataclient.Event{Data: eventJSON})
 }
 
 // TestHandleEventReceived_CrossProjectMismatch_NoRefetch: in all-
@@ -1070,7 +1166,7 @@ func TestMaybeRefetchOpenDetail_ListView_NoRefetch(t *testing.T) {
 func TestRefetchOpenDetail_BatchShape(t *testing.T) {
 	m := sseDetailFixture(7, "abc4", "01UID-OPEN")
 
-	assertDetailRefetchBatch(t, m.refetchOpenDetail())
+	assertDetailRefetchBatch(t, &m, m.refetchOpenDetail())
 }
 
 // TestRefetchOpenDetail_NoOpInList: when the active view is the list,
@@ -1296,7 +1392,7 @@ func TestProjectsDebounceFire_DispatchesFetchWhenActive(t *testing.T) {
 	m.view = viewProjects
 	m.projectsStale = true
 	m.projectsRefetchPending = true
-	m.api = &Client{}
+	m.api = NewClient("http://daemon.example", nil)
 
 	out, cmd := m.Update(projectsDebounceFireMsg{})
 	nm := out.(Model)
@@ -1470,7 +1566,7 @@ func TestHandleResetRequired_ClearsProjectsState(t *testing.T) {
 	m.view = viewProjects
 	m.projectsStale = true
 	m.projectsRefetchPending = true
-	m.api = &Client{}
+	m.api = NewClient("http://daemon.example", nil)
 
 	out, cmd := m.Update(resetRequiredMsg{})
 	nm := out.(Model)
@@ -1486,3 +1582,19 @@ func TestHandleResetRequired_ClearsProjectsState(t *testing.T) {
 // when the next round of tests inevitably reintroduces a Sprintf call;
 // the linter complains otherwise.
 var _ = fmt.Sprintf
+
+// Existing matching tests exercise the debounce tick before the fetch batch.
+func detailEventBatch(t *testing.T, m *Model, cmd tea.Cmd) tea.BatchMsg {
+	t.Helper()
+	require.NotNil(t, cmd)
+	msg := cmd()
+	if tick, ok := msg.(detailRefreshTickMsg); ok {
+		next, work := m.handleDetailRefreshTick(tick)
+		*m = next
+		require.NotNil(t, work)
+		msg = work()
+	}
+	batch, ok := msg.(tea.BatchMsg)
+	require.True(t, ok, "expected fetch batch, got %T", msg)
+	return batch
+}

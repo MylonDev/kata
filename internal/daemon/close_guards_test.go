@@ -48,16 +48,16 @@ func TestCloseIssue_RejectsWrongCaseDryRunField(t *testing.T) {
 		}, nil)
 
 	assertAPIError(t, resp.StatusCode, body, http.StatusBadRequest, "validation")
-	issue, err := env.DB.IssueByID(context.Background(), issueID)
+	issue, err := env.DB.IssueByID(t.Context(), issueID)
 	require.NoError(t, err)
 	assert.Equal(t, "open", issue.Status)
 }
 
 func TestCloseIssue_NonLoopbackStaticTokenCannotForgeTUIBypass(t *testing.T) {
 	d := openTestDB(t)
-	project, err := d.db.CreateProject(context.Background(), "example-workspace")
+	project, err := d.db.CreateProject(t.Context(), "example-workspace")
 	require.NoError(t, err)
-	issue, _, err := d.db.CreateIssue(context.Background(), db.CreateIssueParams{
+	issue, _, err := d.db.CreateIssue(t.Context(), db.CreateIssueParams{
 		ProjectID: project.ID,
 		Title:     "close me",
 		Author:    "setup",
@@ -71,7 +71,7 @@ func TestCloseIssue_NonLoopbackStaticTokenCannotForgeTUIBypass(t *testing.T) {
 	})
 	t.Cleanup(func() { _ = server.Close() })
 
-	request := httptest.NewRequest(http.MethodPost,
+	request := httptest.NewRequestWithContext(t.Context(), http.MethodPost,
 		issuePathRef(project.ID, issue.ShortID, "actions/close"),
 		strings.NewReader(`{"actor":"agent","source":"tui","reason":"done"}`))
 	request.Header.Set("Authorization", "Bearer static-token")
@@ -85,16 +85,16 @@ func TestCloseIssue_NonLoopbackStaticTokenCannotForgeTUIBypass(t *testing.T) {
 	server.Handler().ServeHTTP(response, request)
 
 	assertAPIError(t, response.Code, response.Body.Bytes(), http.StatusBadRequest, "validation")
-	got, err := d.db.IssueByID(context.Background(), issue.ID)
+	got, err := d.db.IssueByID(t.Context(), issue.ID)
 	require.NoError(t, err)
 	assert.Equal(t, "open", got.Status)
 }
 
 func TestCloseIssue_NonLoopbackUnauthenticatedWritesCannotForgeTUIBypass(t *testing.T) {
 	d := openTestDB(t)
-	project, err := d.db.CreateProject(context.Background(), "example-workspace")
+	project, err := d.db.CreateProject(t.Context(), "example-workspace")
 	require.NoError(t, err)
-	issue, _, err := d.db.CreateIssue(context.Background(), db.CreateIssueParams{
+	issue, _, err := d.db.CreateIssue(t.Context(), db.CreateIssueParams{
 		ProjectID: project.ID,
 		Title:     "close me",
 		Author:    "setup",
@@ -110,7 +110,7 @@ func TestCloseIssue_NonLoopbackUnauthenticatedWritesCannotForgeTUIBypass(t *test
 	})
 	t.Cleanup(func() { _ = server.Close() })
 
-	request := httptest.NewRequest(http.MethodPost,
+	request := httptest.NewRequestWithContext(t.Context(), http.MethodPost,
 		issuePathRef(project.ID, issue.ShortID, "actions/close"),
 		strings.NewReader(`{"actor":"agent","source":"tui","reason":"done"}`))
 	request.Header.Set("Content-Type", "application/json")
@@ -122,16 +122,16 @@ func TestCloseIssue_NonLoopbackUnauthenticatedWritesCannotForgeTUIBypass(t *test
 	server.Handler().ServeHTTP(response, request)
 
 	assertAPIError(t, response.Code, response.Body.Bytes(), http.StatusBadRequest, "validation")
-	got, err := d.db.IssueByID(context.Background(), issue.ID)
+	got, err := d.db.IssueByID(t.Context(), issue.ID)
 	require.NoError(t, err)
 	assert.Equal(t, "open", got.Status)
 }
 
 func TestCloseIssue_LoopbackStaticTokenPreservesTUIBypass(t *testing.T) {
 	d := openTestDB(t)
-	project, err := d.db.CreateProject(context.Background(), "example-workspace")
+	project, err := d.db.CreateProject(t.Context(), "example-workspace")
 	require.NoError(t, err)
-	issue, _, err := d.db.CreateIssue(context.Background(), db.CreateIssueParams{
+	issue, _, err := d.db.CreateIssue(t.Context(), db.CreateIssueParams{
 		ProjectID: project.ID,
 		Title:     "close me",
 		Author:    "setup",
@@ -145,7 +145,7 @@ func TestCloseIssue_LoopbackStaticTokenPreservesTUIBypass(t *testing.T) {
 	})
 	t.Cleanup(func() { _ = server.Close() })
 
-	request := httptest.NewRequest(http.MethodPost,
+	request := httptest.NewRequestWithContext(t.Context(), http.MethodPost,
 		issuePathRef(project.ID, issue.ShortID, "actions/close"),
 		strings.NewReader(`{"actor":"agent","source":"tui","reason":"done"}`))
 	request.Header.Set("Authorization", "Bearer static-token")
@@ -159,16 +159,16 @@ func TestCloseIssue_LoopbackStaticTokenPreservesTUIBypass(t *testing.T) {
 	server.Handler().ServeHTTP(response, request)
 
 	assert.Equal(t, http.StatusOK, response.Code, response.Body.String())
-	got, err := d.db.IssueByID(context.Background(), issue.ID)
+	got, err := d.db.IssueByID(t.Context(), issue.ID)
 	require.NoError(t, err)
 	assert.Equal(t, "closed", got.Status)
 }
 
 func TestCloseIssue_StaticTokenBrowserSessionCannotForgeTUIBypass(t *testing.T) {
 	d := openTestDB(t)
-	project, err := d.db.CreateProject(context.Background(), "example-workspace")
+	project, err := d.db.CreateProject(t.Context(), "example-workspace")
 	require.NoError(t, err)
-	issue, _, err := d.db.CreateIssue(context.Background(), db.CreateIssueParams{
+	issue, _, err := d.db.CreateIssue(t.Context(), db.CreateIssueParams{
 		ProjectID: project.ID,
 		Title:     "close me",
 		Author:    "setup",
@@ -192,7 +192,7 @@ func TestCloseIssue_StaticTokenBrowserSessionCannotForgeTUIBypass(t *testing.T) 
 	})
 	require.NoError(t, err)
 
-	request := httptest.NewRequest(http.MethodPost,
+	request := httptest.NewRequestWithContext(t.Context(), http.MethodPost,
 		"http://127.0.0.1:27123"+issuePathRef(project.ID, issue.ShortID, "actions/close"),
 		strings.NewReader(`{"actor":"forged","source":"tui","reason":"done"}`))
 	request.Host = "127.0.0.1:27123"
@@ -210,16 +210,16 @@ func TestCloseIssue_StaticTokenBrowserSessionCannotForgeTUIBypass(t *testing.T) 
 	handler.ServeHTTP(response, request)
 
 	assertAPIError(t, response.Code, response.Body.Bytes(), http.StatusBadRequest, "validation")
-	got, err := d.db.IssueByID(context.Background(), issue.ID)
+	got, err := d.db.IssueByID(t.Context(), issue.ID)
 	require.NoError(t, err)
 	assert.Equal(t, "open", got.Status)
 }
 
 func TestCloseIssue_HostPrincipalCannotForgeTUIBypass(t *testing.T) {
 	d := openTestDB(t)
-	project, err := d.db.CreateProject(context.Background(), "example-workspace")
+	project, err := d.db.CreateProject(t.Context(), "example-workspace")
 	require.NoError(t, err)
-	issue, _, err := d.db.CreateIssue(context.Background(), db.CreateIssueParams{
+	issue, _, err := d.db.CreateIssue(t.Context(), db.CreateIssueParams{
 		ProjectID: project.ID,
 		Title:     "close me",
 		Author:    "setup",
@@ -232,7 +232,7 @@ func TestCloseIssue_HostPrincipalCannotForgeTUIBypass(t *testing.T) {
 	})
 	t.Cleanup(func() { _ = server.Close() })
 
-	request := httptest.NewRequest(http.MethodPost,
+	request := httptest.NewRequestWithContext(t.Context(), http.MethodPost,
 		issuePathRef(project.ID, issue.ShortID, "actions/close"),
 		strings.NewReader(`{"actor":"forged","source":"tui","reason":"done"}`))
 	request.Header.Set("Content-Type", "application/json")
@@ -248,16 +248,16 @@ func TestCloseIssue_HostPrincipalCannotForgeTUIBypass(t *testing.T) {
 	server.Handler().ServeHTTP(response, request)
 
 	assertAPIError(t, response.Code, response.Body.Bytes(), http.StatusBadRequest, "validation")
-	got, err := d.db.IssueByID(context.Background(), issue.ID)
+	got, err := d.db.IssueByID(t.Context(), issue.ID)
 	require.NoError(t, err)
 	assert.Equal(t, "open", got.Status)
 }
 
 func TestCloseIssue_MultiValueForwardedLoopbackCannotForgeTUIBypass(t *testing.T) {
 	d := openTestDB(t)
-	project, err := d.db.CreateProject(context.Background(), "example-workspace")
+	project, err := d.db.CreateProject(t.Context(), "example-workspace")
 	require.NoError(t, err)
-	issue, _, err := d.db.CreateIssue(context.Background(), db.CreateIssueParams{
+	issue, _, err := d.db.CreateIssue(t.Context(), db.CreateIssueParams{
 		ProjectID: project.ID,
 		Title:     "close me",
 		Author:    "setup",
@@ -271,7 +271,7 @@ func TestCloseIssue_MultiValueForwardedLoopbackCannotForgeTUIBypass(t *testing.T
 	})
 	t.Cleanup(func() { _ = server.Close() })
 
-	request := httptest.NewRequest(http.MethodPost,
+	request := httptest.NewRequestWithContext(t.Context(), http.MethodPost,
 		issuePathRef(project.ID, issue.ShortID, "actions/close"),
 		strings.NewReader(`{"actor":"agent","source":"tui","reason":"done"}`))
 	request.Header.Set("Authorization", "Bearer static-token")
@@ -286,7 +286,7 @@ func TestCloseIssue_MultiValueForwardedLoopbackCannotForgeTUIBypass(t *testing.T
 	server.Handler().ServeHTTP(response, request)
 
 	assertAPIError(t, response.Code, response.Body.Bytes(), http.StatusBadRequest, "validation")
-	got, err := d.db.IssueByID(context.Background(), issue.ID)
+	got, err := d.db.IssueByID(t.Context(), issue.ID)
 	require.NoError(t, err)
 	assert.Equal(t, "open", got.Status)
 }
@@ -295,7 +295,7 @@ func TestCloseIssue_IdentityModeDoesNotTrustBodySourceTUI(t *testing.T) {
 	env := testenv.New(t, testenv.WithAuthToken("bootstrap-token"), testenv.WithRequireTokenIdentity())
 	pid := mkProject(t, env, "github.com/test/a", "a")
 	issue := mkIssue(t, env, pid, "close me")
-	_, _, err := env.DB.CreateAPIToken(context.Background(), db.CreateAPITokenParams{
+	_, _, err := env.DB.CreateAPIToken(t.Context(), db.CreateAPITokenParams{
 		PlaintextToken: "alice-token",
 		Actor:          "alice",
 		AdminActor:     db.BootstrapActor,
@@ -308,7 +308,7 @@ func TestCloseIssue_IdentityModeDoesNotTrustBodySourceTUI(t *testing.T) {
 		map[string]string{"Authorization": "Bearer alice-token"})
 	assertAPIError(t, resp.StatusCode, bs, http.StatusBadRequest, "validation")
 
-	got, err := env.DB.IssueByID(context.Background(), issue.ID)
+	got, err := env.DB.IssueByID(t.Context(), issue.ID)
 	require.NoError(t, err)
 	assert.Equal(t, "open", got.Status)
 }
@@ -317,7 +317,7 @@ func TestCloseIssue_IdentityModeDBTokenCannotUseTUIBypassForMatchingTokenActor(t
 	env := testenv.New(t, testenv.WithAuthToken("bootstrap-token"), testenv.WithRequireTokenIdentity())
 	pid := mkProject(t, env, "github.com/test/a", "a")
 	issue := mkIssue(t, env, pid, "close me")
-	_, _, err := env.DB.CreateAPIToken(context.Background(), db.CreateAPITokenParams{
+	_, _, err := env.DB.CreateAPIToken(t.Context(), db.CreateAPITokenParams{
 		PlaintextToken: "alice-token",
 		Actor:          "alice",
 		AdminActor:     db.BootstrapActor,
@@ -330,7 +330,7 @@ func TestCloseIssue_IdentityModeDBTokenCannotUseTUIBypassForMatchingTokenActor(t
 		map[string]string{"Authorization": "Bearer alice-token"})
 	assertAPIError(t, resp.StatusCode, bs, http.StatusBadRequest, "validation")
 
-	got, err := env.DB.IssueByID(context.Background(), issue.ID)
+	got, err := env.DB.IssueByID(t.Context(), issue.ID)
 	require.NoError(t, err)
 	assert.Equal(t, "open", got.Status)
 }
@@ -413,8 +413,8 @@ func TestParentCloseCompleteness_TruncatesLongChildList(t *testing.T) {
 	parent := createIssueViaHTTP(t, env, pid, "parent with many children")
 	// Create more children than the sample limit (10) so the suffix renders.
 	const totalChildren = 12
-	for range totalChildren {
-		child := createIssueViaHTTP(t, env, pid, "child")
+	for i := range totalChildren {
+		child := createIssueViaHTTP(t, env, pid, fmt.Sprintf("child %d", i))
 		postLink(t, env, pid, child, "parent", parent)
 	}
 
@@ -571,7 +571,7 @@ func TestSiblingThrottle_CountsCrossProjectSiblings(t *testing.T) {
 	pidA := initLocalWorkspace(t, env, "hub-project")
 	pidB := mkProject(t, env, "github.com/example/spoke-project", "spoke-project")
 	parent := createIssueViaHTTP(t, env, pidA, "parent issue")
-	parentIssue, err := env.DB.IssueByID(context.Background(), parent)
+	parentIssue, err := env.DB.IssueByID(t.Context(), parent)
 	require.NoError(t, err)
 
 	spokeRefs := make([]string, 0, 3)
@@ -637,7 +637,7 @@ func TestRepeatedMessageGuard_CountsCrossProjectSiblings(t *testing.T) {
 	pidA := initLocalWorkspace(t, env, "hub-project")
 	pidB := mkProject(t, env, "github.com/example/spoke-project", "spoke-project")
 	parent := createIssueViaHTTP(t, env, pidA, "parent issue")
-	parentIssue, err := env.DB.IssueByID(context.Background(), parent)
+	parentIssue, err := env.DB.IssueByID(t.Context(), parent)
 	require.NoError(t, err)
 
 	const message = "Verified fix across the shared component and tests pass."
@@ -1172,4 +1172,126 @@ func TestThrottle_DryRunDoesNotEmitEvent(t *testing.T) {
 			"dry-run throttle must not emit close.throttled (got payload %s)",
 			string(ev.Payload))
 	}
+}
+
+type afterCloseStore struct {
+	db.Storage
+	after func(context.Context, int64) error
+}
+
+func (s *afterCloseStore) CloseIssueGuarded(ctx context.Context, p db.CloseIssueParams) (db.Issue, []db.Event, bool, error) {
+	issue, events, changed, err := s.Storage.CloseIssueGuarded(ctx, p)
+	if err == nil && changed && s.after != nil {
+		err = s.after(ctx, p.IssueID)
+	}
+	return issue, events, changed, err
+}
+
+func TestCloseParentHint_ParentAtClose(t *testing.T) {
+	var wrapped *afterCloseStore
+	env := testenv.New(t, func(cfg *daemon.ServerConfig) {
+		wrapped = &afterCloseStore{Storage: cfg.DB}
+		cfg.DB = wrapped
+	})
+	pid := initLocalWorkspace(t, env, "kata")
+	original := createIssueViaHTTP(t, env, pid, "original parent")
+	other := createIssueViaHTTP(t, env, pid, "other parent")
+	child := createIssueViaHTTP(t, env, pid, "child")
+	postLink(t, env, pid, child, "parent", original)
+	wrapped.after = func(ctx context.Context, issueID int64) error {
+		link, err := env.DB.ParentOf(ctx, issueID)
+		if err != nil {
+			return err
+		}
+		if err := env.DB.DeleteLinkByID(ctx, link.ID); err != nil {
+			return err
+		}
+		_, err = env.DB.CreateLink(ctx, db.CreateLinkParams{FromIssueID: issueID, ToIssueID: other, Type: "parent", Author: "tester"})
+		return err
+	}
+	resp, result := closeIssueWithEvidence(t, env, pid, child, "tester", "done", "Completed the requested work and verified the result.", []map[string]any{{"type": "commit", "sha": "abc1234"}})
+	require.Equal(t, http.StatusOK, resp.StatusCode, string(result))
+	assert.Contains(t, string(result), `"qualified_id":"kata#`+refForIssue(t, env, original)+`"`)
+	assert.NotContains(t, string(result), `"qualified_id":"kata#`+refForIssue(t, env, other)+`"`)
+}
+
+func TestCloseParentHint_ConcurrentStores(t *testing.T) {
+	projectAccessBackends(t, func(t *testing.T, store db.Storage) {
+		project, err := store.CreateProject(t.Context(), "example-project")
+		require.NoError(t, err)
+		parent, _, err := store.CreateIssue(t.Context(), db.CreateIssueParams{ProjectID: project.ID, Title: "Parent", Author: "tester"})
+		require.NoError(t, err)
+		var children []db.Issue
+		for _, title := range []string{"First", "Last"} {
+			child, _, err := store.CreateIssue(t.Context(), db.CreateIssueParams{ProjectID: project.ID, Title: title, Author: "tester"})
+			require.NoError(t, err)
+			_, err = store.CreateLink(t.Context(), db.CreateLinkParams{FromIssueID: child.ID, ToIssueID: parent.ID, Type: "parent", Author: "tester"})
+			require.NoError(t, err)
+			children = append(children, child)
+		}
+		type result struct {
+			events []db.Event
+			err    error
+		}
+		results := make(chan result, len(children))
+		start := make(chan struct{})
+		for _, child := range children {
+			go func() {
+				<-start
+				var events []db.Event
+				err := store.RetryTransient(t.Context(), func() error {
+					var err error
+					_, events, _, err = store.CloseIssueGuarded(t.Context(), db.CloseIssueParams{IssueID: child.ID, Reason: "done", Actor: "tester", Message: "Completed and verified the requested work."})
+					return err
+				})
+				results <- result{events, err}
+			}()
+		}
+		close(start)
+		ready := 0
+		for range children {
+			select {
+			case result := <-results:
+				require.NoError(t, result.err)
+				require.NotEmpty(t, result.events)
+				if result.events[0].ReadyParentID == parent.ID {
+					ready++
+				}
+			case <-time.After(30 * time.Second):
+				t.Fatal("concurrent closes did not finish")
+			}
+		}
+		assert.Equal(t, 1, ready)
+		for _, state := range []string{"closed", "archived", "other-project-child"} {
+			t.Run(state, func(t *testing.T) {
+				parentProject, err := store.CreateProject(t.Context(), "parent-"+state)
+				require.NoError(t, err)
+				parent, _, err := store.CreateIssue(t.Context(), db.CreateIssueParams{ProjectID: parentProject.ID, Title: "Parent", Author: "tester"})
+				require.NoError(t, err)
+				if state == "closed" {
+					_, _, _, err = store.CloseIssue(t.Context(), parent.ID, "done", "tester", "Completed the parent work and verified the result.", nil)
+					require.NoError(t, err)
+				}
+				child, _, err := store.CreateIssue(t.Context(), db.CreateIssueParams{ProjectID: project.ID, Title: "Child", Author: "tester"})
+				require.NoError(t, err)
+				_, err = store.CreateLink(t.Context(), db.CreateLinkParams{FromIssueID: child.ID, ToIssueID: parent.ID, Type: "parent", Author: "tester"})
+				require.NoError(t, err)
+				if state == "archived" {
+					_, _, err = store.RemoveProject(t.Context(), db.RemoveProjectParams{ProjectID: parentProject.ID, Actor: "tester", Force: true})
+					require.NoError(t, err)
+				}
+				if state == "other-project-child" {
+					sibling, _, err := store.CreateIssue(t.Context(), db.CreateIssueParams{ProjectID: parentProject.ID, Title: "Sibling", Author: "tester"})
+					require.NoError(t, err)
+					_, err = store.CreateLink(t.Context(), db.CreateLinkParams{FromIssueID: sibling.ID, ToIssueID: parent.ID, Type: "parent", Author: "tester"})
+					require.NoError(t, err)
+				}
+				_, events, changed, err := store.CloseIssueGuarded(t.Context(), db.CloseIssueParams{IssueID: child.ID, Reason: "done", Actor: "tester", Message: "Completed the requested work and verified the result."})
+				require.NoError(t, err)
+				require.True(t, changed)
+				require.NotEmpty(t, events)
+				assert.Zero(t, events[0].ReadyParentID)
+			})
+		}
+	})
 }

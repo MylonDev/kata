@@ -47,6 +47,7 @@ builds:
       - -X go.kenn.io/kata/internal/version.Version=v{{ .Version }}
       - -X go.kenn.io/kata/internal/version.Commit={{ .ShortCommit }}
       - -X go.kenn.io/kata/internal/version.BuildDate={{ .Date }}
+      - -X go.kenn.io/kit/telemetry/posthog.projectKey=phc_AzHd9YvuHR7M5poKzC6eW654d3SgKyBdoQPuwkWhimUf
     goos:
       - linux
       - darwin
@@ -67,7 +68,9 @@ builds:
       - -X go.kenn.io/kata/internal/version.Version=v{{ .Version }}
       - -X go.kenn.io/kata/internal/version.Commit={{ .ShortCommit }}
       - -X go.kenn.io/kata/internal/version.BuildDate={{ .Date }}
+      - -X go.kenn.io/kit/telemetry/posthog.projectKey=phc_AzHd9YvuHR7M5poKzC6eW654d3SgKyBdoQPuwkWhimUf
       - -X go.kenn.io/kata/internal/version.Distribution=homebrew
+      - -X go.kenn.io/kit/telemetry/posthog.distribution=homebrew
     goos:
       - linux
       - darwin
@@ -87,7 +90,9 @@ builds:
       - -X go.kenn.io/kata/internal/version.Version=v{{ .Version }}
       - -X go.kenn.io/kata/internal/version.Commit={{ .ShortCommit }}
       - -X go.kenn.io/kata/internal/version.BuildDate={{ .Date }}
+      - -X go.kenn.io/kit/telemetry/posthog.projectKey=phc_AzHd9YvuHR7M5poKzC6eW654d3SgKyBdoQPuwkWhimUf
       - -X go.kenn.io/kata/internal/version.Distribution=deb
+      - -X go.kenn.io/kit/telemetry/posthog.distribution=deb
     goos:
       - linux
     goarch:
@@ -106,30 +111,14 @@ builds:
       - -X go.kenn.io/kata/internal/version.Version=v{{ .Version }}
       - -X go.kenn.io/kata/internal/version.Commit={{ .ShortCommit }}
       - -X go.kenn.io/kata/internal/version.BuildDate={{ .Date }}
+      - -X go.kenn.io/kit/telemetry/posthog.projectKey=phc_AzHd9YvuHR7M5poKzC6eW654d3SgKyBdoQPuwkWhimUf
       - -X go.kenn.io/kata/internal/version.Distribution=rpm
+      - -X go.kenn.io/kit/telemetry/posthog.distribution=rpm
     goos:
       - linux
     goarch:
       - amd64
       - arm64
-
-dockers_v2:
-  - id: kata
-    ids:
-      - kata
-    dockerfile: docker/release/Dockerfile
-    images:
-      - ghcr.io/kenn-io/kata
-    tags:
-      - "{{ .Version }}"
-    platforms:
-      - linux/amd64
-      - linux/arm64
-    labels:
-      org.opencontainers.image.source: https://github.com/kenn-io/kata
-      org.opencontainers.image.version: "{{ .Version }}"
-      org.opencontainers.image.revision: "{{ .FullCommit }}"
-      org.opencontainers.image.licenses: MIT
 
 archives:
   - id: kata
@@ -190,13 +179,13 @@ nfpms:
       - rpm
     bindir: /usr/bin
 
-# `brews` is deprecated after the pinned GoReleaser v2.16.0 used by release CI.
-# Migrate this pipe when that pin is upgraded.
+# `brews` remains deprecated in the pinned GoReleaser v2.19.0.
+# Keep generating the formula candidate until the distribution migrates.
 brews:
   - name: kata
     ids:
       - kata-homebrew
-    # Pinned GoReleaser v2.16.0 skips formula generation when repository.name
+    # GoReleaser skips formula generation when repository.name
     # is absent, even with upload disabled. These fields select no credential
     # and are retained only so snapshot and release runs render the candidate.
     repository:

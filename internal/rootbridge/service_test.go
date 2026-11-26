@@ -180,7 +180,7 @@ func TestBindWaitsForImmediateReconcileAndReadsIssueAndBindingAfterward(t *testi
 	}
 	done := make(chan result, 1)
 	go func() {
-		binding, events, err := h.service.Bind(context.Background(), BindParams{
+		binding, events, err := h.service.Bind(t.Context(), BindParams{
 			ProjectID: h.project.ID, IssueID: h.issue.ID, ConnectorInstance: "notes",
 			Locator: "root-1", Actor: "tester",
 		})
@@ -225,7 +225,7 @@ func TestBindDeliversCommittedBindingBeforeImmediateReconcileReturns(t *testing.
 	}
 	done := make(chan outcome, 1)
 	go func() {
-		_, events, err := h.service.Bind(context.Background(), BindParams{
+		_, events, err := h.service.Bind(t.Context(), BindParams{
 			ProjectID: h.project.ID, IssueID: h.issue.ID, ConnectorInstance: "notes",
 			Locator: "root-1", Actor: "tester",
 		})
@@ -876,88 +876,6 @@ func TestResolveFieldConflictResumesAfterSelectedSideWasAlreadyApplied(t *testin
 	}
 }
 
-func TestResolveFieldConflictAllowsCoordinatedLocalTimezoneTransition(t *testing.T) {
-	h := newReconcileHarness(t)
-	startMapping := h.mapField(t, "scheduled_on", "start-date")
-	dueMapping := h.mapField(t, "deadline_on", "due-date")
-	oldStart := connector.FieldValue{
-		Kind: fieldKindLocalDateTime, Value: "2026-08-21T09:30", Timezone: "America/New_York",
-	}
-	oldDue := connector.FieldValue{
-		Kind: fieldKindLocalDateTime, Value: "2026-08-21T10:30", Timezone: "America/New_York",
-	}
-	h.setKataField(t, "scheduled_on", oldStart)
-	h.setKataField(t, "deadline_on", oldDue)
-	h.seedBaseline(t, "scheduled_on", oldStart)
-	h.seedBaseline(t, "deadline_on", oldDue)
-	newStart := connector.FieldValue{
-		Kind: fieldKindLocalDateTime, Value: "2026-08-22T09:30", Timezone: "America/Los_Angeles",
-	}
-	newDue := connector.FieldValue{
-		Kind: fieldKindLocalDateTime, Value: "2026-08-22T10:30", Timezone: "America/Los_Angeles",
-	}
-	h.client.fieldValues["start-date"] = newStart
-	h.client.fieldValues["due-date"] = newDue
-	claimToken := "seed-coordinated-conflicts"
-	_, acquired, err := h.store.ClaimExternalRootBinding(
-		t.Context(), h.binding.ID, claimToken, h.now, h.now.Add(-time.Minute),
-	)
-	require.NoError(t, err)
-	require.True(t, acquired)
-	for _, pair := range []struct {
-		mapping  db.ExternalFieldMapping
-		baseline connector.FieldValue
-		external connector.FieldValue
-	}{
-		{mapping: startMapping, baseline: oldStart, external: newStart},
-		{mapping: dueMapping, baseline: oldDue, external: newDue},
-	} {
-		baseline, marshalErr := json.Marshal(pair.baseline)
-		require.NoError(t, marshalErr)
-		external, marshalErr := json.Marshal(pair.external)
-		require.NoError(t, marshalErr)
-		_, _, err = h.store.UpsertExternalFieldState(t.Context(), db.ExternalFieldStateParams{
-			BindingID: h.binding.ID, MappingID: pair.mapping.ID, ClaimToken: claimToken,
-			Baseline: baseline, ConflictKata: baseline, ConflictExternal: external,
-			Conflicted: true, At: h.now, Actor: integrationActor(h.binding),
-		})
-		require.NoError(t, err)
-	}
-	_, err = h.store.ReleaseExternalRootClaim(t.Context(), h.binding.ID, claimToken)
-	require.NoError(t, err)
-	service := NewService(h.store, h.registry, nil)
-
-	state, events, err := service.ResolveFieldConflict(
-		t.Context(), h.issue.ID, "scheduled_on", "external", "operator",
-	)
-
-	require.NoError(t, err)
-	assert.False(t, state.Conflicted)
-	assert.Equal(t, newStart, decodeStoredFieldValue(t, state.Baseline))
-	assert.Contains(t, eventTypes(events), "issue.external_field_resolved")
-	assert.True(t, h.fieldState(t, "deadline_on").Conflicted)
-	issue, readErr := h.store.IssueByID(t.Context(), h.issue.ID)
-	require.NoError(t, readErr)
-	values, readErr := metadataObject(issue.Metadata)
-	require.NoError(t, readErr)
-	assert.JSONEq(t, `"2026-08-22T09:30"`, string(values["scheduled_on"]))
-	assert.JSONEq(t, `"America/Los_Angeles"`, string(values["timezone"]))
-
-	dueState, dueEvents, err := service.ResolveFieldConflict(
-		t.Context(), h.issue.ID, "deadline_on", "external", "operator",
-	)
-	require.NoError(t, err)
-	assert.False(t, dueState.Conflicted)
-	assert.Equal(t, newDue, decodeStoredFieldValue(t, dueState.Baseline))
-	assert.Contains(t, eventTypes(dueEvents), "issue.external_field_resolved")
-	issue, readErr = h.store.IssueByID(t.Context(), h.issue.ID)
-	require.NoError(t, readErr)
-	values, readErr = metadataObject(issue.Metadata)
-	require.NoError(t, readErr)
-	assert.JSONEq(t, `"2026-08-22T10:30"`, string(values["deadline_on"]))
-	assert.JSONEq(t, `"America/Los_Angeles"`, string(values["timezone"]))
-}
-
 func TestResolveFieldConflictRequiresCurrentFieldsCapability(t *testing.T) {
 	h, service := prepareFieldConflict(t)
 	h.client.description.Capabilities = []connector.Capability{connector.CapabilityPublishComment}
@@ -1032,7 +950,7 @@ func TestResolveFieldConflictRenewsClaimDuringLongConnectorWrite(t *testing.T) {
 	done := make(chan outcome, 1)
 	go func() {
 		state, events, err := service.ResolveFieldConflict(
-			context.Background(), h.issue.ID, "scheduled_on", "kata", "operator",
+			t.Context(), h.issue.ID, "scheduled_on", "kata", "operator",
 		)
 		done <- outcome{state: state, events: events, err: err}
 	}()

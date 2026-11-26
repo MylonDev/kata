@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"go.kenn.io/kata/internal/db"
+	"go.kenn.io/kata/internal/notification"
 
 	katauid "go.kenn.io/kata/internal/uid"
 )
@@ -660,9 +661,26 @@ func (d *Store) UpsertClaimCache(ctx context.Context, claim db.IssueClaim) error
 
 // ApplyClaimStatus reconciles local cache with a hub claim status response.
 func (d *Store) ApplyClaimStatus(ctx context.Context, projectID int64, issueUID string, status db.ClaimStatus) error {
+	// Release the read snapshot before acquiring a writer connection. The
+	// preparation is repeated under the writer lock so queued refreshes cannot
+	// overwrite a newer cache value committed in between.
+	changed, err := d.claimStatusNeedsWrite(ctx, projectID, issueUID, status)
+	if err != nil || !changed {
+		return err
+	}
 	return d.withImmediateClaimTx(ctx, func(conn *sql.Conn) error {
 		return d.applyClaimStatusTx(ctx, conn, projectID, issueUID, status)
 	})
+}
+
+func (d *Store) claimStatusNeedsWrite(ctx context.Context, projectID int64, issueUID string, status db.ClaimStatus) (bool, error) {
+	tx, err := d.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
+	if err != nil {
+		return false, err
+	}
+	defer func() { _ = tx.Rollback() }()
+	update, err := prepareClaimStatusTx(ctx, tx, projectID, issueUID, status)
+	return update != nil, err
 }
 
 // CheckClaimGate verifies whether a holder may mutate a federated issue.
@@ -671,26 +689,35 @@ func (d *Store) CheckClaimGate(ctx context.Context, p db.ClaimGateParams) error 
 	if err := validateClaimPrincipal(p.Principal); err != nil {
 		return err
 	}
-	return d.withImmediateClaimTx(ctx, func(conn *sql.Conn) error {
-		issue, err := resolveClaimGateIssueTx(ctx, conn, p.ProjectID, p.IssueRef)
-		if err != nil {
-			return err
-		}
-		live, err := liveClaimForIssueTx(ctx, conn, issue.UID)
-		if errors.Is(err, db.ErrNotFound) {
-			return nil
-		}
-		if err != nil {
-			return err
-		}
-		if live.ClaimKind == "timed" && live.ExpiresAt != nil && !live.ExpiresAt.After(now) {
-			return nil
-		}
-		if !sameClaimGateHolder(live, p.Principal) {
-			return db.ErrClaimDenied
+	tx, err := d.BeginTx(ctx, &sql.TxOptions{ReadOnly: !p.ApplyTransactionFence})
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+	finish := func() error {
+		if p.ApplyTransactionFence {
+			return tx.Commit()
 		}
 		return nil
-	})
+	}
+	issue, err := resolveClaimGateIssueTx(ctx, tx, p.ProjectID, p.IssueRef)
+	if err != nil {
+		return err
+	}
+	live, err := liveClaimForIssueTx(ctx, tx, issue.UID)
+	if errors.Is(err, db.ErrNotFound) {
+		return finish()
+	}
+	if err != nil {
+		return err
+	}
+	if live.ClaimKind == "timed" && live.ExpiresAt != nil && !live.ExpiresAt.After(now) {
+		return finish()
+	}
+	if !sameClaimGateHolder(live, p.Principal) {
+		return db.ErrClaimDenied
+	}
+	return finish()
 }
 
 func resolveClaimGateIssueTx(ctx context.Context, tx claimStore, projectID int64, issueRef string) (db.Issue, error) {
@@ -701,7 +728,7 @@ func resolveClaimGateIssueTx(ctx context.Context, tx claimStore, projectID int64
 	const q = `
 		SELECT i.id, i.uid, i.project_id, p.uid, i.short_id, i.title, i.body, i.status,
 		       i.closed_reason, i.owner, i.assignment_expires_on, i.priority, i.author,
-		       i.metadata, i.revision,
+		       i.metadata, i.revision, i.content_revision,
 		       i.recurrence_id, i.occurrence_key,
 		       i.created_at, i.updated_at, i.closed_at, i.deleted_at
 		  FROM issues i
@@ -713,7 +740,7 @@ func resolveClaimGateIssueTx(ctx context.Context, tx claimStore, projectID int64
 		&issue.ID, &issue.UID, &issue.ProjectID, &issue.ProjectUID, &issue.ShortID,
 		&issue.Title, &issue.Body, &issue.Status, &issue.ClosedReason, &issue.Owner,
 		&issue.AssignmentExpiresOn, &issue.Priority, &issue.Author, &issue.Metadata,
-		&issue.Revision,
+		&issue.Revision, &issue.ContentRevision,
 		&issue.RecurrenceID, &issue.OccurrenceKey, &issue.CreatedAt, &issue.UpdatedAt,
 		&issue.ClosedAt, &issue.DeletedAt)
 	if errors.Is(err, sql.ErrNoRows) {
@@ -840,59 +867,107 @@ func (d *Store) expireTimedClaimRowsTx(
 }
 
 func (d *Store) applyClaimStatusTx(ctx context.Context, tx claimStore, projectID int64, issueUID string, status db.ClaimStatus) error {
+	update, err := prepareClaimStatusTx(ctx, tx, projectID, issueUID, status)
+	if err != nil || update == nil {
+		return err
+	}
+	if update.live != nil {
+		if update.claim != nil && update.live.ClaimUID == update.claim.ClaimUID {
+			if err := updateCachedClaimInPlaceTx(ctx, tx, update.live.ID, *update.claim); err != nil {
+				return err
+			}
+			return assertSingleLiveClaimTx(ctx, tx, update.issueUID)
+		}
+		reason := "status_refresh"
+		if update.claim != nil {
+			reason = "status_refresh_replaced"
+		}
+		if err := releaseCachedClaimTx(ctx, tx, update.live.ID, reason, update.now); err != nil {
+			return err
+		}
+	}
+	if update.claim != nil {
+		if err := insertCachedClaimTx(ctx, tx, *update.claim); err != nil {
+			return err
+		}
+	}
+	return assertSingleLiveClaimTx(ctx, tx, update.issueUID)
+}
+
+type claimStatusUpdate struct {
+	issueUID string
+	now      time.Time
+	live     *db.IssueClaim
+	claim    *db.IssueClaim
+}
+
+// prepareClaimStatusTx validates a hub response against one consistent cache
+// snapshot. A nil update means no persisted claim field would change.
+func prepareClaimStatusTx(ctx context.Context, tx claimStore, projectID int64, issueUID string, status db.ClaimStatus) (*claimStatusUpdate, error) {
 	issue, _, err := resolveClaimIssueTx(ctx, tx, projectID, issueUID)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	now := claimNow(status.HubNow)
 	if status.Held && status.Claim != nil {
 		if err := validateStatusClaimIssueIdentity(issue, *status.Claim); err != nil {
-			return err
+			return nil, err
 		}
 	}
 	latestUpdatedAt, hasLatest, err := latestClaimUpdatedAtForIssueTx(ctx, tx, issue.UID)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	if hasLatest && !status.HubNow.IsZero() && status.HubNow.Before(latestUpdatedAt) {
-		return assertSingleLiveClaimTx(ctx, tx, issue.UID)
+		return nil, assertSingleLiveClaimTx(ctx, tx, issue.UID)
 	}
 	live, liveErr := liveClaimForIssueTx(ctx, tx, issue.UID)
 	if liveErr != nil && !errors.Is(liveErr, db.ErrNotFound) {
-		return liveErr
+		return nil, liveErr
 	}
 
+	update := &claimStatusUpdate{issueUID: issue.UID, now: now}
+	if liveErr == nil {
+		update.live = &live
+	}
 	if !status.Held || status.Claim == nil {
-		if liveErr == nil {
-			if err := releaseCachedClaimTx(ctx, tx, live.ID, "status_refresh", now); err != nil {
-				return err
-			}
+		if update.live == nil {
+			return nil, assertSingleLiveClaimTx(ctx, tx, issue.UID)
 		}
-		return assertSingleLiveClaimTx(ctx, tx, issue.UID)
+		return update, nil
 	}
 
 	claim, err := normalizeCachedClaim(status, issue, now)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	if liveErr == nil && live.ClaimUID == claim.ClaimUID {
-		if staleSameClaimRefresh(live, claim) {
-			return assertSingleLiveClaimTx(ctx, tx, issue.UID)
-		}
-		if err := updateCachedClaimInPlaceTx(ctx, tx, live.ID, claim); err != nil {
-			return err
-		}
-		return assertSingleLiveClaimTx(ctx, tx, issue.UID)
-	}
-	if liveErr == nil {
-		if err := releaseCachedClaimTx(ctx, tx, live.ID, "status_refresh_replaced", now); err != nil {
-			return err
+		if staleSameClaimRefresh(live, claim) || sameCachedClaim(live, claim) {
+			return nil, assertSingleLiveClaimTx(ctx, tx, issue.UID)
 		}
 	}
-	if err := insertCachedClaimTx(ctx, tx, claim); err != nil {
-		return err
-	}
-	return assertSingleLiveClaimTx(ctx, tx, issue.UID)
+	update.claim = &claim
+	return update, nil
+}
+
+// Compare the fields written by updateCachedClaimInPlaceTx, excluding local IDs
+// and release metadata. Normalization has already fixed the issue identity.
+func sameCachedClaim(live, incoming db.IssueClaim) bool {
+	sameExpiry := live.ExpiresAt == nil && incoming.ExpiresAt == nil ||
+		live.ExpiresAt != nil && incoming.ExpiresAt != nil && sameCachedClaimTime(*live.ExpiresAt, *incoming.ExpiresAt)
+	return live.Holder == incoming.Holder &&
+		live.HolderInstanceUID == incoming.HolderInstanceUID &&
+		live.ClientKind == incoming.ClientKind &&
+		live.Purpose == incoming.Purpose &&
+		live.ClaimKind == incoming.ClaimKind &&
+		sameCachedClaimTime(live.AcquiredAt, incoming.AcquiredAt) && sameExpiry &&
+		live.Revision == incoming.Revision && sameCachedClaimTime(live.UpdatedAt, incoming.UpdatedAt)
+}
+
+func sameCachedClaimTime(a, b time.Time) bool {
+	// Compare exactly what the cache writes: SQLite stores milliseconds, while
+	// hub timestamps may carry finer precision or a different time zone.
+	return a.UTC().Format(sqliteTimeFormat) == b.UTC().Format(sqliteTimeFormat)
 }
 
 func validatePendingClaimResolution(pending db.PendingClaimRequest, issue db.Issue, claim db.IssueClaim) error {
@@ -1180,33 +1255,11 @@ func federationIngestClaimAuditIssueUIDs(ev db.RemoteEvent) ([]federationIngestC
 		seen[uid] = struct{}{}
 		out = append(out, issue)
 	}
-	if claimWorkMutationRequiresClaim(ev.Type) {
-		issueUID := ""
-		if ev.IssueUID != nil {
-			issueUID = *ev.IssueUID
-		}
-		if issueUID == "" {
-			uid, err := payloadIssueUID(ev, payload)
-			if err != nil {
-				return nil, err
-			}
-			issueUID = uid
-		}
-		add(federationIngestClaimAuditIssue{UID: issueUID, RequireClaim: true})
+	if claimWorkMutationRequiresClaim(ev.Type) && !attentionOnlyMetadataEvent(ev.Type, ev.Payload) {
+		add(federationIngestClaimAuditIssue{UID: db.EventIssueUID(ev.IssueUID), RequireClaim: true})
 	}
 	if ev.Type == "issue.snapshot" {
-		issueUID := ""
-		if ev.IssueUID != nil {
-			issueUID = *ev.IssueUID
-		}
-		if issueUID == "" {
-			uid, err := payloadIssueUID(ev, payload)
-			if err != nil {
-				return nil, err
-			}
-			issueUID = uid
-		}
-		add(federationIngestClaimAuditIssue{UID: issueUID, RequireClaim: true})
+		add(federationIngestClaimAuditIssue{UID: db.EventIssueUID(ev.IssueUID), RequireClaim: true})
 	}
 	if ev.Type == "issue.created" || ev.Type == "issue.snapshot" || claimWorkMutationRequiresPeerClaim(ev.Type) {
 		refs, err := payloadReferencedIssueUIDs(ev, payload)
@@ -1290,7 +1343,7 @@ func (d *Store) annotateClaimWorkMutationTx(
 
 func claimWorkMutationRequiresClaim(eventType string) bool {
 	switch eventType {
-	case "issue.updated", "issue.assigned", "issue.unassigned", "issue.assignment_renewed",
+	case "issue.moved", "issue.updated", db.RepeatedImportEventType, "issue.assigned", "issue.unassigned", "issue.assignment_renewed",
 		"issue.assignment_expired",
 		"issue.priority_set", "issue.priority_cleared",
 		"issue.closed", "issue.reopened", "issue.soft_deleted", "issue.restored",
@@ -1300,6 +1353,13 @@ func claimWorkMutationRequiresClaim(eventType string) bool {
 	default:
 		return false
 	}
+}
+
+// attentionOnlyMetadataEvent identifies notification-slot writes, including
+// the ones a typed reply makes in its comment transaction. Comments need no
+// lease, so the attention they raise must not count as uncovered work.
+func attentionOnlyMetadataEvent(eventType string, payload jsontext.Value) bool {
+	return eventType == "issue.metadata_updated" && notification.AttentionOnlyDiff(payload)
 }
 
 func claimWorkMutationRequiresPeerClaim(eventType string) bool {
@@ -1583,7 +1643,7 @@ func (d *Store) UnresolvedClaimViolationsForProject(
 }
 
 const claimViolationSelect = `
-	SELECT e.id, e.uid, COALESCE(e.issue_uid, json_extract(e.payload, '$.issue_uid'), ''),
+	SELECT e.id, e.uid, COALESCE(e.issue_uid, ''),
 	       COALESCE(i.short_id, ''),
 	       COALESCE(json_extract(e.payload, '$.offending_event_uid'),
 	                json_extract(e.payload, '$.event_uid'), ''),
@@ -1692,7 +1752,7 @@ func resolveClaimIssueTx(ctx context.Context, tx claimStore, projectID int64, is
 	const q = `
 		SELECT i.id, i.uid, i.project_id, p.uid, i.short_id, i.title, i.body, i.status,
 		       i.closed_reason, i.owner, i.assignment_expires_on, i.priority, i.author,
-		       i.metadata, i.revision,
+		       i.metadata, i.revision, i.content_revision,
 		       i.recurrence_id, i.occurrence_key,
 		       i.created_at, i.updated_at, i.closed_at, i.deleted_at, p.name
 		  FROM issues i
@@ -1705,7 +1765,7 @@ func resolveClaimIssueTx(ctx context.Context, tx claimStore, projectID int64, is
 		&issue.ID, &issue.UID, &issue.ProjectID, &issue.ProjectUID, &issue.ShortID,
 		&issue.Title, &issue.Body, &issue.Status, &issue.ClosedReason, &issue.Owner,
 		&issue.AssignmentExpiresOn, &issue.Priority, &issue.Author, &issue.Metadata,
-		&issue.Revision,
+		&issue.Revision, &issue.ContentRevision,
 		&issue.RecurrenceID, &issue.OccurrenceKey, &issue.CreatedAt, &issue.UpdatedAt,
 		&issue.ClosedAt, &issue.DeletedAt, &projectName)
 	if errors.Is(err, sql.ErrNoRows) {

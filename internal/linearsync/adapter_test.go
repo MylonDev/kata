@@ -41,6 +41,9 @@ func (s *adapterSource) Issues(ctx context.Context, _ Config) ([]Issue, error) {
 	}
 	return s.items, ctx.Err()
 }
+func (s *adapterSource) Comments(ctx context.Context, _ Config, _ []string) ([]Comment, error) {
+	return nil, ctx.Err()
+}
 func (s *adapterSource) ReadStatus(_ context.Context, _ Config, id string) (issuesync.StatusObservation, error) {
 	s.statusReads++
 	if s.statusErr != nil {
@@ -98,38 +101,38 @@ func newSource() *adapterSource {
 func adapterStore(t *testing.T) *sqlitestore.Store {
 	t.Helper()
 	t.Setenv("KATA_HOME", t.TempDir())
-	s, err := sqlitestore.Open(context.Background(), filepath.Join(t.TempDir(), "test.db"))
+	s, err := sqlitestore.Open(t.Context(), filepath.Join(t.TempDir(), "test.db"))
 	require.NoError(t, err)
 	t.Cleanup(func() { require.NoError(t, s.Close()) })
 	return s
 }
 func adapterBinding(t *testing.T, s db.Storage, c Config) db.IssueSyncBinding {
 	t.Helper()
-	p, err := s.CreateProject(context.Background(), "example-project")
+	p, err := s.CreateProject(t.Context(), "example-project")
 	require.NoError(t, err)
 	raw, err := EncodeConfig(c)
 	require.NoError(t, err)
-	b, err := s.UpsertIssueSyncBinding(context.Background(), db.UpsertIssueSyncBindingParams{ProjectID: p.ID, Provider: "linear", SourceKey: c.SourceKey(), RemoteID: c.RemoteID(), DisplayName: "Example team", Config: raw, IntervalSeconds: 300})
+	b, err := s.UpsertIssueSyncBinding(t.Context(), db.UpsertIssueSyncBindingParams{ProjectID: p.ID, Provider: "linear", SourceKey: c.SourceKey(), RemoteID: c.RemoteID(), DisplayName: "Example team", Config: raw, IntervalSeconds: 300})
 	require.NoError(t, err)
 	return b
 }
 func mappedIssue(t *testing.T, s db.Storage, b db.IssueSyncBinding, id string) db.Issue {
 	t.Helper()
-	m, err := s.ImportMappingBySource(context.Background(), b.ProjectID, b.SourceKey, "issue", "issue:"+id)
+	m, err := s.ImportMappingBySource(t.Context(), b.ProjectID, b.SourceKey, "issue", "issue:"+id)
 	require.NoError(t, err)
-	i, err := s.IssueByID(context.Background(), *m.IssueID)
+	i, err := s.IssueByID(t.Context(), *m.IssueID)
 	require.NoError(t, err)
 	return i
 }
 func pendingCount(t *testing.T, s *sqlitestore.Store, b db.IssueSyncBinding) int {
 	t.Helper()
 	var count int
-	require.NoError(t, s.QueryRowContext(context.Background(), `SELECT count(*) FROM import_mappings WHERE source=$1 AND pending_event_uid IS NOT NULL`, b.SourceKey).Scan(&count))
+	require.NoError(t, s.QueryRowContext(t.Context(), `SELECT count(*) FROM import_mappings WHERE source=$1 AND pending_event_uid IS NOT NULL`, b.SourceKey).Scan(&count))
 	return count
 }
 
 func TestRunnerReplayLatestIntentAndContentFailure(t *testing.T) {
-	ctx := context.Background()
+	ctx := t.Context()
 	store := adapterStore(t)
 	b := adapterBinding(t, store, statusConfig())
 	source := newSource()
@@ -169,7 +172,7 @@ func TestRunnerReplayLatestIntentAndContentFailure(t *testing.T) {
 	require.Equal(t, 2, source.writes)
 }
 func TestRunnerRestartBeyondStatusPageAndBlockedMapping(t *testing.T) {
-	ctx := context.Background()
+	ctx := t.Context()
 	store := adapterStore(t)
 	b := adapterBinding(t, store, statusConfig())
 	source := newSource()
@@ -204,7 +207,7 @@ func TestRunnerRestartBeyondStatusPageAndBlockedMapping(t *testing.T) {
 
 // Contract: a fixture API can prove import and binary writeback without live credentials.
 func TestClientRunnerImportAndStateOnlyWriteback(t *testing.T) {
-	ctx := context.Background()
+	ctx := t.Context()
 	store := adapterStore(t)
 	b := adapterBinding(t, store, statusConfig())
 	current := stateID
@@ -228,7 +231,7 @@ func TestClientRunnerImportAndStateOnlyWriteback(t *testing.T) {
 		require.NoError(t, err)
 		r.Body = io.NopCloser(bytes.NewReader(raw))
 		if bytes.Contains(raw, []byte("KataLinearIssues")) {
-			return dataResponse(map[string]any{"issues": map[string]any{"nodes": []any{issue()}, "pageInfo": map[string]any{"hasNextPage": false}}}), nil
+			return dataResponse(map[string]any{"team": map[string]any{"issues": map[string]any{"nodes": []any{issue()}, "pageInfo": map[string]any{"hasNextPage": false}}}}), nil
 		}
 		return statusAPI(r)
 	})
@@ -255,11 +258,49 @@ func TestClientRunnerImportAndStateOnlyWriteback(t *testing.T) {
 	require.Zero(t, pendingCount(t, store, b))
 }
 
+func TestClientRunnerImportsIssueComments(t *testing.T) {
+	ctx := t.Context()
+	store := adapterStore(t)
+	b := adapterBinding(t, store, testConfig())
+	const commenterID = "66666666-6666-4666-8666-666666666666"
+	statusAPI := statusTransport(t, nil, wireIssue)
+	client := mockClient(t, func(r *http.Request) (*http.Response, error) {
+		raw, err := io.ReadAll(r.Body)
+		require.NoError(t, err)
+		r.Body = io.NopCloser(bytes.NewReader(raw))
+		switch {
+		case bytes.Contains(raw, []byte("KataLinearIssues")):
+			return dataResponse(map[string]any{"team": map[string]any{"issues": map[string]any{"nodes": []any{wireIssue()}, "pageInfo": map[string]any{"hasNextPage": false}}}}), nil
+		case bytes.Contains(raw, []byte("KataLinearComments")):
+			_, v := requestBody(t, r)
+			require.Equal(t, map[string]any{"issue": map[string]any{"id": map[string]any{"in": []any{issueID}}}}, v["filter"],
+				"comments are read only for the imported issues")
+			return dataResponse(map[string]any{"comments": map[string]any{"nodes": []any{
+				map[string]any{"id": "77777777-7777-4777-8777-777777777777", "body": "Confirmed the renewal date.", "createdAt": "2026-01-03T04:05:06.789Z", "user": map[string]any{"id": commenterID}, "issue": map[string]any{"id": issueID}},
+				map[string]any{"id": "88888888-8888-4888-8888-888888888888", "body": "Posted by an integration.", "createdAt": "2026-01-04T00:00:00Z", "user": nil, "issue": map[string]any{"id": issueID}},
+			}, "pageInfo": map[string]any{"hasNextPage": false}}}), nil
+		}
+		return statusAPI(r)
+	})
+	for range 2 {
+		_, err := NewRunner(RunnerConfig{Store: store, Fetcher: client}).RunOnce(ctx, b.ID)
+		require.NoError(t, err)
+	}
+	comments, err := store.CommentsByIssue(ctx, mappedIssue(t, store, b, issueID).ID)
+	require.NoError(t, err)
+	require.Len(t, comments, 2, "a repeated run updates the same comments")
+	require.Equal(t, "linear:"+commenterID, comments[0].Author)
+	require.Equal(t, "Confirmed the renewal date.", comments[0].Body)
+	require.Equal(t, time.Date(2026, 1, 3, 4, 5, 6, 789_000_000, time.UTC), comments[0].CreatedAt.UTC())
+	require.Equal(t, "linear-unknown", comments[1].Author)
+	require.Equal(t, "Posted by an integration.", comments[1].Body)
+}
+
 // Two-way binary observations preserve closure metadata; newer one-way content owns it.
 func TestRunnerClosureMetadataFollowsMode(t *testing.T) {
 	for _, mode := range []string{"one-way", "two-way"} {
 		t.Run(mode, func(t *testing.T) {
-			ctx := context.Background()
+			ctx := t.Context()
 			store := adapterStore(t)
 			c := testConfig()
 			c.StatusSync = mode
@@ -291,7 +332,7 @@ func TestRunnerClosureMetadataFollowsMode(t *testing.T) {
 // Two-way sweeps reuse the previous content read, so each mapped issue does not
 // cost its own request against the shared Linear quota.
 func TestStatusSweepReusesPreviousContentRead(t *testing.T) {
-	ctx := context.Background()
+	ctx := t.Context()
 	store := adapterStore(t)
 	b := adapterBinding(t, store, statusConfig())
 	source := newSource()

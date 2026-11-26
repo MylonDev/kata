@@ -204,7 +204,7 @@ func TestFederationView_HelpAndFooterIncludeFederationBinding(t *testing.T) {
 }
 
 func TestFederationBrowse_BKeyListsCatalogHubProjectsWithoutSwitchingActiveDaemon(t *testing.T) {
-	spokeAPI := &Client{}
+	spokeAPI := NewClient("http://daemon.example", nil)
 	spokeTarget := daemonTargetWithResolvedAuth("spoke", "https://spoke.example", "spoke-auth", false)
 	hubTarget := daemonTargetWithResolvedAuth("catalog-hub", "https://hub.example", "hub-auth", false)
 	hub := &recordingFederationHubAdmin{
@@ -267,7 +267,7 @@ func TestFederationBrowse_ReadOnlyDoesNotCreateEnrollment(t *testing.T) {
 		return hub, target, nil
 	})
 	m := setupFederationView()
-	m.api = &Client{}
+	m.api = NewClient("http://daemon.example", nil)
 	m.activeDaemon = daemonTargetWithResolvedAuth("spoke", "https://spoke.example", "spoke-auth", false)
 	m.daemonTargets = []daemonTarget{m.activeDaemon, hubTarget}
 	m.federation.hubCursor = 1
@@ -852,7 +852,7 @@ func TestFederationEnroll_MissingSpokeInstanceBlocksBeforeHubMutation(t *testing
 	})
 
 	result, err := runFederationEnrollment(
-		context.Background(),
+		t.Context(),
 		m.federation.draft,
 		"",
 		m.activeDaemon,
@@ -2003,6 +2003,7 @@ func TestFederationAdoptEnterOpensTypedConfirmation(t *testing.T) {
 	rendered := stripANSI(renderFederation(out))
 	assert.Contains(t, rendered, "INTO hub project")
 	assert.Contains(t, rendered, "spoke-project")
+	assert.Contains(t, rendered, "its local event history will be replaced by a record of its current state")
 
 	out = typeFederationKeys(out, "wrong-name")
 	out, cmd = out.routeFederationViewKey(tea.KeyPressMsg{Code: tea.KeyEnter})
@@ -2177,8 +2178,9 @@ func TestFetchProjectsCarriesUIDs(t *testing.T) {
 }
 func daemonTargetWithResolvedAuth(name, baseURL, token string, allowInsecure bool) daemonTarget {
 	return daemonTarget{
-		Name: name,
-		URL:  baseURL,
+		Name:  name,
+		Token: token,
+		URL:   baseURL,
 		resolved: clientpkg.ResolvedDaemon{
 			Source: clientpkg.DaemonSourceInjected, Name: name, BaseURL: baseURL,
 			Token: token, AllowInsecure: allowInsecure,

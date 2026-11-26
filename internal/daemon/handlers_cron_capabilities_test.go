@@ -2,6 +2,7 @@ package daemon_test
 
 import (
 	"context"
+	"encoding/json/v2"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -22,7 +23,11 @@ func TestCronCapabilitiesEmptyProjectReadOnly(t *testing.T) {
 	response, raw := envDoRaw(t, env, http.MethodGet, fmt.Sprintf("/api/v1/projects/%d/cron/capabilities", project.ID), nil, nil)
 	require.Equalf(t, 200, response.StatusCode, "%s", raw)
 	require.Equal(t, db.SupportedEventFeatures, response.Header.Get(db.EventFeaturesHeader))
-	require.Contains(t, string(raw), db.RecurringCronEventFeature)
+	var body struct {
+		EventFeatures []string `json:"event_features"`
+	}
+	require.NoError(t, json.Unmarshal(raw, &body))
+	require.Equal(t, []string{"cron_v1"}, body.EventFeatures)
 	require.Contains(t, string(raw), project.UID)
 	after, err := env.DB.UIEventCursor(t.Context())
 	require.NoError(t, err)
@@ -54,7 +59,7 @@ func TestCronCapabilitiesProjectScopedHostRead(t *testing.T) {
 		id   int64
 		want int
 	}{{project.ID, 200}, {other.ID, 404}} {
-		request := httptest.NewRequest(http.MethodGet, fmt.Sprintf("/api/v1/projects/%d/cron/capabilities", tc.id), nil)
+		request := httptest.NewRequestWithContext(t.Context(), http.MethodGet, fmt.Sprintf("/api/v1/projects/%d/cron/capabilities", tc.id), nil)
 		request = request.WithContext(daemon.WithPrincipal(request.Context(), daemon.Principal{Kind: daemon.PrincipalHost, Subject: "reader", Actor: "reader"}))
 		recorder := httptest.NewRecorder()
 		server.Handler().ServeHTTP(recorder, request)

@@ -7,6 +7,9 @@ import type {
   AckRelayDeliveriesPathParameters,
   AcquireIssueLeasePathParameters,
   ActionRequestBody,
+  AddAttachmentParams,
+  AddAttachmentPathParameters,
+  AddAttachmentResponseBody,
   AddLabelPathParameters,
   AddLabelRequestBody,
   AddLabelResponseBody,
@@ -15,6 +18,7 @@ import type {
   ArchiveCronWorkflowPathParameters,
   AssignIssuePathParameters,
   AssignRequestBody,
+  AttachmentContentPathParameters,
   AuditClosesParams,
   AuditClosesResponseBody,
   BindExternalRootPathParameters,
@@ -27,6 +31,7 @@ import type {
   ClaimRequestBody,
   ClaimResponseBody,
   ClaimStatusBody,
+  ClearFederationSpokeNamePathParameters,
   CloseActionRequestBody,
   CloseIssuePathParameters,
   CommentRequestBody,
@@ -81,6 +86,9 @@ import type {
   DisconnectRelayEnrollmentPathParameters,
   DisconnectRelayRequestBody,
   DisconnectRelayResponseBody,
+  DocbankDescriptor,
+  DocbankProbe,
+  DocbankServiceCapabilities,
   DoctorResponseBody,
   EditCommentPathParameters,
   EditCommentRequestBody,
@@ -96,6 +104,10 @@ import type {
   ExternalRootActionRequestBody,
   ExternalRootBridgeOut,
   ExternalRootRunOut,
+  FederatedDocbankCapabilitiesParams,
+  FederatedDocbankCapabilitiesPathParameters,
+  FederatedDocbankContentParams,
+  FederatedDocbankContentPathParameters,
   FederationBridgeBody,
   FederationBridgeDisconnectResult,
   FederationBridgeStatusBody,
@@ -104,7 +116,11 @@ import type {
   FederationIngestEventsRequestBody,
   FederationQuarantineSummary,
   FederationRootKeyRepinResult,
+  FederationSearchResponseBody,
+  FederationSpokeNameOut,
   FederationStatusBody,
+  FederationWatchEventsBody,
+  FederationWatchEventsRequestBody,
   ForceReleaseIssueLeasePathParameters,
   GetConnectorStatusPathParameters,
   GetCronCapabilitiesPathParameters,
@@ -118,7 +134,9 @@ import type {
   GetIssueMetadataResponseBody,
   GetIssueSyncStatusPathParameters,
   GetProjectAccessPathParameters,
+  GetProjectFederationParams,
   GetProjectFederationPathParameters,
+  GetProjectFederationStatusParams,
   GetProjectFederationStatusPathParameters,
   GetRelayResetPathParameters,
   HealthResponseBody,
@@ -137,6 +155,10 @@ import type {
   LeaveFederationReplicaPathParameters,
   LeaveFederationReplicaRequestBody,
   LeaveFederationReplicaResultBody,
+  LinkAttachmentInput,
+  LinkAttachmentPathParameters,
+  LinkFederatedDocbankParams,
+  LinkFederatedDocbankPathParameters,
   ListAllIssuesParams,
   ListAllIssuesResponseBody,
   ListConnectorFieldsPathParameters,
@@ -159,6 +181,13 @@ import type {
   ListRecurrencesResponseBody,
   ListTeamsResponseBody,
   ListTokensResponseBody,
+  LocalEmbeddingsStatus,
+  MCPEventsListResponseBody,
+  MCPEventsSubscribeBody,
+  MCPEventsSubscribeResponseBody,
+  MCPEventsSubscriptionsResponseBody,
+  MCPEventsUnsubscribeBody,
+  MCPEventsUnsubscribeResponseBody,
   MapConnectorFieldPathParameters,
   MapConnectorFieldRequestBody,
   MergeProjectPathParameters,
@@ -168,6 +197,9 @@ import type {
   MoveIssueRequestBody,
   MoveIssueResponseBody,
   MutationResponseBody,
+  NotifyIssuePathParameters,
+  NotifyIssueRequestBody,
+  NotifyIssueResponseBody,
   ObserveCronRunBody,
   ObserveCronRunPathParameters,
   ObserveCronRunResponseBody,
@@ -204,6 +236,7 @@ import type {
   ReachableGraphResponseBody,
   ReachableIssueGraphParams,
   ReachableIssueGraphPathParameters,
+  ReadProjectByNameParams,
   ReadUILaunchTargetParams,
   ReadUIReferencesParams,
   ReadUISnapshotParams,
@@ -266,9 +299,13 @@ import type {
   RunIssueSyncOncePathParameters,
   RunIssueSyncOnceRequestBody,
   RunIssueSyncOnceResponseBody,
+  SearchFederationProjectParams,
+  SearchFederationProjectPathParameters,
   SearchIssuesParams,
   SearchIssuesPathParameters,
   SearchResponseBody,
+  SetFederationSpokeNamePathParameters,
+  SetFederationSpokeNameRequestBody,
   SetIssuePriorityPathParameters,
   SetProjectAccessPathParameters,
   SetProjectAccessRequestBody,
@@ -298,6 +335,13 @@ import type {
   UnbindExternalRootParams,
   UnbindExternalRootPathParameters,
   UnmapConnectorFieldPathParameters,
+  UpdateLabelsPathParameters,
+  UpdateLabelsRequestBody,
+  UpdateLabelsResponseBody,
+  UploadFederatedDocbankParams,
+  UploadFederatedDocbankPathParameters,
+  WatchFederationProjectEventsParams,
+  WatchFederationProjectEventsPathParameters,
 } from '../models'
 
 import { orvalFetch } from '../../client.ts'
@@ -684,6 +728,55 @@ export const digestGlobal = async (
   })
 }
 
+export type probeDocbankResponse200 = {
+  data: DocbankProbe
+  status: 200
+}
+
+export type probeDocbankResponse404 = {
+  data: ErrorEnvelope
+  status: 404
+}
+
+export type probeDocbankResponse500 = {
+  data: ErrorEnvelope
+  status: 500
+}
+
+export type probeDocbankResponse503 = {
+  data: ErrorEnvelope
+  status: 503
+}
+
+export type probeDocbankResponseSuccess = probeDocbankResponse200 & {
+  headers: Headers
+}
+export type probeDocbankResponseError = (
+  | probeDocbankResponse404
+  | probeDocbankResponse500
+  | probeDocbankResponse503
+) & {
+  headers: Headers
+}
+
+export type probeDocbankResponse = probeDocbankResponseSuccess | probeDocbankResponseError
+
+export const getProbeDocbankUrl = () => {
+  return `/api/v1/docbank/probe`
+}
+
+/**
+ * @summary Check that the daemon reaches Docbank and Docbank accepts its key
+ */
+export const probeDocbank = async (
+  options?: Parameters<typeof orvalFetch>[1],
+): Promise<probeDocbankResponse> => {
+  return orvalFetch<probeDocbankResponse>(getProbeDocbankUrl(), {
+    ...options,
+    method: 'GET',
+  })
+}
+
 export type doctorResponse200 = {
   data: DoctorResponseBody
   status: 200
@@ -713,6 +806,156 @@ export const doctor = async (
   return orvalFetch<doctorResponse>(getDoctorUrl(), {
     ...options,
     method: 'GET',
+  })
+}
+
+export type getLocalEmbeddingsResponse200 = {
+  data: LocalEmbeddingsStatus
+  status: 200
+}
+
+export type getLocalEmbeddingsResponse404 = {
+  data: ErrorEnvelope
+  status: 404
+}
+
+export type getLocalEmbeddingsResponse500 = {
+  data: ErrorEnvelope
+  status: 500
+}
+
+export type getLocalEmbeddingsResponseSuccess = getLocalEmbeddingsResponse200 & {
+  headers: Headers
+}
+export type getLocalEmbeddingsResponseError = (
+  | getLocalEmbeddingsResponse404
+  | getLocalEmbeddingsResponse500
+) & {
+  headers: Headers
+}
+
+export type getLocalEmbeddingsResponse =
+  | getLocalEmbeddingsResponseSuccess
+  | getLocalEmbeddingsResponseError
+
+export const getGetLocalEmbeddingsUrl = () => {
+  return `/api/v1/embeddings/local`
+}
+
+export const getLocalEmbeddings = async (
+  options?: Parameters<typeof orvalFetch>[1],
+): Promise<getLocalEmbeddingsResponse> => {
+  return orvalFetch<getLocalEmbeddingsResponse>(getGetLocalEmbeddingsUrl(), {
+    ...options,
+    method: 'GET',
+  })
+}
+
+export type turnOnLocalEmbeddingsResponse202 = {
+  data: LocalEmbeddingsStatus
+  status: 202
+}
+
+export type turnOnLocalEmbeddingsResponse403 = {
+  data: ErrorEnvelope
+  status: 403
+}
+
+export type turnOnLocalEmbeddingsResponse404 = {
+  data: ErrorEnvelope
+  status: 404
+}
+
+export type turnOnLocalEmbeddingsResponse409 = {
+  data: ErrorEnvelope
+  status: 409
+}
+
+export type turnOnLocalEmbeddingsResponse500 = {
+  data: ErrorEnvelope
+  status: 500
+}
+
+export type turnOnLocalEmbeddingsResponseSuccess = turnOnLocalEmbeddingsResponse202 & {
+  headers: Headers
+}
+export type turnOnLocalEmbeddingsResponseError = (
+  | turnOnLocalEmbeddingsResponse403
+  | turnOnLocalEmbeddingsResponse404
+  | turnOnLocalEmbeddingsResponse409
+  | turnOnLocalEmbeddingsResponse500
+) & {
+  headers: Headers
+}
+
+export type turnOnLocalEmbeddingsResponse =
+  | turnOnLocalEmbeddingsResponseSuccess
+  | turnOnLocalEmbeddingsResponseError
+
+export const getTurnOnLocalEmbeddingsUrl = () => {
+  return `/api/v1/embeddings/local`
+}
+
+export const turnOnLocalEmbeddings = async (
+  options?: Parameters<typeof orvalFetch>[1],
+): Promise<turnOnLocalEmbeddingsResponse> => {
+  return orvalFetch<turnOnLocalEmbeddingsResponse>(getTurnOnLocalEmbeddingsUrl(), {
+    ...options,
+    method: 'POST',
+  })
+}
+
+export type restartLocalEmbeddingsResponse202 = {
+  data: void
+  status: 202
+}
+
+export type restartLocalEmbeddingsResponse403 = {
+  data: ErrorEnvelope
+  status: 403
+}
+
+export type restartLocalEmbeddingsResponse404 = {
+  data: ErrorEnvelope
+  status: 404
+}
+
+export type restartLocalEmbeddingsResponse409 = {
+  data: ErrorEnvelope
+  status: 409
+}
+
+export type restartLocalEmbeddingsResponse500 = {
+  data: ErrorEnvelope
+  status: 500
+}
+
+export type restartLocalEmbeddingsResponseSuccess = restartLocalEmbeddingsResponse202 & {
+  headers: Headers
+}
+export type restartLocalEmbeddingsResponseError = (
+  | restartLocalEmbeddingsResponse403
+  | restartLocalEmbeddingsResponse404
+  | restartLocalEmbeddingsResponse409
+  | restartLocalEmbeddingsResponse500
+) & {
+  headers: Headers
+}
+
+export type restartLocalEmbeddingsResponse =
+  | restartLocalEmbeddingsResponseSuccess
+  | restartLocalEmbeddingsResponseError
+
+export const getRestartLocalEmbeddingsUrl = () => {
+  return `/api/v1/embeddings/local/restart`
+}
+
+export const restartLocalEmbeddings = async (
+  options?: Parameters<typeof orvalFetch>[1],
+): Promise<restartLocalEmbeddingsResponse> => {
+  return orvalFetch<restartLocalEmbeddingsResponse>(getRestartLocalEmbeddingsUrl(), {
+    ...options,
+    method: 'POST',
   })
 }
 
@@ -964,7 +1207,7 @@ export const getCreateFederationEnrollmentUrl = () => {
 }
 
 /**
- * Creates a hub-side transport grant. Database account tokens must include relay configuration so the grant remains bound to the account credential; legacy grants require daemon-owner authorization. When the request includes a caller-supplied token, an exact retry returns the same active enrollment; reusing that token for different attributes or after revocation returns 409.
+ * Creates a hub-side transport grant. When signing is required, the join command uses the configured external URL and ignores hub_url. Database account tokens must include relay configuration so the grant remains bound to the account credential; legacy grants require daemon-owner authorization. In identity mode, bootstrap credentials require actor to name an existing hub account with an unscoped API token, including expired or revoked tokens. The actor must be able to see a project-scoped grant's project. Direct grants remain valid after account tokens expire or are revoked. When the request includes a caller-supplied token, an exact retry returns the same active enrollment; reusing that token for different attributes or after enrollment revocation returns 409.
  * @summary Create a federation enrollment
  */
 export const createFederationEnrollment = async (
@@ -1013,7 +1256,7 @@ export const getRotateFederationEnrollmentUrl = () => {
 }
 
 /**
- * Transactionally revokes active project-scoped grants for the spoke and installs the caller-supplied replacement token. Database account tokens cannot rotate legacy grants; use relay enrollment credentials so issuer expiry and revocation remain enforced. After canonical capability normalization and token-authenticated actor resolution, an exact replay with the same replacement token, spoke instance, project, canonical capabilities, resolved actor, and adoption policy returns the same active enrollment. An attribute mismatch or revoked replacement enrollment returns 409 with code federation_enrollment_token_conflict.
+ * Transactionally revokes active project-scoped grants for the spoke and installs the caller-supplied replacement token. Database account tokens cannot rotate legacy grants; use relay enrollment credentials so issuer expiry and revocation remain enforced. In identity mode, bootstrap credentials require actor to name an existing hub account with an unscoped API token, including expired or revoked tokens. The actor must be able to see a project-scoped grant's project. Direct grants remain valid after account tokens expire or are revoked. After canonical capability normalization and actor resolution, an exact replay with the same replacement token, spoke instance, project, canonical capabilities, resolved actor, and adoption policy returns the same active enrollment. An attribute mismatch or revoked replacement enrollment returns 409 with code federation_enrollment_token_conflict.
  * @summary Rotate a federation enrollment
  */
 export const rotateFederationEnrollment = async (
@@ -1034,6 +1277,103 @@ export const rotateFederationEnrollment = async (
     headers: { 'Content-Type': 'application/json', ...getHeaders(options?.headers) },
     body: JSON.stringify(rotateFederationEnrollmentRequestBody),
   })
+}
+
+export type clearFederationSpokeNameResponse200 = {
+  data: FederationSpokeNameOut
+  status: 200
+}
+
+export type clearFederationSpokeNameResponseDefault = {
+  data: ErrorEnvelope
+  status: Exclude<HTTPStatusCodes, 200>
+}
+
+export type clearFederationSpokeNameResponseSuccess = clearFederationSpokeNameResponse200 & {
+  headers: Headers
+}
+export type clearFederationSpokeNameResponseError = clearFederationSpokeNameResponseDefault & {
+  headers: Headers
+}
+
+export type clearFederationSpokeNameResponse =
+  | clearFederationSpokeNameResponseSuccess
+  | clearFederationSpokeNameResponseError
+
+export const getClearFederationSpokeNameUrl = ({
+  spokeInstanceUid,
+}: ClearFederationSpokeNamePathParameters) => {
+  return `/api/v1/federation/enrollments/spokes/${encodeURIComponent(String(spokeInstanceUid))}/name`
+}
+
+/**
+ * @summary Clear an enrolled spoke's hub-local name
+ */
+export const clearFederationSpokeName = async (
+  { spokeInstanceUid }: ClearFederationSpokeNamePathParameters,
+  options?: Parameters<typeof orvalFetch>[1],
+): Promise<clearFederationSpokeNameResponse> => {
+  return orvalFetch<clearFederationSpokeNameResponse>(
+    getClearFederationSpokeNameUrl({ spokeInstanceUid }),
+    {
+      ...options,
+      method: 'DELETE',
+    },
+  )
+}
+
+export type setFederationSpokeNameResponse200 = {
+  data: FederationSpokeNameOut
+  status: 200
+}
+
+export type setFederationSpokeNameResponseDefault = {
+  data: ErrorEnvelope
+  status: Exclude<HTTPStatusCodes, 200>
+}
+
+export type setFederationSpokeNameResponseSuccess = setFederationSpokeNameResponse200 & {
+  headers: Headers
+}
+export type setFederationSpokeNameResponseError = setFederationSpokeNameResponseDefault & {
+  headers: Headers
+}
+
+export type setFederationSpokeNameResponse =
+  | setFederationSpokeNameResponseSuccess
+  | setFederationSpokeNameResponseError
+
+export const getSetFederationSpokeNameUrl = ({
+  spokeInstanceUid,
+}: SetFederationSpokeNamePathParameters) => {
+  return `/api/v1/federation/enrollments/spokes/${encodeURIComponent(String(spokeInstanceUid))}/name`
+}
+
+/**
+ * @summary Set an enrolled spoke's hub-local name
+ */
+export const setFederationSpokeName = async (
+  { spokeInstanceUid }: SetFederationSpokeNamePathParameters,
+  setFederationSpokeNameRequestBody: SetFederationSpokeNameRequestBody,
+  options?: Parameters<typeof orvalFetch>[1],
+): Promise<setFederationSpokeNameResponse> => {
+  const getHeaders = (
+    h?: NonNullable<RequestInit['headers']>,
+  ): Record<string, string | readonly string[]> => {
+    if (!h) return {}
+    if (h instanceof Headers) return Object.fromEntries(h.entries())
+    if (Array.isArray(h)) return Object.fromEntries(h)
+    return h
+  }
+  return orvalFetch<setFederationSpokeNameResponse>(
+    getSetFederationSpokeNameUrl({ spokeInstanceUid }),
+    {
+      ...options,
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json', ...getHeaders(options?.headers) },
+      body: JSON.stringify(setFederationSpokeNameRequestBody),
+    },
+  )
 }
 
 export type revokeFederationEnrollmentResponse200 = {
@@ -1531,6 +1871,174 @@ export const showIssueByUID = async (
   })
 }
 
+export type mcpEventsListResponse200 = {
+  data: MCPEventsListResponseBody
+  status: 200
+}
+
+export type mcpEventsListResponseDefault = {
+  data: ErrorEnvelope
+  status: Exclude<HTTPStatusCodes, 200>
+}
+
+export type mcpEventsListResponseSuccess = mcpEventsListResponse200 & {
+  headers: Headers
+}
+export type mcpEventsListResponseError = mcpEventsListResponseDefault & {
+  headers: Headers
+}
+
+export type mcpEventsListResponse = mcpEventsListResponseSuccess | mcpEventsListResponseError
+
+export const getMcpEventsListUrl = () => {
+  return `/api/v1/mcp-events/list`
+}
+
+/**
+ * @summary List the MCP Events this daemon can deliver
+ */
+export const mcpEventsList = async (
+  options?: Parameters<typeof orvalFetch>[1],
+): Promise<mcpEventsListResponse> => {
+  return orvalFetch<mcpEventsListResponse>(getMcpEventsListUrl(), {
+    ...options,
+    method: 'POST',
+  })
+}
+
+export type mcpEventsSubscribeResponse200 = {
+  data: MCPEventsSubscribeResponseBody
+  status: 200
+}
+
+export type mcpEventsSubscribeResponseDefault = {
+  data: ErrorEnvelope
+  status: Exclude<HTTPStatusCodes, 200>
+}
+
+export type mcpEventsSubscribeResponseSuccess = mcpEventsSubscribeResponse200 & {
+  headers: Headers
+}
+export type mcpEventsSubscribeResponseError = mcpEventsSubscribeResponseDefault & {
+  headers: Headers
+}
+
+export type mcpEventsSubscribeResponse =
+  | mcpEventsSubscribeResponseSuccess
+  | mcpEventsSubscribeResponseError
+
+export const getMcpEventsSubscribeUrl = () => {
+  return `/api/v1/mcp-events/subscribe`
+}
+
+/**
+ * @summary Create or refresh an MCP Events webhook subscription
+ */
+export const mcpEventsSubscribe = async (
+  mCPEventsSubscribeBody: MCPEventsSubscribeBody,
+  options?: Parameters<typeof orvalFetch>[1],
+): Promise<mcpEventsSubscribeResponse> => {
+  const getHeaders = (
+    h?: NonNullable<RequestInit['headers']>,
+  ): Record<string, string | readonly string[]> => {
+    if (!h) return {}
+    if (h instanceof Headers) return Object.fromEntries(h.entries())
+    if (Array.isArray(h)) return Object.fromEntries(h)
+    return h
+  }
+  return orvalFetch<mcpEventsSubscribeResponse>(getMcpEventsSubscribeUrl(), {
+    ...options,
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', ...getHeaders(options?.headers) },
+    body: JSON.stringify(mCPEventsSubscribeBody),
+  })
+}
+
+export type mcpEventSubscriptionsResponse200 = {
+  data: MCPEventsSubscriptionsResponseBody
+  status: 200
+}
+
+export type mcpEventSubscriptionsResponseDefault = {
+  data: ErrorEnvelope
+  status: Exclude<HTTPStatusCodes, 200>
+}
+
+export type mcpEventSubscriptionsResponseSuccess = mcpEventSubscriptionsResponse200 & {
+  headers: Headers
+}
+export type mcpEventSubscriptionsResponseError = mcpEventSubscriptionsResponseDefault & {
+  headers: Headers
+}
+
+export type mcpEventSubscriptionsResponse =
+  | mcpEventSubscriptionsResponseSuccess
+  | mcpEventSubscriptionsResponseError
+
+export const getMcpEventSubscriptionsUrl = () => {
+  return `/api/v1/mcp-events/subscriptions`
+}
+
+/**
+ * @summary List the caller's MCP Events subscriptions and whether Events is running
+ */
+export const mcpEventSubscriptions = async (
+  options?: Parameters<typeof orvalFetch>[1],
+): Promise<mcpEventSubscriptionsResponse> => {
+  return orvalFetch<mcpEventSubscriptionsResponse>(getMcpEventSubscriptionsUrl(), {
+    ...options,
+    method: 'GET',
+  })
+}
+
+export type mcpEventsUnsubscribeResponse200 = {
+  data: MCPEventsUnsubscribeResponseBody
+  status: 200
+}
+
+export type mcpEventsUnsubscribeResponseDefault = {
+  data: ErrorEnvelope
+  status: Exclude<HTTPStatusCodes, 200>
+}
+
+export type mcpEventsUnsubscribeResponseSuccess = mcpEventsUnsubscribeResponse200 & {
+  headers: Headers
+}
+export type mcpEventsUnsubscribeResponseError = mcpEventsUnsubscribeResponseDefault & {
+  headers: Headers
+}
+
+export type mcpEventsUnsubscribeResponse =
+  | mcpEventsUnsubscribeResponseSuccess
+  | mcpEventsUnsubscribeResponseError
+
+export const getMcpEventsUnsubscribeUrl = () => {
+  return `/api/v1/mcp-events/unsubscribe`
+}
+
+/**
+ * @summary End an MCP Events webhook subscription
+ */
+export const mcpEventsUnsubscribe = async (
+  mCPEventsUnsubscribeBody: MCPEventsUnsubscribeBody,
+  options?: Parameters<typeof orvalFetch>[1],
+): Promise<mcpEventsUnsubscribeResponse> => {
+  const getHeaders = (
+    h?: NonNullable<RequestInit['headers']>,
+  ): Record<string, string | readonly string[]> => {
+    if (!h) return {}
+    if (h instanceof Headers) return Object.fromEntries(h.entries())
+    if (Array.isArray(h)) return Object.fromEntries(h)
+    return h
+  }
+  return orvalFetch<mcpEventsUnsubscribeResponse>(getMcpEventsUnsubscribeUrl(), {
+    ...options,
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', ...getHeaders(options?.headers) },
+    body: JSON.stringify(mCPEventsUnsubscribeBody),
+  })
+}
+
 export type pingResponse200 = {
   data: PingResponseBody
   status: 200
@@ -1644,6 +2152,53 @@ export const initProject = async (
     method: 'POST',
     headers: { 'Content-Type': 'application/json', ...getHeaders(options?.headers) },
     body: JSON.stringify(initProjectRequestBody),
+  })
+}
+
+export type readProjectByNameResponse200 = {
+  data: ProjectResolveBody
+  status: 200
+}
+
+export type readProjectByNameResponseDefault = {
+  data: ErrorEnvelope
+  status: Exclude<HTTPStatusCodes, 200>
+}
+
+export type readProjectByNameResponseSuccess = readProjectByNameResponse200 & {
+  headers: Headers
+}
+export type readProjectByNameResponseError = readProjectByNameResponseDefault & {
+  headers: Headers
+}
+
+export type readProjectByNameResponse =
+  | readProjectByNameResponseSuccess
+  | readProjectByNameResponseError
+
+export const getReadProjectByNameUrl = (params: ReadProjectByNameParams) => {
+  const normalizedParams = new URLSearchParams()
+
+  Object.entries(params || {}).forEach(([key, value]) => {
+    if (value !== undefined) {
+      normalizedParams.append(key, value === null ? 'null' : String(value))
+    }
+  })
+
+  const stringifiedParams = normalizedParams.toString()
+
+  return stringifiedParams.length > 0
+    ? `/api/v1/projects/resolve?${stringifiedParams}`
+    : `/api/v1/projects/resolve`
+}
+
+export const readProjectByName = async (
+  params: ReadProjectByNameParams,
+  options?: Parameters<typeof orvalFetch>[1],
+): Promise<readProjectByNameResponse> => {
+  return orvalFetch<readProjectByNameResponse>(getReadProjectByNameUrl(params), {
+    ...options,
+    method: 'GET',
   })
 }
 
@@ -2878,18 +3433,277 @@ export type getProjectFederationResponse =
   | getProjectFederationResponseSuccess
   | getProjectFederationResponseError
 
-export const getGetProjectFederationUrl = ({ projectId }: GetProjectFederationPathParameters) => {
-  return `/api/v1/projects/${encodeURIComponent(String(projectId))}/federation`
+export const getGetProjectFederationUrl = (
+  { projectId }: GetProjectFederationPathParameters,
+  params?: GetProjectFederationParams,
+) => {
+  const normalizedParams = new URLSearchParams()
+
+  Object.entries(params || {}).forEach(([key, value]) => {
+    if (value !== undefined) {
+      normalizedParams.append(key, value === null ? 'null' : String(value))
+    }
+  })
+
+  const stringifiedParams = normalizedParams.toString()
+
+  return stringifiedParams.length > 0
+    ? `/api/v1/projects/${encodeURIComponent(String(projectId))}/federation?${stringifiedParams}`
+    : `/api/v1/projects/${encodeURIComponent(String(projectId))}/federation`
 }
 
 export const getProjectFederation = async (
   { projectId }: GetProjectFederationPathParameters,
+  params?: GetProjectFederationParams,
   options?: Parameters<typeof orvalFetch>[1],
 ): Promise<getProjectFederationResponse> => {
-  return orvalFetch<getProjectFederationResponse>(getGetProjectFederationUrl({ projectId }), {
-    ...options,
-    method: 'GET',
+  return orvalFetch<getProjectFederationResponse>(
+    getGetProjectFederationUrl({ projectId }, params),
+    {
+      ...options,
+      method: 'GET',
+    },
+  )
+}
+
+export type federatedDocbankCapabilitiesResponse200 = {
+  data: DocbankServiceCapabilities
+  status: 200
+}
+
+export type federatedDocbankCapabilitiesResponseDefault = {
+  data: ErrorEnvelope
+  status: Exclude<HTTPStatusCodes, 200>
+}
+
+export type federatedDocbankCapabilitiesResponseSuccess =
+  federatedDocbankCapabilitiesResponse200 & {
+    headers: Headers
+  }
+export type federatedDocbankCapabilitiesResponseError =
+  federatedDocbankCapabilitiesResponseDefault & {
+    headers: Headers
+  }
+
+export type federatedDocbankCapabilitiesResponse =
+  | federatedDocbankCapabilitiesResponseSuccess
+  | federatedDocbankCapabilitiesResponseError
+
+export const getFederatedDocbankCapabilitiesUrl = (
+  { projectId }: FederatedDocbankCapabilitiesPathParameters,
+  params: FederatedDocbankCapabilitiesParams,
+) => {
+  const normalizedParams = new URLSearchParams()
+
+  Object.entries(params || {}).forEach(([key, value]) => {
+    if (value !== undefined) {
+      normalizedParams.append(key, value === null ? 'null' : String(value))
+    }
   })
+
+  const stringifiedParams = normalizedParams.toString()
+
+  return stringifiedParams.length > 0
+    ? `/api/v1/projects/${encodeURIComponent(String(projectId))}/federation/docbank/capabilities?${stringifiedParams}`
+    : `/api/v1/projects/${encodeURIComponent(String(projectId))}/federation/docbank/capabilities`
+}
+
+export const federatedDocbankCapabilities = async (
+  { projectId }: FederatedDocbankCapabilitiesPathParameters,
+  params: FederatedDocbankCapabilitiesParams,
+  options?: Parameters<typeof orvalFetch>[1],
+): Promise<federatedDocbankCapabilitiesResponse> => {
+  return orvalFetch<federatedDocbankCapabilitiesResponse>(
+    getFederatedDocbankCapabilitiesUrl({ projectId }, params),
+    {
+      ...options,
+      method: 'GET',
+    },
+  )
+}
+
+export type linkFederatedDocbankResponse200 = {
+  data: DocbankDescriptor
+  status: 200
+}
+
+export type linkFederatedDocbankResponseDefault = {
+  data: ErrorEnvelope
+  status: Exclude<HTTPStatusCodes, 200>
+}
+
+export type linkFederatedDocbankResponseSuccess = linkFederatedDocbankResponse200 & {
+  headers: Headers
+}
+export type linkFederatedDocbankResponseError = linkFederatedDocbankResponseDefault & {
+  headers: Headers
+}
+
+export type linkFederatedDocbankResponse =
+  | linkFederatedDocbankResponseSuccess
+  | linkFederatedDocbankResponseError
+
+export const getLinkFederatedDocbankUrl = (
+  { projectId, ref }: LinkFederatedDocbankPathParameters,
+  params: LinkFederatedDocbankParams,
+) => {
+  const normalizedParams = new URLSearchParams()
+
+  Object.entries(params || {}).forEach(([key, value]) => {
+    if (value !== undefined) {
+      normalizedParams.append(key, value === null ? 'null' : String(value))
+    }
+  })
+
+  const stringifiedParams = normalizedParams.toString()
+
+  return stringifiedParams.length > 0
+    ? `/api/v1/projects/${encodeURIComponent(String(projectId))}/federation/docbank/issues/${encodeURIComponent(String(ref))}/links?${stringifiedParams}`
+    : `/api/v1/projects/${encodeURIComponent(String(projectId))}/federation/docbank/issues/${encodeURIComponent(String(ref))}/links`
+}
+
+export const linkFederatedDocbank = async (
+  { projectId, ref }: LinkFederatedDocbankPathParameters,
+  linkAttachmentInput: LinkAttachmentInput,
+  params: LinkFederatedDocbankParams,
+  options?: Parameters<typeof orvalFetch>[1],
+): Promise<linkFederatedDocbankResponse> => {
+  const getHeaders = (
+    h?: NonNullable<RequestInit['headers']>,
+  ): Record<string, string | readonly string[]> => {
+    if (!h) return {}
+    if (h instanceof Headers) return Object.fromEntries(h.entries())
+    if (Array.isArray(h)) return Object.fromEntries(h)
+    return h
+  }
+  return orvalFetch<linkFederatedDocbankResponse>(
+    getLinkFederatedDocbankUrl({ projectId, ref }, params),
+    {
+      ...options,
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', ...getHeaders(options?.headers) },
+      body: JSON.stringify(linkAttachmentInput),
+    },
+  )
+}
+
+export type uploadFederatedDocbankResponse200 = {
+  data: DocbankDescriptor
+  status: 200
+}
+
+export type uploadFederatedDocbankResponseDefault = {
+  data: ErrorEnvelope
+  status: Exclude<HTTPStatusCodes, 200>
+}
+
+export type uploadFederatedDocbankResponseSuccess = uploadFederatedDocbankResponse200 & {
+  headers: Headers
+}
+export type uploadFederatedDocbankResponseError = uploadFederatedDocbankResponseDefault & {
+  headers: Headers
+}
+
+export type uploadFederatedDocbankResponse =
+  | uploadFederatedDocbankResponseSuccess
+  | uploadFederatedDocbankResponseError
+
+export const getUploadFederatedDocbankUrl = (
+  { projectId, ref }: UploadFederatedDocbankPathParameters,
+  params: UploadFederatedDocbankParams,
+) => {
+  const normalizedParams = new URLSearchParams()
+
+  Object.entries(params || {}).forEach(([key, value]) => {
+    if (value !== undefined) {
+      normalizedParams.append(key, value === null ? 'null' : String(value))
+    }
+  })
+
+  const stringifiedParams = normalizedParams.toString()
+
+  return stringifiedParams.length > 0
+    ? `/api/v1/projects/${encodeURIComponent(String(projectId))}/federation/docbank/issues/${encodeURIComponent(String(ref))}/uploads?${stringifiedParams}`
+    : `/api/v1/projects/${encodeURIComponent(String(projectId))}/federation/docbank/issues/${encodeURIComponent(String(ref))}/uploads`
+}
+
+export const uploadFederatedDocbank = async (
+  { projectId, ref }: UploadFederatedDocbankPathParameters,
+  uploadFederatedDocbankBody: Blob,
+  params: UploadFederatedDocbankParams,
+  options?: Parameters<typeof orvalFetch>[1],
+): Promise<uploadFederatedDocbankResponse> => {
+  const getHeaders = (
+    h?: NonNullable<RequestInit['headers']>,
+  ): Record<string, string | readonly string[]> => {
+    if (!h) return {}
+    if (h instanceof Headers) return Object.fromEntries(h.entries())
+    if (Array.isArray(h)) return Object.fromEntries(h)
+    return h
+  }
+  return orvalFetch<uploadFederatedDocbankResponse>(
+    getUploadFederatedDocbankUrl({ projectId, ref }, params),
+    {
+      ...options,
+      method: 'POST',
+      headers: { 'Content-Type': 'application/octet-stream', ...getHeaders(options?.headers) },
+      body: uploadFederatedDocbankBody,
+    },
+  )
+}
+
+export type federatedDocbankContentResponse200 = {
+  data: Blob
+  status: 200
+}
+
+export type federatedDocbankContentResponseDefault = {
+  data: ErrorEnvelope
+  status: Exclude<HTTPStatusCodes, 200>
+}
+
+export type federatedDocbankContentResponseSuccess = federatedDocbankContentResponse200 & {
+  headers: Headers
+}
+export type federatedDocbankContentResponseError = federatedDocbankContentResponseDefault & {
+  headers: Headers
+}
+
+export type federatedDocbankContentResponse =
+  | federatedDocbankContentResponseSuccess
+  | federatedDocbankContentResponseError
+
+export const getFederatedDocbankContentUrl = (
+  { projectId, versionId }: FederatedDocbankContentPathParameters,
+  params: FederatedDocbankContentParams,
+) => {
+  const normalizedParams = new URLSearchParams()
+
+  Object.entries(params || {}).forEach(([key, value]) => {
+    if (value !== undefined) {
+      normalizedParams.append(key, value === null ? 'null' : String(value))
+    }
+  })
+
+  const stringifiedParams = normalizedParams.toString()
+
+  return stringifiedParams.length > 0
+    ? `/api/v1/projects/${encodeURIComponent(String(projectId))}/federation/docbank/versions/${encodeURIComponent(String(versionId))}/content?${stringifiedParams}`
+    : `/api/v1/projects/${encodeURIComponent(String(projectId))}/federation/docbank/versions/${encodeURIComponent(String(versionId))}/content`
+}
+
+export const federatedDocbankContent = async (
+  { projectId, versionId }: FederatedDocbankContentPathParameters,
+  params: FederatedDocbankContentParams,
+  options?: Parameters<typeof orvalFetch>[1],
+): Promise<federatedDocbankContentResponse> => {
+  return orvalFetch<federatedDocbankContentResponse>(
+    getFederatedDocbankContentUrl({ projectId, versionId }, params),
+    {
+      ...options,
+      method: 'GET',
+    },
+  )
 }
 
 export type enableProjectFederationResponse200 = {
@@ -3044,6 +3858,73 @@ export const ingestFederationProjectEvents = async (
       method: 'POST',
       headers: { 'Content-Type': 'application/json', ...getHeaders(options?.headers) },
       body: JSON.stringify(federationIngestEventsRequestBody),
+    },
+  )
+}
+
+export type watchFederationProjectEventsResponse200 = {
+  data: FederationWatchEventsBody
+  status: 200
+}
+
+export type watchFederationProjectEventsResponseDefault = {
+  data: ErrorEnvelope
+  status: Exclude<HTTPStatusCodes, 200>
+}
+
+export type watchFederationProjectEventsResponseSuccess =
+  watchFederationProjectEventsResponse200 & {
+    headers: Headers
+  }
+export type watchFederationProjectEventsResponseError =
+  watchFederationProjectEventsResponseDefault & {
+    headers: Headers
+  }
+
+export type watchFederationProjectEventsResponse =
+  | watchFederationProjectEventsResponseSuccess
+  | watchFederationProjectEventsResponseError
+
+export const getWatchFederationProjectEventsUrl = (
+  { projectId }: WatchFederationProjectEventsPathParameters,
+  params?: WatchFederationProjectEventsParams,
+) => {
+  const normalizedParams = new URLSearchParams()
+
+  Object.entries(params || {}).forEach(([key, value]) => {
+    if (value !== undefined) {
+      normalizedParams.append(key, value === null ? 'null' : String(value))
+    }
+  })
+
+  const stringifiedParams = normalizedParams.toString()
+
+  return stringifiedParams.length > 0
+    ? `/api/v1/projects/${encodeURIComponent(String(projectId))}/federation/events:watch?${stringifiedParams}`
+    : `/api/v1/projects/${encodeURIComponent(String(projectId))}/federation/events:watch`
+}
+
+export const watchFederationProjectEvents = async (
+  { projectId }: WatchFederationProjectEventsPathParameters,
+  federationWatchEventsRequestBody: FederationWatchEventsRequestBody,
+  params?: WatchFederationProjectEventsParams,
+  options?: Parameters<typeof orvalFetch>[1],
+): Promise<watchFederationProjectEventsResponse> => {
+  const getHeaders = (
+    h?: NonNullable<RequestInit['headers']>,
+  ): Record<string, string | readonly string[]> => {
+    if (!h) return {}
+    if (h instanceof Headers) return Object.fromEntries(h.entries())
+    if (Array.isArray(h)) return Object.fromEntries(h)
+    return h
+  }
+  return orvalFetch<watchFederationProjectEventsResponse>(
+    getWatchFederationProjectEventsUrl({ projectId }, params),
+    {
+      ...options,
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', ...getHeaders(options?.headers) },
+      body: JSON.stringify(federationWatchEventsRequestBody),
     },
   )
 }
@@ -3436,6 +4317,69 @@ export const disconnectRelayEnrollment = async (
   )
 }
 
+export type searchFederationProjectResponse200 = {
+  data: FederationSearchResponseBody
+  status: 200
+}
+
+export type searchFederationProjectResponseDefault = {
+  data: ErrorEnvelope
+  status: Exclude<HTTPStatusCodes, 200>
+}
+
+export type searchFederationProjectResponseSuccess = searchFederationProjectResponse200 & {
+  headers: Headers
+}
+export type searchFederationProjectResponseError = searchFederationProjectResponseDefault & {
+  headers: Headers
+}
+
+export type searchFederationProjectResponse =
+  | searchFederationProjectResponseSuccess
+  | searchFederationProjectResponseError
+
+export const getSearchFederationProjectUrl = (
+  { projectId }: SearchFederationProjectPathParameters,
+  params: SearchFederationProjectParams,
+) => {
+  const normalizedParams = new URLSearchParams()
+
+  Object.entries(params || {}).forEach(([key, value]) => {
+    const explodeParameters = ['label', 'exclude_label']
+
+    if (Array.isArray(value) && explodeParameters.includes(key)) {
+      value.forEach((v) => {
+        normalizedParams.append(key, v === null ? 'null' : String(v))
+      })
+      return
+    }
+
+    if (value !== undefined) {
+      normalizedParams.append(key, value === null ? 'null' : String(value))
+    }
+  })
+
+  const stringifiedParams = normalizedParams.toString()
+
+  return stringifiedParams.length > 0
+    ? `/api/v1/projects/${encodeURIComponent(String(projectId))}/federation/search?${stringifiedParams}`
+    : `/api/v1/projects/${encodeURIComponent(String(projectId))}/federation/search`
+}
+
+export const searchFederationProject = async (
+  { projectId }: SearchFederationProjectPathParameters,
+  params: SearchFederationProjectParams,
+  options?: Parameters<typeof orvalFetch>[1],
+): Promise<searchFederationProjectResponse> => {
+  return orvalFetch<searchFederationProjectResponse>(
+    getSearchFederationProjectUrl({ projectId }, params),
+    {
+      ...options,
+      method: 'GET',
+    },
+  )
+}
+
 export type getProjectFederationStatusResponse200 = {
   data: FederationStatusBody
   status: 200
@@ -3457,18 +4401,32 @@ export type getProjectFederationStatusResponse =
   | getProjectFederationStatusResponseSuccess
   | getProjectFederationStatusResponseError
 
-export const getGetProjectFederationStatusUrl = ({
-  projectId,
-}: GetProjectFederationStatusPathParameters) => {
-  return `/api/v1/projects/${encodeURIComponent(String(projectId))}/federation/status`
+export const getGetProjectFederationStatusUrl = (
+  { projectId }: GetProjectFederationStatusPathParameters,
+  params?: GetProjectFederationStatusParams,
+) => {
+  const normalizedParams = new URLSearchParams()
+
+  Object.entries(params || {}).forEach(([key, value]) => {
+    if (value !== undefined) {
+      normalizedParams.append(key, value === null ? 'null' : String(value))
+    }
+  })
+
+  const stringifiedParams = normalizedParams.toString()
+
+  return stringifiedParams.length > 0
+    ? `/api/v1/projects/${encodeURIComponent(String(projectId))}/federation/status?${stringifiedParams}`
+    : `/api/v1/projects/${encodeURIComponent(String(projectId))}/federation/status`
 }
 
 export const getProjectFederationStatus = async (
   { projectId }: GetProjectFederationStatusPathParameters,
+  params?: GetProjectFederationStatusParams,
   options?: Parameters<typeof orvalFetch>[1],
 ): Promise<getProjectFederationStatusResponse> => {
   return orvalFetch<getProjectFederationStatusResponse>(
-    getGetProjectFederationStatusUrl({ projectId }),
+    getGetProjectFederationStatusUrl({ projectId }, params),
     {
       ...options,
       method: 'GET',
@@ -4331,6 +5289,152 @@ export const unassignIssue = async (
   })
 }
 
+export type addAttachmentResponse200 = {
+  data: AddAttachmentResponseBody
+  status: 200
+}
+
+export type addAttachmentResponseDefault = {
+  data: ErrorEnvelope
+  status: Exclude<HTTPStatusCodes, 200>
+}
+
+export type addAttachmentResponseSuccess = addAttachmentResponse200 & {
+  headers: Headers
+}
+export type addAttachmentResponseError = addAttachmentResponseDefault & {
+  headers: Headers
+}
+
+export type addAttachmentResponse = addAttachmentResponseSuccess | addAttachmentResponseError
+
+export const getAddAttachmentUrl = (
+  { projectId, ref }: AddAttachmentPathParameters,
+  params: AddAttachmentParams,
+) => {
+  const normalizedParams = new URLSearchParams()
+
+  Object.entries(params || {}).forEach(([key, value]) => {
+    if (value !== undefined) {
+      normalizedParams.append(key, value === null ? 'null' : String(value))
+    }
+  })
+
+  const stringifiedParams = normalizedParams.toString()
+
+  return stringifiedParams.length > 0
+    ? `/api/v1/projects/${encodeURIComponent(String(projectId))}/issues/${encodeURIComponent(String(ref))}/attachments?${stringifiedParams}`
+    : `/api/v1/projects/${encodeURIComponent(String(projectId))}/issues/${encodeURIComponent(String(ref))}/attachments`
+}
+
+export const addAttachment = async (
+  { projectId, ref }: AddAttachmentPathParameters,
+  addAttachmentBody: Blob,
+  params: AddAttachmentParams,
+  options?: Parameters<typeof orvalFetch>[1],
+): Promise<addAttachmentResponse> => {
+  const getHeaders = (
+    h?: NonNullable<RequestInit['headers']>,
+  ): Record<string, string | readonly string[]> => {
+    if (!h) return {}
+    if (h instanceof Headers) return Object.fromEntries(h.entries())
+    if (Array.isArray(h)) return Object.fromEntries(h)
+    return h
+  }
+  return orvalFetch<addAttachmentResponse>(getAddAttachmentUrl({ projectId, ref }, params), {
+    ...options,
+    method: 'POST',
+    headers: { 'Content-Type': 'application/octet-stream', ...getHeaders(options?.headers) },
+    body: addAttachmentBody,
+  })
+}
+
+export type linkAttachmentResponse200 = {
+  data: AddAttachmentResponseBody
+  status: 200
+}
+
+export type linkAttachmentResponseDefault = {
+  data: ErrorEnvelope
+  status: Exclude<HTTPStatusCodes, 200>
+}
+
+export type linkAttachmentResponseSuccess = linkAttachmentResponse200 & {
+  headers: Headers
+}
+export type linkAttachmentResponseError = linkAttachmentResponseDefault & {
+  headers: Headers
+}
+
+export type linkAttachmentResponse = linkAttachmentResponseSuccess | linkAttachmentResponseError
+
+export const getLinkAttachmentUrl = ({ projectId, ref }: LinkAttachmentPathParameters) => {
+  return `/api/v1/projects/${encodeURIComponent(String(projectId))}/issues/${encodeURIComponent(String(ref))}/attachments/links`
+}
+
+export const linkAttachment = async (
+  { projectId, ref }: LinkAttachmentPathParameters,
+  linkAttachmentInput: LinkAttachmentInput,
+  options?: Parameters<typeof orvalFetch>[1],
+): Promise<linkAttachmentResponse> => {
+  const getHeaders = (
+    h?: NonNullable<RequestInit['headers']>,
+  ): Record<string, string | readonly string[]> => {
+    if (!h) return {}
+    if (h instanceof Headers) return Object.fromEntries(h.entries())
+    if (Array.isArray(h)) return Object.fromEntries(h)
+    return h
+  }
+  return orvalFetch<linkAttachmentResponse>(getLinkAttachmentUrl({ projectId, ref }), {
+    ...options,
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', ...getHeaders(options?.headers) },
+    body: JSON.stringify(linkAttachmentInput),
+  })
+}
+
+export type attachmentContentResponse200 = {
+  data: Blob
+  status: 200
+}
+
+export type attachmentContentResponseDefault = {
+  data: ErrorEnvelope
+  status: Exclude<HTTPStatusCodes, 200>
+}
+
+export type attachmentContentResponseSuccess = attachmentContentResponse200 & {
+  headers: Headers
+}
+export type attachmentContentResponseError = attachmentContentResponseDefault & {
+  headers: Headers
+}
+
+export type attachmentContentResponse =
+  | attachmentContentResponseSuccess
+  | attachmentContentResponseError
+
+export const getAttachmentContentUrl = ({
+  projectId,
+  ref,
+  attachmentId,
+}: AttachmentContentPathParameters) => {
+  return `/api/v1/projects/${encodeURIComponent(String(projectId))}/issues/${encodeURIComponent(String(ref))}/attachments/${encodeURIComponent(String(attachmentId))}/content`
+}
+
+export const attachmentContent = async (
+  { projectId, ref, attachmentId }: AttachmentContentPathParameters,
+  options?: Parameters<typeof orvalFetch>[1],
+): Promise<attachmentContentResponse> => {
+  return orvalFetch<attachmentContentResponse>(
+    getAttachmentContentUrl({ projectId, ref, attachmentId }),
+    {
+      ...options,
+      method: 'GET',
+    },
+  )
+}
+
 export type unbindExternalRootResponse200 = {
   data: ExternalRootBridgeOut
   status: 200
@@ -4885,6 +5989,50 @@ export const reachableIssueGraph = async (
   )
 }
 
+export type updateLabelsResponse200 = {
+  data: UpdateLabelsResponseBody
+  status: 200
+}
+
+export type updateLabelsResponseDefault = {
+  data: ErrorEnvelope
+  status: Exclude<HTTPStatusCodes, 200>
+}
+
+export type updateLabelsResponseSuccess = updateLabelsResponse200 & {
+  headers: Headers
+}
+export type updateLabelsResponseError = updateLabelsResponseDefault & {
+  headers: Headers
+}
+
+export type updateLabelsResponse = updateLabelsResponseSuccess | updateLabelsResponseError
+
+export const getUpdateLabelsUrl = ({ projectId, ref }: UpdateLabelsPathParameters) => {
+  return `/api/v1/projects/${encodeURIComponent(String(projectId))}/issues/${encodeURIComponent(String(ref))}/labels`
+}
+
+export const updateLabels = async (
+  { projectId, ref }: UpdateLabelsPathParameters,
+  updateLabelsRequestBody: UpdateLabelsRequestBody,
+  options?: Parameters<typeof orvalFetch>[1],
+): Promise<updateLabelsResponse> => {
+  const getHeaders = (
+    h?: NonNullable<RequestInit['headers']>,
+  ): Record<string, string | readonly string[]> => {
+    if (!h) return {}
+    if (h instanceof Headers) return Object.fromEntries(h.entries())
+    if (Array.isArray(h)) return Object.fromEntries(h)
+    return h
+  }
+  return orvalFetch<updateLabelsResponse>(getUpdateLabelsUrl({ projectId, ref }), {
+    ...options,
+    method: 'PATCH',
+    headers: { 'Content-Type': 'application/json', ...getHeaders(options?.headers) },
+    body: JSON.stringify(updateLabelsRequestBody),
+  })
+}
+
 export type addLabelResponse200 = {
   data: AddLabelResponseBody
   status: 200
@@ -5375,6 +6523,50 @@ export const patchIssueMetadata = async (
     method: 'POST',
     headers: { 'Content-Type': 'application/json', ...getHeaders(options?.headers) },
     body: JSON.stringify(patchIssueMetadataRequestBody),
+  })
+}
+
+export type notifyIssueResponse200 = {
+  data: NotifyIssueResponseBody
+  status: 200
+}
+
+export type notifyIssueResponseDefault = {
+  data: ErrorEnvelope
+  status: Exclude<HTTPStatusCodes, 200>
+}
+
+export type notifyIssueResponseSuccess = notifyIssueResponse200 & {
+  headers: Headers
+}
+export type notifyIssueResponseError = notifyIssueResponseDefault & {
+  headers: Headers
+}
+
+export type notifyIssueResponse = notifyIssueResponseSuccess | notifyIssueResponseError
+
+export const getNotifyIssueUrl = ({ projectId, ref }: NotifyIssuePathParameters) => {
+  return `/api/v1/projects/${encodeURIComponent(String(projectId))}/issues/${encodeURIComponent(String(ref))}/notifications`
+}
+
+export const notifyIssue = async (
+  { projectId, ref }: NotifyIssuePathParameters,
+  notifyIssueRequestBody: NotifyIssueRequestBody,
+  options?: Parameters<typeof orvalFetch>[1],
+): Promise<notifyIssueResponse> => {
+  const getHeaders = (
+    h?: NonNullable<RequestInit['headers']>,
+  ): Record<string, string | readonly string[]> => {
+    if (!h) return {}
+    if (h instanceof Headers) return Object.fromEntries(h.entries())
+    if (Array.isArray(h)) return Object.fromEntries(h)
+    return h
+  }
+  return orvalFetch<notifyIssueResponse>(getNotifyIssueUrl({ projectId, ref }), {
+    ...options,
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', ...getHeaders(options?.headers) },
+    body: JSON.stringify(notifyIssueRequestBody),
   })
 }
 

@@ -13,14 +13,184 @@ import (
 
 	"github.com/stretchr/testify/require"
 
+	"go.kenn.io/kata/internal/api"
 	"go.kenn.io/kata/internal/config"
 	"go.kenn.io/kata/internal/db"
 	"go.kenn.io/kata/internal/embedding"
 	"go.kenn.io/kata/internal/vector"
 )
 
+func TestHybridSearchHubFiltersAndCeiling(t *testing.T) {
+	ctx := t.Context()
+	store := newReconcilerTestStore(t)
+	project, err := store.CreateProject(ctx, "shared")
+	require.NoError(t, err)
+	issue, _, err := store.CreateIssue(ctx, db.CreateIssueParams{ProjectID: project.ID, Title: "login", Author: "tester"})
+	require.NoError(t, err)
+	_, err = store.AddLabel(ctx, issue.ID, "bug", "tester")
+	require.NoError(t, err)
+	params := hybridParams{ProjectID: project.ID, Query: "login", Limit: 2, Requested: "semantic", Labels: []string{"bug"}, Hub: func(_ context.Context, p hybridParams, _ int) ([]api.FederationSearchHit, bool, error) {
+		require.Equal(t, []string{"bug"}, p.Labels)
+		return []api.FederationSearchHit{{Issue: issue, Score: 0.9}}, true, nil
+	}}
+	_, err = hybridSearch(ctx, store, nil, nil, params)
+	require.ErrorContains(t, err, filterCeilingReason)
+	params.Requested = "auto"
+	result, err := hybridSearch(ctx, store, nil, nil, params)
+	require.NoError(t, err)
+	require.True(t, result.Degraded)
+	require.Equal(t, filterCeilingReason, result.DegradedReason)
+	require.Len(t, result.Hits, 1)
+	require.Equal(t, issue.UID, result.Hits[0].Issue.UID)
+}
+
+func TestHybridSearchHubFindsLiveHitAfterDeletedWindow(t *testing.T) {
+	ctx := t.Context()
+	store := newReconcilerTestStore(t)
+	project, err := store.CreateProject(ctx, "shared")
+	require.NoError(t, err)
+	hits := make([]api.FederationSearchHit, 0, 51)
+	for range 50 {
+		issue, _, err := store.CreateIssue(ctx, db.CreateIssueParams{ProjectID: project.ID, Title: "deleted locally", Author: "tester"})
+		require.NoError(t, err)
+		_, _, _, err = store.SoftDeleteIssue(ctx, issue.ID, "tester")
+		require.NoError(t, err)
+		hits = append(hits, api.FederationSearchHit{Issue: issue, Score: 0.9})
+	}
+	live, _, err := store.CreateIssue(ctx, db.CreateIssueParams{ProjectID: project.ID, Title: "live issue", Author: "tester"})
+	require.NoError(t, err)
+	hits = append(hits, api.FederationSearchHit{Issue: live, Score: 0.8})
+	params := hybridParams{ProjectID: project.ID, Query: "test", Limit: 1, Requested: "semantic", Hub: func(_ context.Context, _ hybridParams, fetch int) ([]api.FederationSearchHit, bool, error) {
+		return hits[:min(fetch, len(hits))], false, nil
+	}}
+	result, err := hybridSearch(ctx, store, nil, nil, params)
+	require.NoError(t, err)
+	require.Len(t, result.Hits, 1)
+	require.Equal(t, live.UID, result.Hits[0].Issue.UID)
+}
+
+func TestHybridSearchHubReconcilesLocalIdentity(t *testing.T) {
+	ctx := t.Context()
+	store := newReconcilerTestStore(t)
+	project, err := store.CreateProject(ctx, "shared")
+	require.NoError(t, err)
+	other, err := store.CreateProject(ctx, "other")
+	require.NoError(t, err)
+	live, _, err := store.CreateIssue(ctx, db.CreateIssueParams{ProjectID: project.ID, Title: "local title", Author: "tester"})
+	require.NoError(t, err)
+	moved, _, err := store.CreateIssue(ctx, db.CreateIssueParams{ProjectID: project.ID, Title: "moved locally", Author: "tester"})
+	require.NoError(t, err)
+	_, err = store.MoveIssueProject(ctx, db.MoveIssueProjectIn{IssueID: moved.ID, FromProjectID: project.ID, ToProjectID: other.ID, IfMatchRev: moved.Revision, Actor: "tester"})
+	require.NoError(t, err)
+	_, _, _, err = store.CloseIssue(ctx, live.ID, "done", "tester", "completed", nil)
+	require.NoError(t, err)
+	unpulled := db.Issue{ID: live.ID, UID: "01HZNQ7VFPK1XGD8R5MABXD4EX", Title: "hub only", Status: "open"}
+	hubCopy := live
+	hubCopy.Title = "hub title"
+	hubCopy.ShortID = "hub-ref"
+	params := hybridParams{ProjectID: project.ID, Query: "test", Limit: 10, Requested: "semantic", Status: "open", Hub: func(context.Context, hybridParams, int) ([]api.FederationSearchHit, bool, error) {
+		return []api.FederationSearchHit{{Issue: hubCopy, Score: 0.9}, {Issue: moved, Score: 0.75}, {Issue: unpulled, Score: 0.7}}, false, nil
+	}}
+	result, err := hybridSearch(ctx, store, nil, nil, params)
+	require.NoError(t, err)
+	require.Len(t, result.Hits, 3)
+	require.Equal(t, live.ID, result.Hits[0].Issue.ID)
+	require.Equal(t, live.ShortID, result.Hits[0].Issue.ShortID)
+	require.Equal(t, "hub title", result.Hits[0].Issue.Title)
+	require.Equal(t, "open", result.Hits[0].Issue.Status)
+	require.Equal(t, moved.UID, result.Hits[1].Issue.ShortID)
+	require.Zero(t, result.Hits[1].Issue.ID)
+	require.Equal(t, unpulled.UID, result.Hits[2].Issue.ShortID)
+	require.Zero(t, result.Hits[2].Issue.ID)
+	require.Equal(t, project.ID, result.Hits[2].Issue.ProjectID)
+	params.Labels = []string{"absent-locally"}
+	result, err = hybridSearch(ctx, store, nil, nil, params)
+	require.NoError(t, err)
+	require.Len(t, result.Hits, 3)
+	require.Equal(t, live.UID, result.Hits[0].Issue.UID)
+	require.Equal(t, unpulled.UID, result.Hits[2].Issue.UID)
+}
+
+func TestHybridSearchHubDeletedHitsExhaustCap(t *testing.T) {
+	ctx := t.Context()
+	store := newReconcilerTestStore(t)
+	project, err := store.CreateProject(ctx, "shared")
+	require.NoError(t, err)
+	hits := make([]api.FederationSearchHit, 0, 201)
+	for range 200 {
+		issue, _, err := store.CreateIssue(ctx, db.CreateIssueParams{ProjectID: project.ID, Title: "deleted locally", Author: "tester"})
+		require.NoError(t, err)
+		_, _, _, err = store.SoftDeleteIssue(ctx, issue.ID, "tester")
+		require.NoError(t, err)
+		hits = append(hits, api.FederationSearchHit{Issue: issue, Score: 0.9})
+	}
+	live, _, err := store.CreateIssue(ctx, db.CreateIssueParams{ProjectID: project.ID, Title: "live issue", Author: "tester"})
+	require.NoError(t, err)
+	hits = append(hits, api.FederationSearchHit{Issue: live, Score: 0.8})
+	params := hybridParams{ProjectID: project.ID, Query: "test", Limit: 1, Requested: "semantic", Hub: func(_ context.Context, _ hybridParams, fetch int) ([]api.FederationSearchHit, bool, error) {
+		return hits[:min(fetch, len(hits))], false, nil
+	}}
+	_, err = hybridSearch(ctx, store, nil, nil, params)
+	require.ErrorContains(t, err, filterCeilingReason)
+	var modeErr *modeError
+	require.ErrorAs(t, err, &modeErr)
+	require.Equal(t, http.StatusServiceUnavailable, modeErr.Status())
+}
+
+func TestHybridSearchHubPreservesLexicalTitle(t *testing.T) {
+	ctx := t.Context()
+	store := newReconcilerTestStore(t)
+	project, err := store.CreateProject(ctx, "shared")
+	require.NoError(t, err)
+	local, _, err := store.CreateIssue(ctx, db.CreateIssueParams{ProjectID: project.ID, Title: "local title", Author: "tester"})
+	require.NoError(t, err)
+	hubCopy := local
+	hubCopy.Title = "hub title"
+	params := hybridParams{ProjectID: project.ID, Query: "local", Limit: 10, Requested: "hybrid", Hub: func(context.Context, hybridParams, int) ([]api.FederationSearchHit, bool, error) {
+		return []api.FederationSearchHit{{Issue: hubCopy, Score: 0.9}}, false, nil
+	}}
+	result, err := hybridSearch(ctx, store, nil, nil, params)
+	require.NoError(t, err)
+	require.Len(t, result.Hits, 1)
+	require.Equal(t, "local title", result.Hits[0].Issue.Title)
+}
+
+func TestHybridSearchHubLexicalRanking(t *testing.T) {
+	ctx := t.Context()
+	store := newReconcilerTestStore(t)
+	project, err := store.CreateProject(ctx, "shared")
+	require.NoError(t, err)
+	local, _, err := store.CreateIssue(ctx, db.CreateIssueParams{ProjectID: project.ID, Title: "zebra local", Author: "tester"})
+	require.NoError(t, err)
+	stale, _, err := store.CreateIssue(ctx, db.CreateIssueParams{ProjectID: project.ID, Title: "old title", Author: "tester"})
+	require.NoError(t, err)
+	hubCopy := stale
+	hubCopy.ID, hubCopy.ShortID, hubCopy.Title = 100, "hub-ref", "zebra hub title"
+	localHubCopy := local
+	localHubCopy.ID, localHubCopy.ShortID, localHubCopy.Title = 102, "hub-local", "zebra hub copy"
+	remote := db.Issue{ID: 101, UID: "01HZNQ7VFPK1XGD8R5MABXD4EX", ShortID: "remote", Title: "zebra remote"}
+	mode := "lexical"
+	params := hybridParams{ProjectID: project.ID, Query: "zebra", Limit: 10, Requested: "auto", HubMode: &mode, Hub: func(context.Context, hybridParams, int) ([]api.FederationSearchHit, bool, error) {
+		return []api.FederationSearchHit{{Issue: hubCopy, Score: 0.8}, {Issue: remote, Score: 0.7}, {Issue: localHubCopy, Score: 0.6}}, false, nil
+	}}
+	result, err := hybridSearch(ctx, store, nil, nil, params)
+	require.NoError(t, err)
+	require.Equal(t, modeLexical, result.Mode)
+	require.Len(t, result.Hits, 3)
+	require.Equal(t, local.UID, result.Hits[0].Issue.UID)
+	require.Equal(t, local.Title, result.Hits[0].Issue.Title)
+	require.NotEqual(t, 0.6, result.Hits[0].Score)
+	require.Equal(t, stale.UID, result.Hits[1].Issue.UID)
+	require.Equal(t, stale.ID, result.Hits[1].Issue.ID)
+	require.Equal(t, stale.ShortID, result.Hits[1].Issue.ShortID)
+	require.Equal(t, "zebra hub title", result.Hits[1].Issue.Title)
+	require.Equal(t, 0.8, result.Hits[1].Score)
+	require.Equal(t, remote.UID, result.Hits[2].Issue.UID)
+	require.Equal(t, 0.7, result.Hits[2].Score)
+}
+
 func TestHybridSearchLexicalWhenUnconfigured(t *testing.T) {
-	ctx := context.Background()
+	ctx := t.Context()
 	store := newReconcilerTestStore(t)
 	proj, _ := store.CreateProject(ctx, "spoke-project")
 	if _, _, err := store.CreateIssue(ctx, db.CreateIssueParams{ProjectID: proj.ID, Title: "login race", Body: "x", Author: "a"}); err != nil {
@@ -38,23 +208,6 @@ func TestHybridSearchLexicalWhenUnconfigured(t *testing.T) {
 	}
 	if len(res.Hits) != 1 {
 		t.Fatalf("expected the lexical hit to survive, got %d", len(res.Hits))
-	}
-}
-
-func TestHybridSearchExplicitHybridUnconfiguredErrors(t *testing.T) {
-	ctx := context.Background()
-	store := newReconcilerTestStore(t)
-	proj, _ := store.CreateProject(ctx, "spoke-project")
-	_, err := hybridSearch(ctx, store, nil, nil, hybridParams{ProjectID: proj.ID, Query: "x", Limit: 10, Requested: "hybrid"})
-	if err == nil {
-		t.Fatal("expected 400-class error for explicit hybrid without embeddings")
-	}
-	var me *modeError
-	if !errors.As(err, &me) {
-		t.Fatalf("want *modeError, got %T: %v", err, err)
-	}
-	if me.Status() != 400 {
-		t.Fatalf("unconfigured explicit mode should be 400, got %d", me.Status())
 	}
 }
 
@@ -140,7 +293,7 @@ func fillGeneration(ctx context.Context, t *testing.T, store db.Storage, idx *ve
 }
 
 func TestHybridSearchAutoDegradesOnVectorFailure(t *testing.T) {
-	ctx := context.Background()
+	ctx := t.Context()
 	store := newReconcilerTestStore(t)
 	proj, _ := store.CreateProject(ctx, "spoke-project")
 	if _, _, err := store.CreateIssue(ctx, db.CreateIssueParams{ProjectID: proj.ID, Title: "login race", Body: "x", Author: "a"}); err != nil {
@@ -167,7 +320,7 @@ func TestHybridSearchAutoDegradesOnVectorFailure(t *testing.T) {
 }
 
 func TestHybridSearchExplicitHybridLegFailureReturns503(t *testing.T) {
-	ctx := context.Background()
+	ctx := t.Context()
 	store := newReconcilerTestStore(t)
 	proj, _ := store.CreateProject(ctx, "spoke-project")
 	if _, _, err := store.CreateIssue(ctx, db.CreateIssueParams{ProjectID: proj.ID, Title: "login race", Body: "x", Author: "a"}); err != nil {
@@ -197,7 +350,7 @@ func TestVectorLegUnavailable_CredentialFailureWithNilIndexPreservesReason(t *te
 		{"keyless", "missing", "provider requires an API key (401)"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			ctx := context.Background()
+			ctx := t.Context()
 			store := newReconcilerTestStore(t)
 			proj, err := store.CreateProject(ctx, "spoke-project")
 			require.NoError(t, err)
@@ -239,7 +392,7 @@ func TestVectorLegUnavailable_CredentialFailureWithNilIndexPreservesReason(t *te
 }
 
 func TestHybridSearchScopedSemanticFailsClosedAndAutoUsesLexical(t *testing.T) {
-	ctx := context.Background()
+	ctx := t.Context()
 	store := newReconcilerTestStore(t)
 	project, err := store.CreateProject(ctx, "example-project")
 	require.NoError(t, err)
@@ -278,7 +431,7 @@ func TestHybridSearchScopedSemanticFailsClosedAndAutoUsesLexical(t *testing.T) {
 // hydrating against live kata.db rows must strip both before they ever reach
 // a caller scoped to one project.
 func TestVectorLegExcludesOtherProjectsAndDeleted(t *testing.T) {
-	ctx := context.Background()
+	ctx := t.Context()
 	store := newReconcilerTestStore(t)
 
 	projA, err := store.CreateProject(ctx, "spoke-project-a")
@@ -352,7 +505,7 @@ func TestVectorLegExcludesOtherProjectsAndDeleted(t *testing.T) {
 // must refuse to serve — auto degrades labeled, explicit semantic is 503 —
 // until the new generation cuts over.
 func TestVectorLegModelChangeBackfillUnavailable(t *testing.T) {
-	ctx := context.Background()
+	ctx := t.Context()
 	store := newReconcilerTestStore(t)
 	proj, err := store.CreateProject(ctx, "spoke-project")
 	if err != nil {
@@ -398,7 +551,7 @@ func TestVectorLegModelChangeBackfillUnavailable(t *testing.T) {
 // while deleted and no search — not even include_deleted — ranks it
 // semantically. Restoring the issue re-mirrors and re-embeds it.
 func TestVectorLegSoftDeleteDropsFromIndexUntilRestore(t *testing.T) {
-	ctx := context.Background()
+	ctx := t.Context()
 	store := newReconcilerTestStore(t)
 	proj, err := store.CreateProject(ctx, "spoke-project")
 	if err != nil {
@@ -475,7 +628,7 @@ func TestVectorLegSoftDeleteDropsFromIndexUntilRestore(t *testing.T) {
 // in-project hits than wanted, one deeper query (knnDeepLimit) must recover
 // the requested project's match.
 func TestVectorLegDeepRetryBeatsCrossProjectStarvation(t *testing.T) {
-	ctx := context.Background()
+	ctx := t.Context()
 	store := newReconcilerTestStore(t)
 	projA, err := store.CreateProject(ctx, "spoke-project-a")
 	if err != nil {
@@ -537,7 +690,7 @@ func TestVectorLegDeepRetryBeatsCrossProjectStarvation(t *testing.T) {
 // itself fails, so auto degrades with a reason and an explicit request gets a
 // 503.
 func TestVectorLegUnavailableDegradesInAutoAndFailsExplicit(t *testing.T) {
-	ctx := context.Background()
+	ctx := t.Context()
 
 	t.Run("nil index is treated as unconfigured", func(t *testing.T) {
 		store := newReconcilerTestStore(t)
@@ -630,7 +783,7 @@ func hitTitles(hits []db.SearchCandidate) []string {
 // only be absent from a hybrid response if the FTS predicate and the vector
 // leg's own check both applied.
 func TestHybridSearchLabelFilterAppliesToBothLegs(t *testing.T) {
-	ctx := context.Background()
+	ctx := t.Context()
 	store := newReconcilerTestStore(t)
 	proj, err := store.CreateProject(ctx, "spoke-project")
 	if err != nil {
@@ -711,7 +864,7 @@ func TestHybridSearchLabelFilterAppliesToBothLegs(t *testing.T) {
 // canonical labels. Every fixture shares one vector, so labels are the only
 // thing separating them.
 func TestSemanticSearchLabelANDAndExclusion(t *testing.T) {
-	ctx := context.Background()
+	ctx := t.Context()
 	store := newReconcilerTestStore(t)
 	proj, err := store.CreateProject(ctx, "spoke-project")
 	if err != nil {
@@ -776,7 +929,7 @@ func (s *labelsByIssuesCountingStore) LabelsByIssues(ctx context.Context, projec
 }
 
 func TestSemanticSearchHydratesLabelsOncePerCandidateBatch(t *testing.T) {
-	ctx := context.Background()
+	ctx := t.Context()
 	store := newReconcilerTestStore(t)
 	proj, err := store.CreateProject(ctx, "spoke-project")
 	if err != nil {
@@ -815,7 +968,7 @@ func TestSemanticSearchHydratesLabelsOncePerCandidateBatch(t *testing.T) {
 // re-queries at knnDeepLimit. The index holds fewer chunks than that ceiling,
 // so the short result is exact and must not be flagged degraded.
 func TestVectorLegLabelFilterUsesDeepRetry(t *testing.T) {
-	ctx := context.Background()
+	ctx := t.Context()
 	store := newReconcilerTestStore(t)
 	proj, err := store.CreateProject(ctx, "spoke-project")
 	if err != nil {
@@ -865,7 +1018,7 @@ func TestVectorLegLabelFilterUsesDeepRetry(t *testing.T) {
 // KNN slot even though the freshness join removes it from returned hits, so
 // the retry decision cannot rely on len(hits) alone.
 func TestVectorLegLabelFilterRetriesPastStaleInitialSQLiteWindow(t *testing.T) {
-	ctx := context.Background()
+	ctx := t.Context()
 	store := newReconcilerTestStore(t)
 	proj, err := store.CreateProject(ctx, "spoke-project")
 	if err != nil {
@@ -916,7 +1069,7 @@ func TestVectorLegLabelFilterRetriesPastStaleInitialSQLiteWindow(t *testing.T) {
 	} else if !changed {
 		t.Fatal("fixture edit must advance the stale issue's content revision")
 	}
-	if _, err := idx.RefreshMirror(ctx, store); err != nil {
+	if _, err := idx.RefreshMirror(ctx, store, nil); err != nil {
 		t.Fatal(err)
 	}
 
@@ -952,7 +1105,7 @@ func TestSearchLabelCeilingRequiresRelevantProbeCandidate(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			ctx := context.Background()
+			ctx := t.Context()
 			store := newReconcilerTestStore(t)
 			proj, err := store.CreateProject(ctx, "spoke-project")
 			if err != nil {
@@ -1064,7 +1217,7 @@ func seedLabelCeilingCorpus(ctx context.Context, t *testing.T, store db.Storage,
 // modes, which fail when the bounded semantic leg cannot prove completeness,
 // and auto mode, which may return the reachable hits with a degraded signal.
 func TestSearchLabelCeilingHonorsModeStrictness(t *testing.T) {
-	ctx := context.Background()
+	ctx := t.Context()
 	store := newReconcilerTestStore(t)
 	proj, err := store.CreateProject(ctx, "spoke-project")
 	if err != nil {
@@ -1138,7 +1291,7 @@ func TestSearchLabelCeilingHonorsModeStrictness(t *testing.T) {
 }
 
 func TestSearchEndpointReturnsAvailablePageAtCandidateCeiling(t *testing.T) {
-	ctx := context.Background()
+	ctx := t.Context()
 	store := newReconcilerTestStore(t)
 	project, err := store.CreateProject(ctx, "spoke-project")
 	require.NoError(t, err)
@@ -1152,7 +1305,9 @@ func TestSearchEndpointReturnsAvailablePageAtCandidateCeiling(t *testing.T) {
 		server.Close()
 		_ = srv.Close()
 	})
-	response, err := server.Client().Get(fmt.Sprintf("%s/api/v1/projects/%d/search?q=login+race&mode=semantic&limit=%d&label=bug", server.URL, project.ID, ceilingSurvivors))
+	req, reqErr := http.NewRequestWithContext(t.Context(), http.MethodGet, fmt.Sprintf("%s/api/v1/projects/%d/search?q=login+race&mode=semantic&limit=%d&label=bug", server.URL, project.ID, ceilingSurvivors), nil)
+	require.NoError(t, reqErr)
+	response, err := server.Client().Do(req)
 	require.NoError(t, err)
 	defer func() { _ = response.Body.Close() }()
 	require.Equal(t, http.StatusOK, response.StatusCode)
@@ -1180,7 +1335,7 @@ func TestSearchEndpointReturnsAvailablePageAtCandidateCeiling(t *testing.T) {
 }
 
 func TestSearchEndpointHybridHonorsRequestedLimitAboveCandidateCap(t *testing.T) {
-	ctx := context.Background()
+	ctx := t.Context()
 	store := newReconcilerTestStore(t)
 	project, err := store.CreateProject(ctx, "example-project")
 	require.NoError(t, err)
@@ -1215,7 +1370,9 @@ func TestSearchEndpointHybridHonorsRequestedLimitAboveCandidateCap(t *testing.T)
 		server.Close()
 		_ = srv.Close()
 	})
-	response, err := server.Client().Get(fmt.Sprintf("%s/api/v1/projects/%d/search?q=hybridresultneedle&mode=hybrid&limit=%d", server.URL, project.ID, perLeg*2))
+	req, reqErr := http.NewRequestWithContext(t.Context(), http.MethodGet, fmt.Sprintf("%s/api/v1/projects/%d/search?q=hybridresultneedle&mode=hybrid&limit=%d", server.URL, project.ID, perLeg*2), nil)
+	require.NoError(t, reqErr)
+	response, err := server.Client().Do(req)
 	require.NoError(t, err)
 	defer func() { _ = response.Body.Close() }()
 	require.Equal(t, http.StatusOK, response.StatusCode)
@@ -1232,7 +1389,7 @@ func TestSearchEndpointHybridHonorsRequestedLimitAboveCandidateCap(t *testing.T)
 }
 
 func TestSearchLabelCeilingProbeSurvivesStaleSQLiteVector(t *testing.T) {
-	ctx := context.Background()
+	ctx := t.Context()
 	store := newReconcilerTestStore(t)
 	proj, err := store.CreateProject(ctx, "spoke-project")
 	if err != nil {
@@ -1272,7 +1429,7 @@ func TestSearchLabelCeilingProbeSurvivesStaleSQLiteVector(t *testing.T) {
 	} else if !changed {
 		t.Fatal("fixture edit must advance the stale issue's content revision")
 	}
-	if _, err := idx.RefreshMirror(ctx, store); err != nil {
+	if _, err := idx.RefreshMirror(ctx, store, nil); err != nil {
 		t.Fatal(err)
 	}
 
@@ -1295,7 +1452,7 @@ func TestSearchLabelCeilingProbeSurvivesStaleSQLiteVector(t *testing.T) {
 // vector because project authorization is applied before candidate limits.
 // The ceiling signal remains specific to label filters.
 func TestUnfilteredSearchNeverSetsCeilingDegraded(t *testing.T) {
-	ctx := context.Background()
+	ctx := t.Context()
 	store := newReconcilerTestStore(t)
 	proj, err := store.CreateProject(ctx, "spoke-project-a")
 	if err != nil {

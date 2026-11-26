@@ -8,23 +8,30 @@ publish a release. Release operators should use the external release process.
 
 ## Container image
 
-The GoReleaser `dockers_v2` pipe selects the ordinary `kata` release binary and
-builds `ghcr.io/kenn-io/kata:<version>` for Linux amd64 and arm64. Its Dockerfile
-copies the prebuilt binary from the platform-specific context and runs it
-directly as UID/GID `1000`, with `/data` as the Kata home. Runtime setup belongs
-to Kata's env/flag interface; the image has no entrypoint wrapper or config seed.
+Kata defines its image; the external release process builds and publishes it as
+`ghcr.io/kenn-io/kata:<version>`. `docker-bake.hcl` declares an `image` target
+for local builds and `oci-amd64` and `oci-arm64` targets that write one OCI
+archive per platform to `OCI_OUTPUT_DIR`. The targets read `VERSION`,
+`OCI_VERSION`, `COMMIT`, `REVISION`, and `BUILD_DATE` for the binary version
+and image labels. GoReleaser does not build images.
 
-The external publisher must provision Docker buildx, arm64 emulation when
-needed, and write access to that GHCR repository. Publish through the existing
-external release process. The repository's snapshot check builds local images
-and exercises their version, user, env-only foreground startup, health probes,
-token permissions, and scheduled backups without publishing. `goreleaser check`
-also validates the configuration but still exits nonzero for the existing,
-deprecated `brews` pipe; the snapshot check exercises that pipe too.
+`docker/release/Dockerfile` builds the web bundle and a static `kata` binary
+from source, then runs it directly as UID/GID `1000` with `/data` as the Kata
+home. Runtime setup belongs to Kata's env/flag interface; the image has no
+entrypoint wrapper or config seed.
 
-See [containers](../operations/containers.md) for operator setup. These image
-and environment features require a matching upstream release before an app
-store can remove its packaging hooks and select the published image.
+To build a local image:
+
+```sh
+docker buildx bake image --load --set image.tags=kata:local
+```
+
+The workflow-validation check builds both platform archives, loads the native
+image, and exercises its version, user, embedded web UI, env-only foreground
+startup, health probes, token permissions, and scheduled backups without
+publishing.
+
+See [containers](../operations/containers.md) for operator setup.
 
 ## Building packages
 
@@ -47,6 +54,18 @@ derive a version. Without the `Version` linker value, `kata version` reports
 architecture-specific packages report the same value. `Commit` may remain
 `unknown` when building with `-buildvcs=false`.
 
+From a clone, `make homebrew` runs the normal `make build` steps with cgo
+enabled and `Distribution=homebrew`. `VERSION`, `COMMIT`, `BUILD_DATE`, and
+`BINDIR` (default `.`) can be set on the command line:
+
+```sh
+make homebrew VERSION=v0.14.2 BUILD_DATE=2026-08-08T00:00:00Z BINDIR=/path/to/bin
+```
+
+Other package managers can set their own value with
+`make build DISTRIBUTION=example-pkg`. The default empty `DISTRIBUTION` keeps
+`kata update` enabled.
+
 ## Distribution values
 
 Kata recognizes these package-owner values:
@@ -54,14 +73,15 @@ Kata recognizes these package-owner values:
 | Value | Owner | Upgrade path |
 | --- | --- | --- |
 | empty | Source build or ordinary Kata release archive | `kata update` |
+| `kenn` | Official direct-download Kata build | `kata update` |
 | `homebrew` | Official Homebrew tap or Homebrew Core | `brew upgrade kata` |
 | `deb` | Kata `.deb` package | Install the newer `.deb` with the system package manager |
 | `rpm` | Kata `.rpm` package | Install the newer `.rpm` with the system package manager |
 
 Third-party packagers should set a stable, recognizable non-empty value such
-as `nixpkgs` or `arch`. Any non-empty value makes install-capable forms of
-`kata update` fail with a usage error before checking the network or writing a
-file. `kata update --check` remains available and reports the owning
+as `nixpkgs` or `arch`. Any value other than empty or `kenn` makes
+install-capable forms of `kata update` fail with a usage error before checking
+the network or writing a file. `kata update --check` remains available and reports the owning
 distribution plus package-manager guidance. `kata version --json` exposes the
 value as `distribution` for support diagnostics.
 
@@ -87,19 +107,6 @@ dedicated source archive includes vendored Go dependencies as well as the
 production assets, so package builds need neither Node/Bun nor network access.
 Build that archive with `-mod=vendor`; release verification enforces this path
 with an empty module cache and `GOPROXY=off`.
-
-## Telemetry
-
-Official archives and package-manager builds use the same anonymous telemetry
-policy. Do not add distribution-specific telemetry behavior. Users can opt out
-before starting the daemon:
-
-```sh
-export KATA_TELEMETRY_ENABLED=0
-```
-
-See [Configuration](../reference/configuration.md#telemetry) for the emitted
-events and excluded data.
 
 ## Official tap publishing
 

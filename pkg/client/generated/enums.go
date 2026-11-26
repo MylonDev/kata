@@ -50,13 +50,14 @@ type CaptureTelemetryEventResponseBodyStatus string
 
 const (
 	Disabled CaptureTelemetryEventResponseBodyStatus = "disabled"
+	Full     CaptureTelemetryEventResponseBodyStatus = "full"
 	Queued   CaptureTelemetryEventResponseBodyStatus = "queued"
 )
 
 // Validate checks if the CaptureTelemetryEventResponseBodyStatus value is valid
 func (c CaptureTelemetryEventResponseBodyStatus) Validate() error {
 	switch c {
-	case Disabled, Queued:
+	case Disabled, Full, Queued:
 		return nil
 	default:
 		return runtime.NewValidationErrorsFromString("Enum", fmt.Sprintf("must be a valid CaptureTelemetryEventResponseBodyStatus value, got: %v", c))
@@ -390,6 +391,25 @@ func (f FederationRootKeyRepinResultStatus) Validate() error {
 	}
 }
 
+// FederationSyncRetryReason refused: the hub rejected the credential (401 or 403); it waits up to 15 minutes between attempts, or longer when the hub also sent Retry-After, and retries at once when the credential or binding changes. unavailable: the hub throttled the request or was unavailable (429 or 503); it waits up to 5 minutes, or longer when the hub sent Retry-After. relay_cross_project_links: a relay hub refused the project's cross-project issue links.
+type FederationSyncRetryReason string
+
+const (
+	FederationSyncRetryReasonUnavailable FederationSyncRetryReason = "unavailable"
+	Refused                              FederationSyncRetryReason = "refused"
+	RelayCrossProjectLinks               FederationSyncRetryReason = "relay_cross_project_links"
+)
+
+// Validate checks if the FederationSyncRetryReason value is valid
+func (f FederationSyncRetryReason) Validate() error {
+	switch f {
+	case FederationSyncRetryReasonUnavailable, Refused, RelayCrossProjectLinks:
+		return nil
+	default:
+		return runtime.NewValidationErrorsFromString("Enum", fmt.Sprintf("must be a valid FederationSyncRetryReason value, got: %v", f))
+	}
+}
+
 type IdleShutdownHealthState string
 
 const (
@@ -516,6 +536,25 @@ func (l ListGlobalIssueOutVerification) Validate() error {
 		return nil
 	default:
 		return runtime.NewValidationErrorsFromString("Enum", fmt.Sprintf("must be a valid ListGlobalIssueOutVerification value, got: %v", l))
+	}
+}
+
+type LocalEmbeddingsStatusProvider string
+
+const (
+	BuiltIn                           LocalEmbeddingsStatusProvider = "built_in"
+	LocalEmbeddingsStatusProviderNone LocalEmbeddingsStatusProvider = "none"
+	Ollama                            LocalEmbeddingsStatusProvider = "ollama"
+	Other                             LocalEmbeddingsStatusProvider = "other"
+)
+
+// Validate checks if the LocalEmbeddingsStatusProvider value is valid
+func (l LocalEmbeddingsStatusProvider) Validate() error {
+	switch l {
+	case BuiltIn, LocalEmbeddingsStatusProviderNone, Ollama, Other:
+		return nil
+	default:
+		return runtime.NewValidationErrorsFromString("Enum", fmt.Sprintf("must be a valid LocalEmbeddingsStatusProvider value, got: %v", l))
 	}
 }
 
@@ -747,23 +786,6 @@ func (t TokenScopeOutKind) Validate() error {
 	}
 }
 
-type TranscriptAgent string
-
-const (
-	Claude TranscriptAgent = "claude"
-	Codex  TranscriptAgent = "codex"
-)
-
-// Validate checks if the TranscriptAgent value is valid
-func (t TranscriptAgent) Validate() error {
-	switch t {
-	case Claude, Codex:
-		return nil
-	default:
-		return runtime.NewValidationErrorsFromString("Enum", fmt.Sprintf("must be a valid TranscriptAgent value, got: %v", t))
-	}
-}
-
 type UICapabilitiesUpdates string
 
 const (
@@ -889,6 +911,23 @@ func (o OfferRelayDeliveriesQueryStream) Validate() error {
 	}
 }
 
+type SearchFederationProjectQueryStatus string
+
+const (
+	SearchFederationProjectQueryStatusClosed SearchFederationProjectQueryStatus = "closed"
+	SearchFederationProjectQueryStatusOpen   SearchFederationProjectQueryStatus = "open"
+)
+
+// Validate checks if the SearchFederationProjectQueryStatus value is valid
+func (s SearchFederationProjectQueryStatus) Validate() error {
+	switch s {
+	case SearchFederationProjectQueryStatusClosed, SearchFederationProjectQueryStatusOpen:
+		return nil
+	default:
+		return runtime.NewValidationErrorsFromString("Enum", fmt.Sprintf("must be a valid SearchFederationProjectQueryStatus value, got: %v", s))
+	}
+}
+
 type ListIssuesQueryStatus string
 
 const (
@@ -964,6 +1003,24 @@ func (i IssuePlanningDatesQueryKind) Validate() error {
 	}
 }
 
+// ReadyIssuesQuerySort priority = priority ascending, unprioritized last, then updated_at descending and id descending; empty preserves ready order
+type ReadyIssuesQuerySort string
+
+const (
+	Priority                  ReadyIssuesQuerySort = "priority"
+	ReadyIssuesQuerySortEmpty ReadyIssuesQuerySort = ""
+)
+
+// Validate checks if the ReadyIssuesQuerySort value is valid
+func (r ReadyIssuesQuerySort) Validate() error {
+	switch r {
+	case Priority, ReadyIssuesQuerySortEmpty:
+		return nil
+	default:
+		return runtime.NewValidationErrorsFromString("Enum", fmt.Sprintf("must be a valid ReadyIssuesQuerySort value, got: %v", r))
+	}
+}
+
 // SearchIssuesQuerySort oldest selects exhaustive creation-ordered lexical pages; omit for relevance ranking
 type SearchIssuesQuerySort string
 
@@ -1016,6 +1073,24 @@ func (s SearchIssuesQueryMode) Validate() error {
 		return nil
 	default:
 		return runtime.NewValidationErrorsFromString("Enum", fmt.Sprintf("must be a valid SearchIssuesQueryMode value, got: %v", s))
+	}
+}
+
+// ReadyIssuesGlobalQuerySort priority = priority ascending, unprioritized last, then updated_at descending and id descending; empty preserves ready order
+type ReadyIssuesGlobalQuerySort string
+
+const (
+	ReadyIssuesGlobalQuerySortEmpty    ReadyIssuesGlobalQuerySort = ""
+	ReadyIssuesGlobalQuerySortPriority ReadyIssuesGlobalQuerySort = "priority"
+)
+
+// Validate checks if the ReadyIssuesGlobalQuerySort value is valid
+func (r ReadyIssuesGlobalQuerySort) Validate() error {
+	switch r {
+	case ReadyIssuesGlobalQuerySortEmpty, ReadyIssuesGlobalQuerySortPriority:
+		return nil
+	default:
+		return runtime.NewValidationErrorsFromString("Enum", fmt.Sprintf("must be a valid ReadyIssuesGlobalQuerySort value, got: %v", r))
 	}
 }
 

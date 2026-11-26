@@ -5,10 +5,14 @@ import type { RelayHandshake } from './relayHandshake.ts'
 
 export interface ProjectFederationBody {
   baseline_through_event_id: number
+  /** Supports native recurring job writes using direct project-scoped push enrollments. */
+  native_cron_writes?: boolean
   project_id: number
   project_name: string
   project_uid: string
   relay?: RelayHandshake
+  /** True when relay_protocol_version was requested and all existing cross-project links are allowed within the shared group. Older daemons omit it. */
+  relay_links_checked?: boolean
   replay_horizon_event_id: number
   [key: string]: unknown
 }

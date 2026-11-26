@@ -1,12 +1,15 @@
 package embedding
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
+	"io"
 	"math"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
@@ -37,7 +40,7 @@ func TestEmbedNormalizesVectors(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	vecs, err := c.Embed(context.Background(), []string{"hello"})
+	vecs, err := c.Embed(t.Context(), []string{"hello"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -54,7 +57,7 @@ func TestEmbedRejectsNullComponent(t *testing.T) {
 	srv := newFakeServer(t, 200, `{"data":[{"embedding":[0.5,null]}]}`, "")
 	defer srv.Close()
 	c, _ := New(Config{BaseURL: srv.URL, Model: "m", Dims: 2})
-	_, err := c.Embed(context.Background(), []string{"x"})
+	_, err := c.Embed(t.Context(), []string{"x"})
 	if err == nil || !strings.Contains(err.Error(), "null") {
 		t.Fatalf("want null-component error, got %v", err)
 	}
@@ -66,7 +69,7 @@ func TestEmbedRejectsZeroNormVector(t *testing.T) {
 	srv := newFakeServer(t, 200, `{"data":[{"embedding":[0,0]}]}`, "")
 	defer srv.Close()
 	c, _ := New(Config{BaseURL: srv.URL, Model: "m", Dims: 2})
-	_, err := c.Embed(context.Background(), []string{"x"})
+	_, err := c.Embed(t.Context(), []string{"x"})
 	if err == nil || !strings.Contains(err.Error(), "zero norm") {
 		t.Fatalf("want zero-norm error, got %v", err)
 	}
@@ -76,7 +79,7 @@ func TestEmbedDimsMismatchErrors(t *testing.T) {
 	srv := newFakeServer(t, 200, `{"data":[{"embedding":[1,2,3]}]}`, "")
 	defer srv.Close()
 	c, _ := New(Config{BaseURL: srv.URL, Model: "m", Dims: 2})
-	_, err := c.Embed(context.Background(), []string{"x"})
+	_, err := c.Embed(t.Context(), []string{"x"})
 	if err == nil {
 		t.Fatal("expected dims-mismatch error")
 	}
@@ -86,7 +89,7 @@ func TestEmbed401IsDefinitive(t *testing.T) {
 	srv := newFakeServer(t, 401, `{"error":"bad key"}`, "")
 	defer srv.Close()
 	c, _ := New(Config{BaseURL: srv.URL, Model: "m", Dims: 2})
-	_, err := c.Embed(context.Background(), []string{"x"})
+	_, err := c.Embed(t.Context(), []string{"x"})
 	var apiErr *embedclient.APIError
 	if !errors.As(err, &apiErr) || !apiErr.CredentialsRejected() {
 		t.Fatalf("want definitive APIError, got %v", err)
@@ -97,7 +100,7 @@ func TestEmbed429CarriesRetryAfter(t *testing.T) {
 	srv := newFakeServer(t, 429, `{}`, "7")
 	defer srv.Close()
 	c, _ := New(Config{BaseURL: srv.URL, Model: "m", Dims: 2})
-	_, err := c.Embed(context.Background(), []string{"x"})
+	_, err := c.Embed(t.Context(), []string{"x"})
 	var apiErr *embedclient.APIError
 	if !errors.As(err, &apiErr) {
 		t.Fatalf("want APIError, got %v", err)
@@ -118,7 +121,7 @@ func TestEmbed429RetryAfterHTTPDate(t *testing.T) {
 	srv := newFakeServer(t, 429, `{}`, future)
 	defer srv.Close()
 	c, _ := New(Config{BaseURL: srv.URL, Model: "m", Dims: 2})
-	_, err := c.Embed(context.Background(), []string{"x"})
+	_, err := c.Embed(t.Context(), []string{"x"})
 	var apiErr *embedclient.APIError
 	if !errors.As(err, &apiErr) {
 		t.Fatalf("want APIError, got %v", err)
@@ -139,7 +142,7 @@ func TestEmbed429RetryAfterPastHTTPDateClampsToZero(t *testing.T) {
 	srv := newFakeServer(t, 429, `{}`, past)
 	defer srv.Close()
 	c, _ := New(Config{BaseURL: srv.URL, Model: "m", Dims: 2})
-	_, err := c.Embed(context.Background(), []string{"x"})
+	_, err := c.Embed(t.Context(), []string{"x"})
 	var apiErr *embedclient.APIError
 	if !errors.As(err, &apiErr) {
 		t.Fatalf("want APIError, got %v", err)
@@ -183,7 +186,7 @@ func TestEmbedBatchesPreserveOrder(t *testing.T) {
 		t.Fatal(err)
 	}
 	inputs := []string{"0", "1", "2", "3", "4"}
-	vecs, err := c.Embed(context.Background(), inputs)
+	vecs, err := c.Embed(t.Context(), inputs)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -211,7 +214,7 @@ func TestEmbedKeyOnlyToConfiguredOrigin(t *testing.T) {
 	}))
 	defer srv.Close()
 	c, _ := New(Config{BaseURL: srv.URL, Model: "m", Dims: 2, Credential: config.EmbeddingCredential{Key: "secret", Source: "inline"}})
-	if _, err := c.Embed(context.Background(), []string{"x"}); err != nil {
+	if _, err := c.Embed(t.Context(), []string{"x"}); err != nil {
 		t.Fatal(err)
 	}
 	if gotAuth != "Bearer secret" {
@@ -241,6 +244,19 @@ func TestGenerationFingerprintComponents(t *testing.T) {
 	if len(fps) != 3 {
 		t.Fatalf("model/salt must each change the fingerprint, got %d distinct", len(fps))
 	}
+	cfg := Config{BaseURL: "https://example.com/publishers/google/models", Model: "gemini-embedding-001", Dims: 4}
+	openai, err := New(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg.API = "vertex"
+	vertex, err := New(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if vertex.Generation().Fingerprint() == openai.Generation().Fingerprint() {
+		t.Fatal("Vertex and OpenAI must use separate generations")
+	}
 }
 
 func TestEncodeFuncRecoversPanic(t *testing.T) {
@@ -249,7 +265,7 @@ func TestEncodeFuncRecoversPanic(t *testing.T) {
 	// nil ctx makes http.NewRequestWithContext panic-free but forcing a panic
 	// requires a hostile transport; instead verify the recover wrapper directly.
 	c.http.Transport = roundTripperFunc(func(*http.Request) (*http.Response, error) { panic("boom") })
-	_, err := enc(context.Background(), []string{"x"})
+	_, err := enc(t.Context(), []string{"x"})
 	if err == nil || !strings.Contains(err.Error(), "encoder panic") {
 		t.Fatalf("want recovered panic error, got %v", err)
 	}
@@ -276,7 +292,7 @@ func TestEmbedRejectsCrossOriginRedirectWithoutAPIKey(t *testing.T) {
 	if err != nil {
 		t.Fatalf("new embedding client: %v", err)
 	}
-	_, err = c.Embed(context.Background(), []string{"x"})
+	_, err = c.Embed(t.Context(), []string{"x"})
 	if err == nil {
 		t.Fatal("expected cross-origin redirect to be rejected without an API key")
 	}
@@ -287,3 +303,104 @@ func TestEmbedRejectsCrossOriginRedirectWithoutAPIKey(t *testing.T) {
 		t.Fatalf("error = %v, want origin context", err)
 	}
 }
+
+func TestEmbedTimeoutSplitsBatch(t *testing.T) {
+	var sizes []int
+	c, err := New(Config{BaseURL: "http://127.0.0.1:1234/v1", Model: "m", Dims: 2, BatchSize: 4})
+	if err != nil {
+		t.Fatal(err)
+	}
+	c.http.Transport = roundTripperFunc(func(r *http.Request) (*http.Response, error) {
+		var req struct {
+			Input []string `json:"input"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			return nil, err
+		}
+		sizes = append(sizes, len(req.Input))
+		if len(req.Input) > 2 {
+			return nil, &timeoutError{}
+		}
+		data := make([]map[string]any, len(req.Input))
+		for i := range data {
+			data[i] = map[string]any{"embedding": []float32{1, 0}}
+		}
+		body, err := json.Marshal(map[string]any{"data": data})
+		if err != nil {
+			return nil, err
+		}
+		return &http.Response{StatusCode: 200, Header: make(http.Header), Body: io.NopCloser(bytes.NewReader(body))}, nil
+	})
+	vectors, err := c.Embed(t.Context(), []string{"a", "b", "c", "d"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(vectors) != 4 || !slices.Equal(sizes, []int{4, 2, 2}) {
+		t.Fatalf("vectors %v, request sizes %v", vectors, sizes)
+	}
+}
+
+func TestRemoteTimeoutDefault(t *testing.T) {
+	c, err := New(Config{BaseURL: "http://127.0.0.1:1234/v1", Model: "m"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if c.http.Timeout != 30*time.Second {
+		t.Fatalf("timeout = %s, want 30s", c.http.Timeout)
+	}
+}
+
+func TestEmbedTimeoutMessage(t *testing.T) {
+	c, err := New(Config{BaseURL: "http://127.0.0.1:1234/v1", Model: "m", Dims: 2})
+	if err != nil {
+		t.Fatal(err)
+	}
+	c.http.Transport = roundTripperFunc(func(*http.Request) (*http.Response, error) {
+		return nil, &timeoutError{}
+	})
+	_, err = c.Embed(t.Context(), []string{"a"})
+	if err == nil || !strings.Contains(err.Error(), "embed request timed out") {
+		t.Fatalf("expected timeout message, got %v", err)
+	}
+}
+
+func TestEmbedRetryUsesSmallerBatchAfterTimeout(t *testing.T) {
+	testEmbedRetryAfterTimeout(t, Config{Endpoint: func(context.Context) (string, error) { return "http://127.0.0.1:1234/v1", nil }, Model: "m", Dims: 2, BatchSize: 4}, []int{4, 2, 1, 1})
+}
+
+func TestConfiguredEmbedRetryKeepsBatchAfterTimeout(t *testing.T) {
+	testEmbedRetryAfterTimeout(t, Config{BaseURL: "http://127.0.0.1:1234/v1", Model: "m", Dims: 2, BatchSize: 4}, []int{4, 2, 1, 4, 2, 1})
+}
+
+func testEmbedRetryAfterTimeout(t *testing.T, cfg Config, want []int) {
+	t.Helper()
+	var sizes []int
+	c, err := New(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	c.http.Transport = roundTripperFunc(func(r *http.Request) (*http.Response, error) {
+		var req struct {
+			Input []string `json:"input"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			return nil, err
+		}
+		sizes = append(sizes, len(req.Input))
+		return nil, &timeoutError{}
+	})
+	for range 2 {
+		_, err := c.Embed(t.Context(), []string{"a", "b", "c", "d"})
+		if err == nil {
+			t.Fatal("expected timeout")
+		}
+	}
+	if !slices.Equal(sizes, want) {
+		t.Fatalf("request sizes = %v, want %v", sizes, want)
+	}
+}
+
+type timeoutError struct{}
+
+func (*timeoutError) Error() string { return "timeout" }
+func (*timeoutError) Timeout() bool { return true }
