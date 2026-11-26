@@ -198,7 +198,7 @@ For what to work on next, use kata ready or kata next instead.`,
 				count, err := apiClient.ListAllIssuesWithResponse(ctx, &generated.ListAllIssuesRequestOptions{Query: &probe})
 				if err == nil && count.JSON200 != nil && count.JSON200.Total != nil && *count.JSON200.Total > 0 {
 					commands, err := retryCommand(cmd, "list", []string{"--status", "all"}, []string{"all", "sort", "limit", "include-total",
-						"priority", "max-priority", "priority-unset", "unowned", "owner", "label", "no-label", "meta"})
+						"priority", "max-priority", "priority-unset", "unowned", "owner", "label", "no-label", "meta", "parent"})
 					if err != nil {
 						return err
 					}
@@ -209,7 +209,7 @@ For what to work on next, use kata ready or kata next instead.`,
 					message := fmt.Sprintf("no %s issues; %d %s; see %s", status, *count.JSON200.Total, opposite, next)
 					// The count applies the same filters, so it says nothing about
 					// issues outside them.
-					if params.Priority != nil || params.MaxPriority != nil || unowned || owner != "" || len(labels)+len(noLabels)+len(meta) > 0 {
+					if params.Priority != nil || params.MaxPriority != nil || unowned || owner != "" || parentUID != "" || len(labels)+len(noLabels)+len(meta) > 0 {
 						message = fmt.Sprintf("no %s issues match the filters; %d %s match; see %s", status, *count.JSON200.Total, opposite, next)
 					}
 					if bs, err = reportHint(cmd, bs, cliHint{Code: "excluded_" + opposite, Message: message, Next: next}); err != nil {

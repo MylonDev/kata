@@ -155,6 +155,22 @@ func TestList_Parent(t *testing.T) {
 		}
 	})
 
+	t.Run("empty-result hint keeps the parent filter", func(t *testing.T) {
+		finished := createIssue(t, env, projectID, "finished parent")
+		doneChild := createIssue(t, env, projectID, "done child")
+		createLinkViaHTTP(t, env, projectID, doneChild, "parent", finished)
+		require.NoError(t, closeIssueHTTP(ctx, env, projectID, doneChild))
+
+		var got struct {
+			Hints []cliHint `json:"hints"`
+		}
+		require.NoError(t, json.Unmarshal([]byte(runCLI(t, env, dir, "--json", "list", "--parent", finished)), &got))
+		require.Len(t, got.Hints, 1)
+		assert.Equal(t, "excluded_closed", got.Hints[0].Code)
+		assert.Contains(t, got.Hints[0].Message, "no open issues match the filters; 1 closed match; see ")
+		assert.Contains(t, got.Hints[0].Next, "--parent "+finished)
+	})
+
 	t.Run("empty parent is rejected", func(t *testing.T) {
 		_, err := runCLICapture(t, env, dir, "list", "--parent", "")
 		ce := requireCLIError(t, err, ExitValidation)
