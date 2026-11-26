@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -18,6 +19,50 @@ import (
 	"go.kenn.io/kata/internal/config"
 	"go.kenn.io/kata/internal/db"
 )
+
+type observedDoneContext struct {
+	context.Context
+	observed chan struct{}
+}
+
+func (c observedDoneContext) Done() <-chan struct{} {
+	select {
+	case c.observed <- struct{}{}:
+	default:
+	}
+	return c.Context.Done()
+}
+
+func TestWebDaemonHealthRetriesCanceledSharedProbe(t *testing.T) {
+	started := make(chan struct{})
+	var requests atomic.Int64
+	hub := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if requests.Add(1) == 1 {
+			close(started)
+			<-r.Context().Done()
+			return
+		}
+		_, _ = fmt.Fprintf(w, `{"web_ui_contract_version":%q}`, api.UISnapshotContractVersion)
+	}))
+	t.Cleanup(hub.Close)
+	gateway := &webDaemonGateway{health: make(map[string]webDaemonHealthEntry), inflight: make(map[string]*webDaemonInflightProbe)}
+	target := resolvedWebDaemon{id: "hub", baseURL: hub.URL, allowInsecure: true}
+	owner, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	ownerDone := make(chan string, 1)
+	go func() { ownerDone <- gateway.daemonHealth(owner, target, true) }()
+	<-started
+	joined := make(chan struct{}, 1)
+	waiterDone := make(chan string, 1)
+	go func() {
+		waiterDone <- gateway.daemonHealth(observedDoneContext{Context: t.Context(), observed: joined}, target, false)
+	}()
+	<-joined
+	cancel()
+	<-ownerDone
+	assert.Equal(t, "connected", <-waiterDone)
+	assert.EqualValues(t, 2, requests.Load())
+}
 
 func TestWebDaemonGatewayAppliesWebLocalProjectPolicyBeforeForwarding(t *testing.T) {
 	var calls int
@@ -55,7 +100,7 @@ func TestWebDaemonGatewayAppliesWebLocalProjectPolicyBeforeForwarding(t *testing
 		{name: "replace", body: `{"name":"example-project","replace":true,"actor":"user-a"}`, want: http.StatusForbidden},
 	} {
 		t.Run(test.name, func(t *testing.T) {
-			request := httptest.NewRequest(http.MethodPost,
+			request := httptest.NewRequestWithContext(t.Context(), http.MethodPost,
 				"http://127.0.0.1:27123/api/v1/ui/proxy/api/v1/projects", bytes.NewBufferString(test.body))
 			request.Host = "127.0.0.1:27123"
 			request.RemoteAddr = "127.0.0.1:40123"
@@ -72,7 +117,11 @@ func TestWebDaemonGatewayAppliesWebLocalProjectPolicyBeforeForwarding(t *testing
 			assert.Equal(t, test.want, response.Code, response.Body.String())
 		})
 	}
-	assert.Equal(t, 1, calls)
+	linkResponse := authorizedGatewayRequest(t, handler, manager, issued, http.MethodPost,
+		"/api/v1/projects/7/issues/abc4/attachments/links",
+		strings.NewReader(`{"node_id":42,"actor":"user-a"}`), "")
+	assert.Equal(t, http.StatusNoContent, linkResponse.Code, linkResponse.Body.String())
+	assert.Equal(t, 2, calls)
 }
 
 func TestWebDaemonRestrictedRosterFallsBackToLocalMux(t *testing.T) {
@@ -88,7 +137,7 @@ func TestWebDaemonRestrictedRosterFallsBackToLocalMux(t *testing.T) {
 		WithPrincipal(t.Context(), Principal{Kind: PrincipalWebLocal}),
 		[]string{"example-project-uid"},
 	)
-	request := httptest.NewRequest(http.MethodGet, "http://127.0.0.1/api/v1/ui/daemons", nil).WithContext(ctx)
+	request := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "http://127.0.0.1/api/v1/ui/daemons", nil).WithContext(ctx)
 	roster := httptest.NewRecorder()
 	gateway.list(roster, request)
 	require.Equal(t, http.StatusOK, roster.Code)
@@ -101,13 +150,94 @@ func TestWebDaemonRestrictedRosterFallsBackToLocalMux(t *testing.T) {
 	assert.True(t, listed.Daemons[0].Local)
 	assert.True(t, listed.Daemons[0].Default)
 
-	proxyRequest := httptest.NewRequest(http.MethodGet,
+	proxyRequest := httptest.NewRequestWithContext(t.Context(), http.MethodGet,
 		"http://127.0.0.1/api/v1/ui/snapshot", nil).WithContext(ctx)
 	proxyRequest.Header.Set(webDaemonHeaderName, listed.Daemons[0].ID)
 	proxyResponse := httptest.NewRecorder()
 	gateway.ServeHTTP(proxyResponse, proxyRequest)
 	assert.Equal(t, http.StatusOK, proxyResponse.Code, proxyResponse.Body.String())
 	assert.Equal(t, "local snapshot", proxyResponse.Body.String())
+}
+
+func TestWebDaemonGatewayKeepsAutomaticLocalFallbackAfterRecovery(t *testing.T) {
+	var ready atomic.Bool
+	hub := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		if !ready.Load() {
+			w.WriteHeader(http.StatusServiceUnavailable)
+			return
+		}
+		_, _ = fmt.Fprintf(w, `{"web_ui_contract_version":%q}`, api.UISnapshotContractVersion)
+	}))
+	t.Cleanup(hub.Close)
+	gateway := &webDaemonGateway{catalog: []config.CatalogDaemonConfig{{Name: "hub", URL: hub.URL, AllowInsecure: true}}, syncHubs: map[string]bool{"hub": true}, health: make(map[string]webDaemonHealthEntry), inflight: make(map[string]*webDaemonInflightProbe)}
+	ctx := WithPrincipal(t.Context(), Principal{Kind: PrincipalWebLocal})
+	down := httptest.NewRecorder()
+	gateway.list(down, httptest.NewRequestWithContext(ctx, http.MethodGet, "http://127.0.0.1/api/v1/ui/daemons", nil))
+	require.Contains(t, down.Body.String(), `"id":"local"`)
+	ready.Store(true)
+	roster := httptest.NewRecorder()
+	gateway.list(roster, httptest.NewRequestWithContext(ctx, http.MethodGet, "http://127.0.0.1/api/v1/ui/daemons", nil))
+	var listed webDaemonRosterResponse
+	require.NoError(t, json.Unmarshal(roster.Body.Bytes(), &listed))
+	require.Len(t, listed.Daemons, 2)
+	assert.Equal(t, "local", listed.Daemons[1].ID)
+}
+
+func TestWebDaemonRosterListsRecoveredHubAndKeepsLocalFallback(t *testing.T) {
+	var ready atomic.Bool
+	hub := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		if !ready.Load() {
+			w.WriteHeader(http.StatusServiceUnavailable)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = fmt.Fprintf(w, `{"web_ui_contract_version":%q}`, api.UISnapshotContractVersion)
+	}))
+	t.Cleanup(hub.Close)
+	localMux := http.NewServeMux()
+	localMux.HandleFunc("GET /api/v1/ui/snapshot", func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = io.WriteString(w, "local snapshot")
+	})
+	gateway := &webDaemonGateway{
+		catalog:  []config.CatalogDaemonConfig{{Name: "hub", URL: hub.URL, AllowInsecure: true}},
+		syncHubs: map[string]bool{"hub": true},
+		localMux: localMux,
+		health:   make(map[string]webDaemonHealthEntry),
+		inflight: make(map[string]*webDaemonInflightProbe),
+		proxies:  make(map[string]http.Handler),
+	}
+	ctx := WithPrincipal(t.Context(), Principal{Kind: PrincipalWebLocal})
+	roster := func() []webDaemonResponse {
+		request := httptest.NewRequestWithContext(ctx, http.MethodGet, "http://127.0.0.1/api/v1/ui/daemons", nil)
+		response := httptest.NewRecorder()
+		gateway.list(response, request)
+		require.Equal(t, http.StatusOK, response.Code)
+		var listed webDaemonRosterResponse
+		require.NoError(t, json.Unmarshal(response.Body.Bytes(), &listed))
+		return listed.Daemons
+	}
+	readLocal := func() {
+		request := httptest.NewRequestWithContext(ctx, http.MethodGet, "http://127.0.0.1/api/v1/ui/snapshot", nil)
+		request.Header.Set(webDaemonHeaderName, "local")
+		response := httptest.NewRecorder()
+		gateway.ServeHTTP(response, request)
+		assert.Equal(t, "local snapshot", response.Body.String())
+	}
+
+	down := roster()
+	require.Len(t, down, 1)
+	assert.Equal(t, "local", down[0].ID)
+	assert.True(t, down[0].Default)
+
+	ready.Store(true)
+	recovered := roster()
+	require.Len(t, recovered, 2)
+	assert.Equal(t, "hub", recovered[0].ID)
+	assert.Equal(t, "connected", recovered[0].Health)
+	assert.True(t, recovered[0].Default)
+	assert.Equal(t, "local", recovered[1].ID)
+	assert.False(t, recovered[1].Default)
+	readLocal()
 }
 
 func TestWebDaemonGatewayIntersectsSnapshotAuthorityAndPreservesConditionalReads(t *testing.T) {
@@ -196,6 +326,102 @@ func TestWebDaemonGatewayPreservesIdentitySourceAttribution(t *testing.T) {
 	assert.Equal(t, 0, mutationCalls)
 }
 
+// A request-actor browser may write through a hub token bound to an account.
+// The hub records those writes as the token's account, as it does for the CLI,
+// so the gateway reports that identity policy and the page omits its own actor.
+func TestWebDaemonGatewayLetsRequestActorSourceWriteThroughAccountBoundTarget(t *testing.T) {
+	for _, test := range []struct {
+		name            string
+		target          api.UICapabilities
+		wantWritable    bool
+		wantActorPolicy string
+	}{
+		{
+			name:         "account bound target",
+			target:       api.UICapabilities{Writable: true, Updates: "sse", ActorPolicy: "identity", Account: "member-one"},
+			wantWritable: true, wantActorPolicy: "identity",
+		},
+		{
+			name:         "request actor target",
+			target:       api.UICapabilities{Writable: true, Updates: "sse", ActorPolicy: "request"},
+			wantWritable: true, wantActorPolicy: "request",
+		},
+		{
+			name:            "read only account bound target",
+			target:          api.UICapabilities{Writable: false, Updates: "sse", ActorPolicy: "identity"},
+			wantActorPolicy: "identity",
+		},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				w.Header().Set("Content-Type", "application/json")
+				_ = json.NewEncoder(w).Encode(api.UISnapshotResponseBody{
+					ContractVersion: api.UISnapshotContractVersion,
+					Cursor:          7,
+					Capabilities:    test.target,
+				})
+			}))
+			t.Cleanup(upstream.Close)
+
+			handler, manager := newAuthorizedWebDaemonGateway(t, false, true, config.CatalogDaemonConfig{
+				Name: "example-remote", URL: upstream.URL, Token: "target-token", AllowInsecure: true,
+			})
+			issued, err := manager.IssueSession(Principal{Kind: PrincipalWebLocal}, "/kata")
+			require.NoError(t, err)
+
+			response := authorizedGatewayRequest(t, handler, manager, issued, http.MethodGet,
+				"/api/v1/ui/snapshot", nil, "")
+			require.Equal(t, http.StatusOK, response.Code, response.Body.String())
+			var snapshot api.UISnapshotResponseBody
+			require.NoError(t, json.Unmarshal(response.Body.Bytes(), &snapshot))
+			assert.Equal(t, test.wantWritable, snapshot.Capabilities.Writable)
+			assert.Equal(t, test.wantActorPolicy, snapshot.Capabilities.ActorPolicy)
+			assert.Equal(t, test.target.Account, snapshot.Capabilities.Account)
+		})
+	}
+}
+
+// A write through an account-bound hub token lands as that account even when
+// the browser sends another actor, so the gateway grants no actor forgery.
+func TestWebDaemonGatewayAccountBoundTargetAttributesWritesToTokenAccount(t *testing.T) {
+	targetStore := openAuthTestDB(t)
+	project, err := targetStore.CreateProject(t.Context(), "example-workspace")
+	require.NoError(t, err)
+	_, _, err = targetStore.CreateAPIToken(t.Context(), db.CreateAPITokenParams{
+		PlaintextToken: "member-token", Actor: "member-one", AdminActor: db.BootstrapActor,
+	})
+	require.NoError(t, err)
+	targetDaemon := NewServer(ServerConfig{
+		DB: targetStore, StartedAt: time.Now().UTC(),
+		Auth: config.AuthConfig{Token: "bootstrap-token", RequireTokenIdentity: true},
+	})
+	t.Cleanup(func() { _ = targetDaemon.Close() })
+	target := httptest.NewServer(targetDaemon.Handler())
+	t.Cleanup(target.Close)
+
+	handler, manager := newAuthorizedWebDaemonGateway(t, false, true, config.CatalogDaemonConfig{
+		Name: "example-remote", URL: target.URL, Token: "member-token", AllowInsecure: true,
+	})
+	issued, err := manager.IssueSession(Principal{Kind: PrincipalWebLocal}, "/kata")
+	require.NoError(t, err)
+
+	response := authorizedGatewayRequest(t, handler, manager, issued, http.MethodPost,
+		fmt.Sprintf("/api/v1/projects/%d/issues", project.ID),
+		bytes.NewBufferString(`{"title":"written from the switcher","actor":"forged"}`), "")
+
+	require.Equal(t, http.StatusOK, response.Code, response.Body.String())
+	var created struct {
+		Issue struct {
+			ID     int64  `json:"id"`
+			Author string `json:"author"`
+		} `json:"issue"`
+	}
+	require.NoError(t, json.Unmarshal(response.Body.Bytes(), &created))
+	got, err := targetStore.IssueByID(t.Context(), created.Issue.ID)
+	require.NoError(t, err)
+	assert.Equal(t, "member-one", got.Author)
+}
+
 // The lower gateway layer also preserves identity policy when a trusted host
 // supplies an otherwise admitted source; a target never upgrades it to writes.
 func TestDelegatedWebDaemonPolicyPreservesIdentitySourceAttribution(t *testing.T) {
@@ -222,11 +448,11 @@ func TestWebDaemonGatewayChecksTargetAuthorityBeforeMutation(t *testing.T) {
 			want: http.StatusForbidden,
 		},
 		{
-			name: "identity target",
+			name: "account bound target",
 			capabilities: api.UICapabilities{
 				Writable: true, Updates: "poll", ActorPolicy: "identity",
 			},
-			want: http.StatusForbidden,
+			want: http.StatusNoContent, wantMutation: 1,
 		},
 		{
 			name: "compatible request actor target",
@@ -294,7 +520,7 @@ func TestWebDaemonGatewayCannotProxyTUIBypassToLoopbackTarget(t *testing.T) {
 	issued, err := manager.IssueSession(Principal{Kind: PrincipalWebLocal}, "/kata")
 	require.NoError(t, err)
 	body := bytes.NewBufferString(`{"actor":"forged","source":"tui","reason":"done"}`)
-	request := httptest.NewRequest(http.MethodPost,
+	request := httptest.NewRequestWithContext(t.Context(), http.MethodPost,
 		fmt.Sprintf("http://127.0.0.1:27123/api/v1/ui/proxy/api/v1/projects/%d/issues/%s/actions/close",
 			project.ID, issue.ShortID), body)
 	request.Host = "127.0.0.1:27123"
@@ -351,6 +577,42 @@ func TestWebDaemonGatewayForwardsNonBypassCloseBodiesUnchanged(t *testing.T) {
 		assert.Equal(t, http.StatusNoContent, response.Code, response.Body.String())
 	}
 	assert.Equal(t, bodies, forwardedBodies)
+}
+
+func TestWebDaemonGatewayForwardsLabelSwapAndRefusesNeighbouringRoutes(t *testing.T) {
+	var forwarded []string
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/api/v1/instance" {
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"web_ui_contract_version": api.UISnapshotContractVersion,
+				"web_ui_capabilities": api.UICapabilities{
+					Writable: true, Updates: "poll", ActorPolicy: "request",
+				},
+			})
+			return
+		}
+		forwarded = append(forwarded, r.Method+" "+r.URL.Path)
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	t.Cleanup(upstream.Close)
+
+	handler, manager := newAuthorizedWebDaemonGateway(t, false, true, config.CatalogDaemonConfig{
+		Name: "example-remote", URL: upstream.URL, Token: "target-token", AllowInsecure: true,
+	})
+	issued, err := manager.IssueSession(Principal{Kind: PrincipalWebLocal}, "/kata")
+	require.NoError(t, err)
+	body := `{"actor":"agent","add":["ready-for-human"],"remove":["ready-for-agent"]}`
+
+	allowed := authorizedGatewayRequest(t, handler, manager, issued, http.MethodPatch,
+		"/api/v1/projects/7/issues/abcd/labels", strings.NewReader(body), "")
+	assert.Equal(t, http.StatusNoContent, allowed.Code, allowed.Body.String())
+	assert.Equal(t, []string{"PATCH /api/v1/projects/7/issues/abcd/labels"}, forwarded)
+
+	refused := authorizedGatewayRequest(t, handler, manager, issued, http.MethodPatch,
+		"/api/v1/projects/7/issues/abcd/labels/bug", strings.NewReader(body), "")
+	assert.Equal(t, http.StatusForbidden, refused.Code, refused.Body.String())
+	assert.Len(t, forwarded, 1, "a neighbouring route must not reach the target")
 }
 
 func TestWebDaemonGatewayRejectsOversizedCloseBeforeContactingTarget(t *testing.T) {
@@ -434,7 +696,7 @@ func TestWebDaemonGatewayRejectsMutationsForNonWritableSourcePrincipals(t *testi
 		{Kind: PrincipalTrustedProxyAbsent},
 	} {
 		t.Run(string(principal.Kind), func(t *testing.T) {
-			lookup := httptest.NewRequest(http.MethodPost, "/api/v1/projects/resolve",
+			lookup := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/api/v1/projects/resolve",
 				bytes.NewBufferString(`{"name":"example-project"}`))
 			lookup.Header.Set(webDaemonHeaderName, "example-remote")
 			lookup.Header.Set("Content-Type", "application/json")
@@ -445,7 +707,7 @@ func TestWebDaemonGatewayRejectsMutationsForNonWritableSourcePrincipals(t *testi
 
 			assert.Equal(t, http.StatusNoContent, lookupResponse.Code, lookupResponse.Body.String())
 
-			request := httptest.NewRequest(http.MethodPost, "/api/v1/projects/7/metadata",
+			request := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/api/v1/projects/7/metadata",
 				bytes.NewBufferString(`{}`))
 			request.Header.Set(webDaemonHeaderName, "example-remote")
 			request.Header.Set("Content-Type", "application/json")
@@ -477,7 +739,7 @@ func TestWebDaemonGatewayRejectsNestedProxyRoutesWithoutContactingTarget(t *test
 	}
 	mux := http.NewServeMux()
 	mux.Handle(webDaemonProxyPrefix+"/", http.StripPrefix(webDaemonProxyPrefix, gateway))
-	request := httptest.NewRequest(http.MethodGet,
+	request := httptest.NewRequestWithContext(t.Context(), http.MethodGet,
 		webDaemonProxyPrefix+webDaemonProxyPrefix+pathEventsStreamPath, nil)
 	request.Header.Set(webDaemonHeaderName, "example-remote")
 	response := httptest.NewRecorder()
@@ -490,35 +752,39 @@ func TestWebDaemonGatewayRejectsNestedProxyRoutesWithoutContactingTarget(t *test
 
 func TestResolveWebDaemonRequiresCanonicalRootOrigin(t *testing.T) {
 	t.Run("canonicalizes origin", func(t *testing.T) {
-		resolved := resolveWebDaemon(config.CatalogDaemonConfig{
+		resolved, err := resolveWebDaemon(config.CatalogDaemonConfig{
 			Name: "example-remote", URL: "https://DAEMON.EXAMPLE:443/",
 		})
+		require.NoError(t, err)
 		assert.Equal(t, "https://daemon.example", resolved.baseURL)
 	})
 
 	t.Run("rejects path prefix", func(t *testing.T) {
-		resolved := resolveWebDaemon(config.CatalogDaemonConfig{
+		resolved, err := resolveWebDaemon(config.CatalogDaemonConfig{
 			Name: "example-remote", URL: "https://daemon.example/gateway",
 		})
+		require.NoError(t, err)
 		assert.Empty(t, resolved.baseURL)
 	})
 }
 
 func TestWebDaemonBearerTransportRequiresExplicitPlaintextTrust(t *testing.T) {
-	resolved := resolveWebDaemon(config.CatalogDaemonConfig{
+	resolved, err := resolveWebDaemon(config.CatalogDaemonConfig{
 		Name: "example-remote", URL: "http://100.64.0.5:7777", Token: "target-token",
 	})
 
-	_, err := webDaemonBearerTransport(resolved, false)
+	require.NoError(t, err)
+	_, err = webDaemonBearerTransport(resolved, false)
 	require.Error(t, err)
 
 	_, err = webDaemonBearerTransport(resolved, true)
 	require.NoError(t, err)
 
-	resolved = resolveWebDaemon(config.CatalogDaemonConfig{
+	resolved, err = resolveWebDaemon(config.CatalogDaemonConfig{
 		Name: "example-remote", URL: "http://daemon.example", Token: "target-token",
 		AllowInsecure: true,
 	})
+	require.NoError(t, err)
 	_, err = webDaemonBearerTransport(resolved, false)
 	require.NoError(t, err)
 }
@@ -637,7 +903,7 @@ func TestWebDaemonGatewayRejectsRemoteStreamsAndCredentialedReadonlyTargets(t *t
 	readonlyHandler, _ := newAuthorizedWebDaemonGateway(t, true, false, config.CatalogDaemonConfig{
 		Name: "example-remote", URL: upstream.URL, Token: "target-token", AllowInsecure: true,
 	})
-	request := httptest.NewRequest(http.MethodGet,
+	request := httptest.NewRequestWithContext(t.Context(), http.MethodGet,
 		"http://127.0.0.1:27123/api/v1/ui/proxy/api/v1/ui/snapshot", nil)
 	request.Host = "127.0.0.1:27123"
 	request.RemoteAddr = "127.0.0.1:40123"
@@ -650,7 +916,7 @@ func TestWebDaemonGatewayRejectsRemoteStreamsAndCredentialedReadonlyTargets(t *t
 	localHandler, _ := newAuthorizedWebDaemonGateway(t, true, false, config.CatalogDaemonConfig{
 		Name: "example-local", Local: true,
 	})
-	request = httptest.NewRequest(http.MethodGet,
+	request = httptest.NewRequestWithContext(t.Context(), http.MethodGet,
 		"http://127.0.0.1:27123/api/v1/ui/proxy/api/v1/events/stream", nil)
 	request.Host = "127.0.0.1:27123"
 	request.RemoteAddr = "127.0.0.1:40123"
@@ -687,7 +953,7 @@ func TestSharedTCPBearerUISnapshotAcceptsCanonicalPublicAuthority(t *testing.T) 
 		{name: "invalid", token: "wrong-token", want: http.StatusForbidden},
 	} {
 		t.Run(test.name, func(t *testing.T) {
-			request := httptest.NewRequest(http.MethodGet, "https://daemon.example/api/v1/ui/snapshot?view=all-open", nil)
+			request := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "https://daemon.example/api/v1/ui/snapshot?view=all-open", nil)
 			request.Host = "daemon.example"
 			request.RemoteAddr = "127.0.0.1:40123"
 			request.Header.Set("Authorization", "Bearer "+test.token)
@@ -736,7 +1002,7 @@ func authorizedGatewayRequest(
 	ifNoneMatch string,
 ) *httptest.ResponseRecorder {
 	t.Helper()
-	request := httptest.NewRequest(method,
+	request := httptest.NewRequestWithContext(t.Context(), method,
 		"http://127.0.0.1:27123/api/v1/ui/proxy"+innerPath, body)
 	request.Host = "127.0.0.1:27123"
 	request.RemoteAddr = "127.0.0.1:40123"
@@ -803,6 +1069,58 @@ func TestWebDaemonGatewayStreamsEventsForTokenSessionOnLocalTarget(t *testing.T)
 			n, err := response.Body.Read(handshake)
 			require.NoError(t, err)
 			require.Contains(t, string(handshake[:n]), ": connected", "the stream flushes its handshake before any event")
+		})
+	}
+}
+
+func TestWebDaemonGatewayRestrictsEmbeddingsByViewer(t *testing.T) {
+	for _, administrator := range []bool{false, true} {
+		t.Run(fmt.Sprintf("viewer administrator=%t", administrator), func(t *testing.T) {
+			fixture := &localEmbeddingsFixture{}
+			targetDaemon := NewServer(ServerConfig{
+				DB: openAuthTestDB(t), StartedAt: time.Now().UTC(),
+				Auth:            config.AuthConfig{Token: "target-token"},
+				LocalEmbeddings: fixture,
+				ReconcilerHealth: func() ReconcilerHealth {
+					return ReconcilerHealth{Configured: true, Embedded: 40, Backlog: 172, ETASeconds: new(int64(30))}
+				},
+			})
+			t.Cleanup(func() { _ = targetDaemon.Close() })
+			target := httptest.NewServer(targetDaemon.Handler())
+			t.Cleanup(target.Close)
+			handler, manager := newAuthorizedWebDaemonGateway(t, false, true, config.CatalogDaemonConfig{
+				Name: "example-remote", URL: target.URL, Token: "target-token", AllowInsecure: true,
+			})
+			principal := Principal{Kind: PrincipalBootstrap}
+			if !administrator {
+				token, _, err := manager.db.CreateAPIToken(t.Context(), db.CreateAPITokenParams{
+					PlaintextToken: "member-token", Actor: "member", AdminActor: db.BootstrapActor,
+				})
+				require.NoError(t, err)
+				principal = Principal{Kind: PrincipalDBToken, Actor: "member", TokenID: token.ID}
+			}
+			issued, err := manager.IssueSession(principal, "/kata")
+			require.NoError(t, err)
+			response := authorizedGatewayRequest(t, handler, manager, issued, http.MethodGet, "/api/v1/embeddings/local", nil, "")
+			require.Equal(t, http.StatusOK, response.Code, response.Body.String())
+			var got api.LocalEmbeddingsStatus
+			require.NoError(t, json.Unmarshal(response.Body.Bytes(), &got))
+			assert.False(t, got.CanChange)
+			fixture.restartable.Store(true)
+			response = authorizedGatewayRequest(t, handler, manager, issued, http.MethodGet, "/api/v1/embeddings/local", nil, "")
+			require.Equal(t, http.StatusOK, response.Code, response.Body.String())
+			var restartStatus api.LocalEmbeddingsStatus
+			require.NoError(t, json.Unmarshal(response.Body.Bytes(), &restartStatus))
+			assert.False(t, restartStatus.CanRestart)
+			require.NotNil(t, got.Indexing)
+			if administrator {
+				assert.Equal(t, int64(212), got.Indexing.Total)
+				require.NotNil(t, got.Indexing.ETASeconds)
+				assert.Equal(t, int64(30), *got.Indexing.ETASeconds)
+			} else {
+				assert.Zero(t, got.Indexing.Total)
+				assert.Nil(t, got.Indexing.ETASeconds)
+			}
 		})
 	}
 }

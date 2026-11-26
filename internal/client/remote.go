@@ -12,11 +12,11 @@ import (
 	"strings"
 	"time"
 
+	"go.kenn.io/kata/internal/daemonruntime"
 	"go.kenn.io/kata/internal/httpurl"
 	"go.kenn.io/kit/pathresolve"
 
 	"go.kenn.io/kata/internal/config"
-	"go.kenn.io/kata/internal/daemon"
 	gitcmd "go.kenn.io/kit/git/cmd"
 )
 
@@ -29,12 +29,11 @@ const remoteServerEnvVar = "KATA_SERVER"
 // equivalent there is `[server].allow_insecure = true`.
 const allowInsecureEnvVar = "KATA_ALLOW_INSECURE"
 
+// activeRemoteTarget is the active_daemon catalog entry when it is a remote,
+// with its normalized URL.
 type activeRemoteTarget struct {
-	Name          string
-	BaseURL       string
-	Token         string
-	TokenEnv      string
-	AllowInsecure bool
+	entry   config.CatalogDaemonConfig
+	BaseURL string
 }
 
 // ErrRemoteUnavailable wraps probe failures against an explicitly
@@ -53,7 +52,6 @@ type namedDaemonTarget struct {
 	BaseURL       string
 	Token         string
 	AllowInsecure bool
-	Running       RunningDaemon
 }
 
 // ResolveRemote selects and probes configured remote sources without
@@ -111,8 +109,8 @@ func NormalizeRemoteBaseURL(v string, allowInsecure bool) (string, error) {
 // read ResolvedDaemon.AllowInsecure instead. Retained while compatibility CLI
 // lifecycle and federation callers still construct clients from base URLs
 // alone.
-func RemoteAllowInsecureForBaseURL(baseURL, workspaceStart string) bool {
-	return remoteAllowInsecureForBaseURL(baseURL, workspaceStart)
+func RemoteAllowInsecureForBaseURL(ctx context.Context, baseURL, workspaceStart string) bool {
+	return remoteAllowInsecureForBaseURL(ctx, baseURL, workspaceStart)
 }
 
 // resolveRemote checks the opt-in remote sources, in order:
@@ -173,7 +171,7 @@ func resolveRemoteSelection(
 		return resolved, true, nil
 	}
 
-	root, path, ok, err := findLocalConfig(workspaceStart)
+	root, path, ok, err := findLocalConfig(ctx, workspaceStart)
 	if err != nil {
 		return ResolvedDaemon{}, false, err
 	}
@@ -220,23 +218,23 @@ func resolveActiveRemoteSelection(
 	if err != nil || !ok {
 		return ResolvedDaemon{}, false, err
 	}
-	token := target.Token
-	if mode != remoteEndpointOnly && !globalAuthTokenOverrideSet() {
-		token, err = resolveActiveRemoteTargetToken(target)
+	token := target.entry.Token
+	if mode != remoteEndpointOnly {
+		token, err = catalogClientToken(target.entry)
 		if err != nil {
 			return ResolvedDaemon{}, false, err
 		}
 	}
 	if mode != remoteRequestTarget && !probeRemote(ctx, target.BaseURL) {
 		return ResolvedDaemon{}, false, fmt.Errorf("%w: %s (%s active_daemon %q)",
-			ErrRemoteUnavailable, target.BaseURL, daemonConfigSource(), target.Name)
+			ErrRemoteUnavailable, target.BaseURL, daemonConfigSource(), target.entry.Name)
 	}
 	resolved := resolvedForRunning(
-		DaemonSourceActiveDaemon, target.Name, remoteRunningDaemon(target.BaseURL, true),
+		DaemonSourceActiveDaemon, target.entry.Name, remoteRunningDaemon(target.BaseURL, true),
 	)
-	resolved.AllowInsecure = target.AllowInsecure
+	resolved.AllowInsecure = target.entry.AllowInsecure
 	if mode != remoteEndpointOnly {
-		resolved = resolved.withRemoteTargetAuth(token, target.AllowInsecure)
+		resolved = resolved.withRemoteTargetAuth(token, target.entry.AllowInsecure)
 	}
 	return resolved, true, nil
 }
@@ -244,108 +242,6 @@ func resolveActiveRemoteSelection(
 func resolveRemoteEndpoint(ctx context.Context, workspaceStart string) (string, bool, error) {
 	resolved, ok, err := resolveRemoteSelection(ctx, workspaceStart, remoteEndpointOnly)
 	return resolved.BaseURL, ok, err
-}
-
-func discoverNamedDaemonTarget(ctx context.Context, name string) (namedDaemonTarget, bool, error) {
-	return buildNamedDaemonTarget(ctx, name, namedDiscoverOnly)
-}
-
-type namedResolutionMode int
-
-const (
-	namedDiscoverOnly namedResolutionMode = iota
-	namedDiscoverTargetReadOnly
-	namedEnsureRunning
-	namedRequestTarget
-)
-
-func buildNamedDaemonTarget(
-	ctx context.Context, name string, mode namedResolutionMode,
-) (namedDaemonTarget, bool, error) {
-	name = strings.TrimSpace(name)
-	if name == "" {
-		return namedDaemonTarget{}, false, fmt.Errorf("%w: empty name", ErrNamedDaemonNotFound)
-	}
-	cfg, err := config.ReadDaemonCatalogAndAuthPolicy()
-	if err != nil {
-		return namedDaemonTarget{}, false, err
-	}
-	for _, d := range cfg.Daemons {
-		if d.Name != name {
-			continue
-		}
-		if d.Local {
-			var running RunningDaemon
-			if mode == namedEnsureRunning || mode == namedRequestTarget {
-				running, err = EnsureLocalRunningTarget(ctx)
-			} else {
-				var ns *daemon.Namespace
-				ns, err = daemon.NewNamespace()
-				if err == nil {
-					var ok bool
-					var resolved ResolvedDaemon
-					if mode == namedDiscoverTargetReadOnly {
-						resolved, ok, err = DiscoverResolvedReadOnly(ctx, ns.DataDir)
-					} else {
-						resolved, ok, err = DiscoverResolved(ctx, ns.DataDir)
-					}
-					if err == nil && !ok {
-						return namedDaemonTarget{}, false, nil
-					}
-					running = resolved.Running()
-				}
-			}
-			if err != nil {
-				return namedDaemonTarget{}, false, err
-			}
-			target, err := namedDaemonTargetFromCatalog(d, running.BaseURL, true)
-			if err != nil {
-				return namedDaemonTarget{}, false, err
-			}
-			target.Running = running
-			return target, true, nil
-		}
-		target, err := namedDaemonTargetFromCatalog(d, "", false)
-		if err != nil {
-			return namedDaemonTarget{}, false, err
-		}
-		if mode != namedRequestTarget && mode != namedDiscoverTargetReadOnly && !probeRemote(ctx, target.BaseURL) {
-			return namedDaemonTarget{}, false, fmt.Errorf("%w: %s (%s daemon %q)",
-				ErrRemoteUnavailable, target.BaseURL, daemonConfigSource(), d.Name)
-		}
-		return target, true, nil
-	}
-	return namedDaemonTarget{}, false, fmt.Errorf("%w: %q", ErrNamedDaemonNotFound, name)
-}
-
-func resolveNamedDaemon(ctx context.Context, name string) (ResolvedDaemon, error) {
-	return resolveNamedDaemonMode(ctx, name, namedEnsureRunning)
-}
-
-func resolveNamedDaemonMode(ctx context.Context, name string, mode namedResolutionMode) (ResolvedDaemon, error) {
-	selection, err := InspectSelection(ctx, "", name)
-	if err != nil {
-		return ResolvedDaemon{}, err
-	}
-	if selection.Profile != nil {
-		if mode == namedDiscoverOnly || mode == namedDiscoverTargetReadOnly {
-			scan := liveDaemons
-			if mode == namedDiscoverTargetReadOnly {
-				scan = liveDaemonsReadOnly
-			}
-			resolved, _, err := discoverNamedLocalProfile(ctx, selection, mode, scan)
-			return resolved, err
-		}
-		return ensureLocalProfile(ctx, selection)
-	}
-	target, ok, err := buildNamedDaemonTarget(ctx, name, mode)
-	if err != nil {
-		return ResolvedDaemon{}, err
-	}
-	if !ok {
-		return ResolvedDaemon{}, fmt.Errorf("%w: %q", ErrNamedDaemonNotFound, strings.TrimSpace(name))
-	}
-	return namedResolved(target), nil
 }
 
 // namedDaemonTargetForBaseURL is the compatibility bridge for callers that
@@ -362,16 +258,14 @@ func namedDaemonTargetForBaseURL(name, baseURL string) (namedDaemonTarget, error
 	if err != nil {
 		return namedDaemonTarget{}, err
 	}
-	for _, d := range cfg.Daemons {
-		if d.Name != name {
-			continue
-		}
-		if d.Local {
-			return namedDaemonTargetFromCatalog(d, strings.TrimRight(baseURL, "/"), true)
-		}
-		return namedDaemonTargetFromCatalog(d, "", false)
+	d, ok := cfg.CatalogDaemon(name)
+	if !ok {
+		return namedDaemonTarget{}, fmt.Errorf("%w: %q", ErrNamedDaemonNotFound, name)
 	}
-	return namedDaemonTarget{}, fmt.Errorf("%w: %q", ErrNamedDaemonNotFound, name)
+	if d.Local {
+		return namedDaemonTargetFromCatalog(d, strings.TrimRight(baseURL, "/"), true)
+	}
+	return namedDaemonTargetFromCatalog(d, "", false)
 }
 
 func namedDaemonTargetFromCatalog(
@@ -388,32 +282,17 @@ func namedDaemonTargetFromCatalog(
 				daemonConfigSource(), daemon.Name, remoteURLForError(daemon.URL), err)
 		}
 	}
-	activeTarget := activeRemoteTarget{
-		Name:          daemon.Name,
-		BaseURL:       baseURL,
-		Token:         daemon.Token,
-		TokenEnv:      daemon.TokenEnv,
-		AllowInsecure: daemon.AllowInsecure,
+	token, err := catalogClientToken(daemon)
+	if err != nil {
+		return namedDaemonTarget{}, err
 	}
-	token := daemon.Token
-	if local || !globalAuthTokenOverrideSet() {
-		var err error
-		token, err = resolveActiveRemoteTargetToken(activeTarget)
-		if err != nil {
-			return namedDaemonTarget{}, err
-		}
-	}
-	target := namedDaemonTarget{
+	return namedDaemonTarget{
 		Name:          daemon.Name,
 		Local:         local,
 		BaseURL:       baseURL,
 		Token:         token,
 		AllowInsecure: daemon.AllowInsecure,
-	}
-	if !local {
-		target.Running = remoteRunningDaemon(baseURL, true)
-	}
-	return target, nil
+	}, nil
 }
 
 func activeRemoteFromConfig() (activeRemoteTarget, bool, error) {
@@ -421,51 +300,25 @@ func activeRemoteFromConfig() (activeRemoteTarget, bool, error) {
 	if err != nil {
 		return activeRemoteTarget{}, false, err
 	}
-	if cfg.ActiveDaemon == "" {
+	entry, ok := cfg.ActiveCatalogDaemon()
+	if !ok || entry.Local {
 		return activeRemoteTarget{}, false, nil
 	}
-	for _, daemon := range cfg.Daemons {
-		if daemon.Name != cfg.ActiveDaemon {
-			continue
-		}
-		if daemon.Local {
-			return activeRemoteTarget{}, false, nil
-		}
-		baseURL, err := normalizeRemoteURL(daemon.URL, daemon.AllowInsecure)
-		if err != nil {
-			return activeRemoteTarget{}, false,
-				fmt.Errorf("%s daemon %q url %q: %w",
-					daemonConfigSource(), daemon.Name, remoteURLForError(daemon.URL), err)
-		}
-		return activeRemoteTarget{
-			Name:          daemon.Name,
-			BaseURL:       baseURL,
-			Token:         daemon.Token,
-			TokenEnv:      daemon.TokenEnv,
-			AllowInsecure: daemon.AllowInsecure,
-		}, true, nil
+	baseURL, err := normalizeRemoteURL(entry.URL, entry.AllowInsecure)
+	if err != nil {
+		return activeRemoteTarget{}, false,
+			fmt.Errorf("%s daemon %q url %q: %w",
+				daemonConfigSource(), entry.Name, remoteURLForError(entry.URL), err)
 	}
-	return activeRemoteTarget{}, false, nil
-}
-
-func resolveActiveRemoteTargetToken(target activeRemoteTarget) (string, error) {
-	if target.TokenEnv == "" {
-		return target.Token, nil
-	}
-	token := strings.TrimSpace(os.Getenv(target.TokenEnv))
-	if token == "" {
-		return "", fmt.Errorf("daemon %q: token_env %q is unset or empty",
-			target.Name, target.TokenEnv)
-	}
-	return token, nil
+	return activeRemoteTarget{entry: entry, BaseURL: baseURL}, true, nil
 }
 
 // activeRemoteTargetAuthForBaseURL is the compatibility bridge for callers
 // that retained only the selected active daemon's URL. It reads configuration
 // but never re-probes the endpoint.
 // Deprecated: use EnsureResolvedInWorkspace and NewHTTPClientForResolved.
-func activeRemoteTargetAuthForBaseURL(baseURL, workspaceStart string) (TargetAuth, bool, error) {
-	if globalAuthTokenOverrideSet() || higherPriorityRemoteSourceMatchesBaseURL(baseURL, workspaceStart) {
+func activeRemoteTargetAuthForBaseURL(ctx context.Context, baseURL, workspaceStart string) (TargetAuth, bool, error) {
+	if globalAuthTokenOverrideSet() || higherPriorityRemoteSourceMatchesBaseURL(ctx, baseURL, workspaceStart) {
 		return TargetAuth{}, false, nil
 	}
 	target, ok, err := activeRemoteFromConfig()
@@ -475,7 +328,7 @@ func activeRemoteTargetAuthForBaseURL(baseURL, workspaceStart string) (TargetAut
 	if target.BaseURL != strings.TrimRight(baseURL, "/") {
 		return TargetAuth{}, false, nil
 	}
-	token, err := resolveActiveRemoteTargetToken(target)
+	token, err := target.entry.ClientToken()
 	if err != nil {
 		return TargetAuth{}, false, err
 	}
@@ -485,7 +338,7 @@ func activeRemoteTargetAuthForBaseURL(baseURL, workspaceStart string) (TargetAut
 	}
 	return TargetAuth{
 		Token:               token,
-		AllowInsecure:       target.AllowInsecure,
+		AllowInsecure:       target.entry.AllowInsecure,
 		TrustPrivateNetwork: auth.TrustPrivateNetwork,
 	}, true, nil
 }
@@ -494,7 +347,7 @@ func globalAuthTokenOverrideSet() bool {
 	return strings.TrimSpace(os.Getenv("KATA_AUTH_TOKEN")) != ""
 }
 
-func higherPriorityRemoteSourceMatchesBaseURL(baseURL, workspaceStart string) bool {
+func higherPriorityRemoteSourceMatchesBaseURL(ctx context.Context, baseURL, workspaceStart string) bool {
 	baseURL = strings.TrimRight(baseURL, "/")
 	if v := os.Getenv(remoteServerEnvVar); v != "" {
 		u, err := normalizeRemoteURL(v, envAllowInsecure())
@@ -502,7 +355,7 @@ func higherPriorityRemoteSourceMatchesBaseURL(baseURL, workspaceStart string) bo
 	}
 	// An unverifiable local config aborts resolution before a compatibility
 	// client is built, so no match is safer than guessing at its contents.
-	root, _, ok, findErr := findLocalConfig(workspaceStart)
+	root, _, ok, findErr := findLocalConfig(ctx, workspaceStart)
 	if findErr != nil || !ok {
 		return false
 	}
@@ -530,17 +383,17 @@ func envAllowInsecure() bool {
 	return v == "1" || strings.EqualFold(v, "true")
 }
 
-func remoteAllowInsecureForBaseURL(baseURL, workspaceStart string) bool {
+func remoteAllowInsecureForBaseURL(ctx context.Context, baseURL, workspaceStart string) bool {
 	activeAllows := func() bool {
 		target, ok, err := activeRemoteFromConfig()
-		return err == nil && ok && target.BaseURL == baseURL && target.AllowInsecure
+		return err == nil && ok && target.BaseURL == baseURL && target.entry.AllowInsecure
 	}
 	if v := os.Getenv(remoteServerEnvVar); v != "" {
 		allow := envAllowInsecure()
 		u, err := normalizeRemoteURL(v, allow)
 		return err == nil && u == baseURL && allow
 	}
-	root, _, ok, findErr := findLocalConfig(workspaceStart)
+	root, _, ok, findErr := findLocalConfig(ctx, workspaceStart)
 	if findErr != nil {
 		// Unverifiable provenance never grants a plaintext downgrade.
 		return false
@@ -566,8 +419,8 @@ func remoteAllowInsecureForBaseURL(baseURL, workspaceStart string) bool {
 // selection, including its workspace boundary and Git provenance checks.
 // An empty path means no override is honored. It does not decode the file,
 // contact a daemon or modify the workspace.
-func LocalConfigPathInWorkspace(start string) (string, error) {
-	_, path, _, err := findLocalConfig(start)
+func LocalConfigPathInWorkspace(ctx context.Context, start string) (string, error) {
+	_, path, _, err := findLocalConfig(ctx, start)
 	return path, err
 }
 
@@ -603,7 +456,7 @@ func LocalConfigPathInWorkspace(start string) (string, error) {
 // active or auto-started local daemon. (A determined-tracked file, by
 // contrast, is definitively illegitimate, so treating it as absent
 // restores exactly the pre-attack behavior.)
-func findLocalConfig(start string) (root, path string, ok bool, err error) {
+func findLocalConfig(ctx context.Context, start string) (root, path string, ok bool, err error) {
 	dir := start
 	if dir == "" {
 		dir, err = os.Getwd()
@@ -631,7 +484,7 @@ func findLocalConfig(start string) (root, path string, ok bool, err error) {
 		}
 		if isWorkspaceBoundary(dir) {
 			if foundLocal {
-				tracked, determined := localConfigTrackState(localRoot)
+				tracked, determined := localConfigTrackState(ctx, localRoot)
 				switch {
 				case determined && tracked:
 					// A .kata.local.toml that is committed into the repo has
@@ -770,8 +623,8 @@ func dotGitInAncestors(dir string) bool {
 // enumerating every tracked file under root, which on a large repo could blow
 // the 5s timeout and — because we now fail closed inside a worktree — wrongly
 // lock a developer out of a legitimate override.
-func localConfigTrackState(root string) (tracked, determined bool) {
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+func localConfigTrackState(ctx context.Context, root string) (tracked, determined bool) {
+	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
 	out, err := localConfigGitRunner.Output(ctx, root,
 		"ls-files", "-z", "--", ":(icase)"+config.LocalConfigFilename)
@@ -836,7 +689,7 @@ func requireSecureOrPrivate(u *url.URL, allowInsecure bool) error {
 		return nil
 	}
 	host := u.Hostname()
-	if err := daemon.ValidateNonPublicAddress(net.JoinHostPort(host, "1")); err != nil {
+	if err := daemonruntime.ValidateNonPublicAddress(net.JoinHostPort(host, "1")); err != nil {
 		return fmt.Errorf("plain http to %q is not allowed: %w; use https or set allow_insecure (env KATA_ALLOW_INSECURE=1, or [server].allow_insecure=true in .kata.local.toml)", host, err)
 	}
 	return nil

@@ -2,6 +2,7 @@ package tui
 
 import (
 	"context"
+	"encoding/json/jsontext"
 	"encoding/json/v2"
 	"errors"
 	"fmt"
@@ -19,9 +20,12 @@ import (
 	"go.kenn.io/kata/internal/api"
 	clientpkg "go.kenn.io/kata/internal/client"
 	"go.kenn.io/kata/internal/config"
+	"go.kenn.io/kata/internal/recurrence/recurrenceclient"
+	"go.kenn.io/kata/internal/shortid"
 	"go.kenn.io/kata/internal/telemetry"
 	katauid "go.kenn.io/kata/internal/uid"
 	"go.kenn.io/kata/pkg/client/generated"
+	"go.kenn.io/kit/telemetry/posthog"
 	"golang.org/x/mod/semver"
 )
 
@@ -32,6 +36,8 @@ type Client struct {
 	hc                     *http.Client
 	refreshLocalHTTPClient func(context.Context) (*http.Client, error)
 	mu                     sync.RWMutex
+	telemetry              *telemetryGate
+	telemetryTarget        string
 }
 
 type suppressIssueActionTelemetryKey struct{}
@@ -41,7 +47,7 @@ func suppressIssueActionTelemetry(ctx context.Context) context.Context {
 }
 
 func issueActionSurface(ctx context.Context) *string {
-	if ctx.Value(suppressIssueActionTelemetryKey{}) == true {
+	if !telemetry.Eligible() || ctx.Value(suppressIssueActionTelemetryKey{}) == true {
 		return nil
 	}
 	return new("tui")
@@ -52,6 +58,8 @@ func issueActionSurface(ctx context.Context) *string {
 func NewClient(base string, hc *http.Client) *Client {
 	return &Client{
 		base:                   base,
+		telemetry:              newTelemetryGate(),
+		telemetryTarget:        base,
 		hc:                     hc,
 		refreshLocalHTTPClient: refreshLocalHTTPClientForTUI,
 	}
@@ -74,7 +82,7 @@ func (c *Client) sendRequest(ctx context.Context, req *http.Request) (*http.Resp
 	}
 	resp, err := hc.Do(req) //nolint:gosec // G704: generated requests use the daemon selected by the local TUI.
 	_, profileTransport := hc.Transport.(localProfileTransport)
-	if err != nil && !profileTransport {
+	if err != nil && !profileTransport && !isTelemetryRequest(ctx) {
 		resp, err = c.retryLocalTransportFailure(ctx, req, err)
 	}
 	if resp != nil && resp.Request == nil {
@@ -143,40 +151,37 @@ func (c *Client) ReportAppOpened(ctx context.Context) error {
 	return c.reportUsage(ctx, "app_opened", map[string]any{"surface": "tui"})
 }
 
-// ReportSessionEnded sends the completed terminal lifetime with an independent one-second deadline.
-func (c *Client) ReportSessionEnded(elapsed time.Duration) error {
-	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
-	defer cancel()
-	return c.reportUsage(ctx, "session_ended", map[string]any{"surface": "tui", "duration_bucket": telemetry.DurationBucket(elapsed)})
+// ReportSessionEnded queues the terminal lifetime with a one-second request deadline
+// and waits at most ExitWait for delivery.
+func (c *Client) ReportSessionEnded(elapsed time.Duration) {
+	var sends posthog.SendGroup
+	sends.Go(func() {
+		ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+		defer cancel()
+		_ = c.reportUsage(ctx, "session_ended", map[string]any{"surface": "tui", "duration_bucket": telemetry.DurationBucket(elapsed)})
+	})
+	sends.Wait(telemetry.ExitWait)
 }
 
 func (c *Client) reportUsage(ctx context.Context, event string, properties map[string]any) error {
-	apiClient, err := c.generatedClient()
-	if err != nil {
-		return err
+	if !telemetry.Eligible() {
+		return nil
 	}
-	wire, callErr := apiClient.CaptureTelemetryEventWithResponse(ctx, &generated.CaptureTelemetryEventRequestOptions{
-		Body: &generated.CaptureTelemetryEventBody{Event: event, Properties: properties},
+	screen, _ := properties["screen"].(string)
+	return c.telemetry.report(ctx, telemetryClaimKey{target: c.telemetryTarget, event: event, screen: screen}, func(ctx context.Context) (*generated.CaptureTelemetryEventResponse, error) {
+		apiClient, err := c.generatedClient()
+		if err != nil {
+			return nil, err
+		}
+		return apiClient.CaptureTelemetryEvent(ctx, &generated.CaptureTelemetryEventRequestOptions{
+			Body: &generated.CaptureTelemetryEventBody{Event: event, Properties: properties},
+		})
 	})
-	if wire == nil {
-		return callErr
-	}
-	return decodeGeneratedResponse(wire.HTTPResponse, wire.Body, callErr, nil)
 }
 
-// ReportScreenViewed sends the visible screen to the connected daemon.
+// ReportScreenViewed sends each visible screen once per daemon and UTC day.
 func (c *Client) ReportScreenViewed(ctx context.Context, screen string) error {
-	apiClient, err := c.generatedClient()
-	if err != nil {
-		return err
-	}
-	wire, callErr := apiClient.CaptureTelemetryEventWithResponse(ctx, &generated.CaptureTelemetryEventRequestOptions{
-		Body: &generated.CaptureTelemetryEventBody{Event: "screen_viewed", Properties: map[string]any{"surface": "tui", "screen": screen}},
-	})
-	if wire == nil {
-		return callErr
-	}
-	return decodeGeneratedResponse(wire.HTTPResponse, wire.Body, callErr, nil)
+	return c.reportUsage(ctx, "screen_viewed", map[string]any{"surface": "tui", "screen": screen})
 }
 
 // ListTokens returns the daemon's redacted credential audit inventory and
@@ -253,6 +258,17 @@ func (c *Client) listIssuesAt(ctx context.Context, projectID *int64, f ListFilte
 // ref is a short_id, qualified short_id, or UID — the daemon's path
 // resolver picks the matching column.
 func (c *Client) GetIssueDetail(ctx context.Context, projectID int64, ref string) (*IssueDetail, error) {
+	detail, err := c.readIssue(ctx, projectID, ref)
+	if err != nil {
+		return nil, err
+	}
+	detail.Recurrence, detail.RecurrenceErr = c.readRecurrence(ctx, detail.Issue.ProjectID, detail.Issue.RecurrenceID)
+	return detail, nil
+}
+
+// readIssue is GetIssueDetail without the recurrence read, for callers that
+// read the recurrence themselves or do not need it.
+func (c *Client) readIssue(ctx context.Context, projectID int64, ref string) (*IssueDetail, error) {
 	body, err := c.showIssue(ctx, projectID, ref)
 	if err != nil {
 		return nil, err
@@ -267,6 +283,22 @@ func (c *Client) GetIssueDetail(ctx context.Context, projectID int64, ref string
 		Children: body.Children,
 		Lease:    lease,
 	}, nil
+}
+
+// readRecurrence reads the live recurrence while preserving a daemon refusal.
+func (c *Client) readRecurrence(ctx context.Context, projectID int64, id *int64) (*recurrenceclient.View, error) {
+	apiClient, err := c.generatedClient()
+	if err != nil {
+		return nil, err
+	}
+	rec, err := recurrenceclient.Active(ctx, apiClient, projectID, id)
+	if err != nil {
+		if status, ok := errors.AsType[*recurrenceclient.StatusError](err); ok {
+			return nil, decodeError(status.Body, status.Status, status.Method, status.URI)
+		}
+		return nil, err
+	}
+	return rec, nil
 }
 
 // CreateIssue posts a new issue. body.IdempotencyKey rides the
@@ -510,6 +542,84 @@ func (c *Client) SetPriority(ctx context.Context, projectID int64, ref string, p
 	return &resp, nil
 }
 
+// SetDates patches scheduled_on and deadline_on in one metadata request,
+// guarded by If-Match on the revision the caller read. A nil value clears
+// its key. A stale revision comes back as a 412 *APIError and writes nothing.
+func (c *Client) SetDates(ctx context.Context, projectID int64, ref string, in DatesInput) (*MutationResp, error) {
+	apiClient, err := c.generatedClient()
+	if err != nil {
+		return nil, err
+	}
+	patch := make(map[string]any, len(in.Set))
+	for key, value := range in.Set {
+		if value == nil {
+			patch[key] = nil
+		} else {
+			patch[key] = *value
+		}
+	}
+	etag := fmt.Sprintf(`"rev-%d"`, in.IfMatchRevision)
+	wire, callErr := apiClient.PatchIssueMetadataWithResponse(ctx, &generated.PatchIssueMetadataRequestOptions{
+		PathParams: &generated.PatchIssueMetadataPath{ProjectID: projectID, Ref: ref},
+		Header:     &generated.PatchIssueMetadataHeaders{IfMatch: &etag},
+		Body:       &generated.PatchIssueMetadataBody{Actor: &in.Actor, Patch: patch},
+	})
+	if wire == nil {
+		return nil, callErr
+	}
+	var resp MutationResp
+	if err := decodeGeneratedResponse(wire.HTTPResponse, wire.Body, callErr, &resp); err != nil {
+		return nil, err
+	}
+	return &resp, nil
+}
+
+// moveSubtreeAPIVersion is the first daemon API that moves an issue together
+// with its descendants; older daemons move only the selected issue and would
+// ignore the difference. It also answers dry runs, so one check covers both.
+const moveSubtreeAPIVersion = "0.35.0"
+
+// MoveIssue moves an issue and its active descendants to another project, or
+// previews that with DryRun. A move is guarded by If-Match on
+// in.IfMatchRevision; a stale revision comes back as a 412 *APIError and moves
+// nothing. A preview first checks the daemon is new enough to answer with the
+// subtree, so an old daemon is refused before any move request is sent.
+func (c *Client) MoveIssue(ctx context.Context, projectID int64, ref string, in MoveInput) (*MutationResp, error) {
+	apiClient, err := c.generatedClient()
+	if err != nil {
+		return nil, err
+	}
+	if in.DryRun {
+		if err := requireAPIVersion(ctx, apiClient, moveSubtreeAPIVersion,
+			"moving an issue with its subtree requires daemon API "+moveSubtreeAPIVersion+" or newer"); err != nil {
+			return nil, err
+		}
+	}
+	options := &generated.MoveIssueRequestOptions{
+		PathParams: &generated.MoveIssuePath{ProjectID: projectID, Ref: ref},
+		Body:       &generated.MoveIssueBody{Actor: &in.Actor, ToProjectUID: in.ToProjectUID},
+	}
+	if in.DryRun {
+		options.Body.DryRun = &in.DryRun
+	}
+	if in.IfMatchRevision != 0 {
+		etag := fmt.Sprintf(`"rev-%d"`, in.IfMatchRevision)
+		options.Header = &generated.MoveIssueHeaders{IfMatch: &etag}
+	}
+	wire, callErr := apiClient.MoveIssueWithResponse(ctx, options)
+	if wire == nil {
+		return nil, callErr
+	}
+	var resp MutationResp
+	if err := decodeGeneratedResponse(wire.HTTPResponse, wire.Body, callErr, &resp); err != nil {
+		return nil, err
+	}
+	if rev, ok := strings.CutPrefix(strings.Trim(wire.HTTPResponse.Header.Get("ETag"), `"`), "rev-"); ok {
+		_, _ = fmt.Sscan(rev, &resp.Revision)
+	}
+	return &resp, nil
+}
+
 // AddLink creates a typed link from this issue to body.ToRef. The
 // daemon's CreateLinkRequest.Body is {actor, type, to_ref}; ToRef
 // accepts a short_id, qualified short_id ("kata#abc4"), or a 26-char
@@ -550,15 +660,36 @@ func (c *Client) RemoveLink(ctx context.Context, projectID int64, ref string, li
 	return &resp, nil
 }
 
+// contentRevisionAPIVersion is the first daemon API that accepts
+// expected_content_revision on an issue edit.
+const contentRevisionAPIVersion = "0.53.0"
+
 // EditBody replaces issue.body via PATCH. v1 only supports body edits
-// from the TUI; title edits would reuse the same endpoint.
-func (c *Client) EditBody(ctx context.Context, projectID int64, ref, body, actor string) (*MutationResp, error) {
+// from the TUI; title edits would reuse the same endpoint. A non-nil
+// expectedContentRevision is the content_revision the caller read the body
+// at; the daemon refuses the write with 412 revision_conflict when a title
+// or body edit has landed since. nil writes unconditionally, and so does a
+// daemon older than contentRevisionAPIVersion, which would reject the field.
+// A daemon whose version cannot be read fails the save with a
+// mutationPreflightError: the write is never sent without a guard the caller
+// asked for, and nothing was written.
+func (c *Client) EditBody(ctx context.Context, projectID int64, ref, body, actor string, expectedContentRevision *int64) (*MutationResp, error) {
 
 	apiClient, err := c.generatedClient()
 	if err != nil {
-		return nil, err
+		return nil, &mutationPreflightError{err}
 	}
-	wire, callErr := apiClient.EditIssueWithResponse(ctx, &generated.EditIssueRequestOptions{PathParams: &generated.EditIssuePath{ProjectID: fmt.Sprint(projectID), Ref: ref}, Body: &generated.EditIssueBody{Actor: &actor, Body: &body}})
+	if expectedContentRevision != nil {
+		requirement := "guarded body edits require daemon API " + contentRevisionAPIVersion + " or newer"
+		reported, err := daemonAPIVersion(ctx, apiClient, requirement)
+		if err != nil {
+			return nil, &mutationPreflightError{err}
+		}
+		if semver.Compare(reported, "v"+contentRevisionAPIVersion) < 0 {
+			expectedContentRevision = nil
+		}
+	}
+	wire, callErr := apiClient.EditIssueWithResponse(ctx, &generated.EditIssueRequestOptions{PathParams: &generated.EditIssuePath{ProjectID: fmt.Sprint(projectID), Ref: ref}, Body: &generated.EditIssueBody{Actor: &actor, Body: &body, ExpectedContentRevision: expectedContentRevision}})
 	if wire == nil {
 		return nil, callErr
 	}
@@ -906,6 +1037,36 @@ func (c *Client) ListFederationEnrollments(ctx context.Context) ([]FederationEnr
 	return resp.Enrollments, nil
 }
 
+// NameFederationSpoke sets a hub-local name, or clears it when name is empty.
+func (c *Client) NameFederationSpoke(ctx context.Context, instanceUID, name string) (string, error) {
+	apiClient, err := c.generatedClient()
+	if err != nil {
+		return "", err
+	}
+	var result struct {
+		SpokeName string `json:"spoke_name"`
+	}
+	if name == "" {
+		wire, callErr := apiClient.ClearFederationSpokeNameWithResponse(ctx, &generated.ClearFederationSpokeNameRequestOptions{
+			PathParams: &generated.ClearFederationSpokeNamePath{SpokeInstanceUID: instanceUID},
+		})
+		if wire == nil {
+			return "", callErr
+		}
+		err = decodeGeneratedResponse(wire.HTTPResponse, wire.Body, callErr, &result)
+	} else {
+		wire, callErr := apiClient.SetFederationSpokeNameWithResponse(ctx, &generated.SetFederationSpokeNameRequestOptions{
+			PathParams: &generated.SetFederationSpokeNamePath{SpokeInstanceUID: instanceUID},
+			Body:       &generated.SetFederationSpokeNameBody{Name: name},
+		})
+		if wire == nil {
+			return "", callErr
+		}
+		err = decodeGeneratedResponse(wire.HTTPResponse, wire.Body, callErr, &result)
+	}
+	return result.SpokeName, err
+}
+
 // RevokeFederationEnrollment revokes one hub enrollment by ID. Revocation is
 // idempotent at the daemon; an already-revoked row still reports revoked.
 func (c *Client) RevokeFederationEnrollment(ctx context.Context, enrollmentID int64) error {
@@ -972,8 +1133,7 @@ func (c *Client) ListProjectsWithStats(ctx context.Context) ([]ProjectSummaryWit
 }
 
 // ListComments and ListLinks route through GET /issues/{ref} because
-// the daemon embeds both slices there. ListEvents filters client-side
-// because the poll endpoint accepts no issue-targeted query filter.
+// the daemon embeds both slices there. Events use issue-filtered polling.
 func (c *Client) ListComments(
 	ctx context.Context, projectID int64, ref string,
 ) ([]CommentEntry, error) {
@@ -984,66 +1144,57 @@ func (c *Client) ListComments(
 	return body.Comments, nil
 }
 
-// ListEvents returns the events tab data for one issue. See above note
-// on the client-side filter. ref is the issue's short_id OR its UID: the
-// daemon's event rows embed both issue_short_id and issue_uid, so matching
-// either keeps the tab populated when the detail view was opened by UID
-// (the link-event jump path resolves the peer by UID). A bare short_id ref
-// still matches issue_short_id as before.
-//
-// TODO(plan-6/task-8): the 200-event window is a one-shot snapshot;
-// full pagination via next_after_id is deferred. The poll envelope's
-// reset_required is decoded but ignored here because Task 8 fetches
-// once per detail-view open; the SSE consumer (Task 11) handles
-// reset_required for the long-lived stream.
+// ListEvents paginates history filtered by the daemon before the page limit.
+// Every page must acknowledge the resolved issue UID; otherwise an older daemon
+// could silently ignore the query and download the entire project history.
+// Filtered history never resets; an unexpected reset is an error rather than
+// a partial history presented as complete.
 func (c *Client) ListEvents(ctx context.Context, projectID int64, ref string) ([]EventLogEntry, error) {
+	subjectUID := ""
+	if parsed, err := shortid.Parse(ref); err == nil {
+		subjectUID = parsed.ULID
+	}
 	var out []EventLogEntry
 	afterID := int64(0)
 	for {
-		resp, err := c.listEventsPage(ctx, projectID, afterID)
+		resp, err := c.listEventsPage(ctx, projectID, afterID, ref)
 		if err != nil {
 			return nil, err
 		}
+		if !katauid.Valid(resp.IssueUID) || (subjectUID != "" && resp.IssueUID != subjectUID) {
+			return nil, fmt.Errorf("issue-filtered event history was not acknowledged for this issue; upgrade the daemon and retry")
+		}
+		subjectUID = resp.IssueUID
+		if resp.ResetRequired {
+			return nil, fmt.Errorf("issue history changed while loading; retry")
+		}
 		for _, e := range resp.Events {
-			if eventMatchesRef(e, ref) {
+			if e.IssueUID == subjectUID {
 				out = append(out, e)
 			}
 		}
-		if resp.ResetRequired || len(resp.Events) == 0 || resp.NextAfterID <= afterID {
+		if len(resp.Events) == 0 || resp.NextAfterID <= afterID {
 			return out, nil
 		}
 		afterID = resp.NextAfterID
 	}
 }
 
-// eventMatchesRef reports whether an event belongs to the issue named by
-// ref, accepting either the issue's UID or its short_id. The UID match
-// supports detail views opened by UID (link-event jumps); the short_id match
-// preserves the original short_id-keyed contract.
-func eventMatchesRef(e EventLogEntry, ref string) bool {
-	if ref == "" {
-		return false
-	}
-	if e.IssueUID == ref {
-		return true
-	}
-	return e.IssueShortID != nil && *e.IssueShortID == ref
-}
-
 type eventsPageResp struct {
+	IssueUID      string          `json:"-"`
 	Events        []EventLogEntry `json:"events"`
 	NextAfterID   int64           `json:"next_after_id"`
 	ResetRequired bool            `json:"reset_required"`
 	ResetAfterID  int64           `json:"reset_after_id,omitzero"`
 }
 
-func (c *Client) listEventsPage(ctx context.Context, projectID, afterID int64) (eventsPageResp, error) {
+func (c *Client) listEventsPage(ctx context.Context, projectID, afterID int64, ref string) (eventsPageResp, error) {
 	var resp eventsPageResp
 	apiClient, err := c.generatedClient()
 	if err != nil {
 		return resp, err
 	}
-	params := &generated.PollProjectEventsQuery{Limit: new(int64(1000))}
+	params := &generated.PollProjectEventsQuery{Limit: new(int64(1000)), Issue: &ref}
 	if afterID > 0 {
 		params.AfterID = &afterID
 	}
@@ -1054,6 +1205,7 @@ func (c *Client) listEventsPage(ctx context.Context, projectID, afterID int64) (
 	if err := decodeGeneratedResponse(wire.HTTPResponse, wire.Body, callErr, &resp); err != nil {
 		return resp, err
 	}
+	resp.IssueUID = wire.HTTPResponse.Header.Get("X-Kata-Events-Issue-UID")
 	return resp, nil
 }
 
@@ -1248,9 +1400,10 @@ func decodeError(body []byte, status int, method, path string) error {
 	var env struct {
 		Status int `json:"status"`
 		Error  struct {
-			Code    string `json:"code"`
-			Message string `json:"message"`
-			Hint    string `json:"hint"`
+			Code    string         `json:"code"`
+			Message string         `json:"message"`
+			Hint    string         `json:"hint"`
+			Data    jsontext.Value `json:"data"`
 		} `json:"error"`
 	}
 	_ = json.Unmarshal(body, &env)
@@ -1261,6 +1414,7 @@ func decodeError(body []byte, status int, method, path string) error {
 		Code:    env.Error.Code,
 		Message: env.Error.Message,
 		Hint:    env.Error.Hint,
+		Data:    env.Error.Data,
 	}
 }
 
@@ -1269,22 +1423,52 @@ type mutationPreflightError struct{ error }
 
 func (e *mutationPreflightError) Unwrap() error { return e.error }
 
+// CheckDateFilter verifies that list rows include resolved planning dates.
+func (c *Client) CheckDateFilter(ctx context.Context) error {
+	apiClient, err := c.generatedClient()
+	if err != nil {
+		return err
+	}
+	return requireAPIVersion(ctx, apiClient, "0.36.0", "date filters require daemon API 0.36.0 or newer")
+}
+
+func requireAPIVersion(ctx context.Context, apiClient *generated.Client, minimum, requirement string) error {
+	reported, err := daemonAPIVersion(ctx, apiClient, requirement)
+	if err != nil {
+		return err
+	}
+	if semver.Compare(reported, "v"+minimum) < 0 {
+		return fmt.Errorf("%s; upgrade the daemon", requirement)
+	}
+	return nil
+}
+
+// daemonAPIVersion returns the daemon's API schema version as a semver
+// string with the "v" prefix. It errors, naming requirement, when the health
+// probe fails or reports no valid version.
+func daemonAPIVersion(ctx context.Context, apiClient *generated.Client, requirement string) (string, error) {
+	health, err := apiClient.Health(ctx)
+	if err != nil {
+		return "", fmt.Errorf("%s: %w", requirement, err)
+	}
+	reported := ""
+	if health.APISchemaVersion != nil {
+		reported = *health.APISchemaVersion
+	}
+	if !semver.IsValid("v" + reported) {
+		return "", fmt.Errorf("%s; upgrade the daemon", requirement)
+	}
+	return "v" + reported, nil
+}
+
 // AddCommentReply sends an attributed typed reply with a retry-stable key.
 func (c *Client) AddCommentReply(ctx context.Context, projectID int64, ref, body, actor, target, kind string, force bool, key string) (*MutationResp, error) {
 	apiClient, err := c.generatedClient()
 	if err != nil {
 		return nil, &mutationPreflightError{err}
 	}
-	health, err := apiClient.Health(ctx)
-	if err != nil {
+	if err := requireAPIVersion(ctx, apiClient, "0.28.0", "typed replies require daemon API 0.28.0 or newer"); err != nil {
 		return nil, &mutationPreflightError{err}
-	}
-	reported := ""
-	if health.APISchemaVersion != nil {
-		reported = *health.APISchemaVersion
-	}
-	if !semver.IsValid("v"+reported) || semver.Compare("v"+reported, "v0.28.0") < 0 {
-		return nil, &mutationPreflightError{fmt.Errorf("typed replies require daemon API 0.28.0 or newer; upgrade the daemon")}
 	}
 	replyKind := generated.CommentRequestBodyKind(kind)
 	wire, callErr := apiClient.CreateCommentWithResponse(ctx, &generated.CreateCommentRequestOptions{PathParams: &generated.CreateCommentPath{ProjectID: fmt.Sprint(projectID), Ref: ref}, Body: &generated.CreateCommentBody{Actor: &actor, Body: body, ReplyTo: &target, Kind: &replyKind, Force: &force}, Header: &generated.CreateCommentHeaders{IdempotencyKey: &key}})
@@ -1296,4 +1480,13 @@ func (c *Client) AddCommentReply(ctx context.Context, projectID int64, ref, body
 		return nil, err
 	}
 	return &resp, nil
+}
+
+// ReportOutcome sends only the fixed outcome properties.
+func (c *Client) ReportOutcome(ctx context.Context, event, kind string) error {
+	properties := map[string]any{"surface": "tui"}
+	if kind != "" {
+		properties["kind"] = kind
+	}
+	return c.reportUsage(ctx, event, properties)
 }

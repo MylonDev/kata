@@ -2,6 +2,7 @@ package daemon
 
 import (
 	"context"
+	"crypto/ed25519"
 	"encoding/json/jsontext"
 	"encoding/json/v2"
 	"errors"
@@ -18,6 +19,7 @@ import (
 	"go.kenn.io/kata/internal/db"
 	"go.kenn.io/kata/internal/db/sqlitestore"
 	"go.kenn.io/kata/internal/embedding"
+	"go.kenn.io/kata/internal/testfix"
 	"go.kenn.io/kata/internal/vector"
 	"go.kenn.io/kit/embedclient"
 	kitvec "go.kenn.io/kit/vector"
@@ -31,8 +33,8 @@ func newReconcilerTestStore(t *testing.T) *sqlitestore.Store {
 	t.Setenv("KATA_HOME", t.TempDir())
 	// Search fixtures seed a thousand issues; flushing each commit to disk dominated their runtime.
 	t.Setenv("KATA_TEST_FAST_SQLITE", "1")
-	ctx := context.Background()
-	d, err := sqlitestore.Open(ctx, filepath.Join(t.TempDir(), "kata.db"))
+	ctx := t.Context()
+	d, err := testfix.OpenSQLite(ctx, filepath.Join(t.TempDir(), "kata.db"))
 	if err != nil {
 		t.Fatalf("open store: %v", err)
 	}
@@ -63,7 +65,7 @@ func TestReconcilerLeaderRetriesWhenDrainAdmissionReopens(t *testing.T) {
 			},
 		},
 	)
-	ctx, cancel := context.WithCancel(context.Background())
+	ctx, cancel := context.WithCancel(t.Context())
 	done := make(chan error, 1)
 	go func() { done <- r.runLeader(ctx) }()
 
@@ -101,7 +103,7 @@ func TestReconcilerLeaderRetriesWhenDrainAdmissionReopens(t *testing.T) {
 func openTestVectorIndex(t *testing.T) *vector.Index {
 	t.Helper()
 	t.Setenv("KATA_TEST_FAST_SQLITE", "1")
-	idx, err := vector.Open(context.Background(), filepath.Join(t.TempDir(), "vectors.db"))
+	idx, err := vector.Open(t.Context(), filepath.Join(t.TempDir(), "vectors.db"))
 	if err != nil {
 		t.Fatalf("open vector index: %v", err)
 	}
@@ -160,7 +162,7 @@ func (f *fakeEmbedder) EncodeFunc() kitvec.EncodeFunc {
 }
 
 func TestReconcileOnceEmbedsAndActivates(t *testing.T) {
-	ctx := context.Background()
+	ctx := t.Context()
 	store := newReconcilerTestStore(t)
 	proj, _ := store.CreateProject(ctx, "spoke-project")
 	for range 3 {
@@ -187,6 +189,37 @@ func TestReconcileOnceEmbedsAndActivates(t *testing.T) {
 	}
 }
 
+type bindingTransitionStore struct {
+	*sqlitestore.Store
+	binding db.FederationBinding
+}
+
+func (s *bindingTransitionStore) ListIssueContent(ctx context.Context, afterID int64, limit int) ([]db.IssueContent, error) {
+	page, err := s.Store.ListIssueContent(ctx, afterID, limit)
+	if err != nil || len(page) == 0 {
+		return page, err
+	}
+	_, err = s.UpsertFederationBinding(ctx, s.binding)
+	return page, err
+}
+
+func TestDirectSpokeBindingDuringFillDoesNotEmbedShared(t *testing.T) {
+	ctx := t.Context()
+	store := newReconcilerTestStore(t)
+	project, err := store.CreateProject(ctx, "spoke-project")
+	require.NoError(t, err)
+	_, _, err = store.CreateIssue(ctx, db.CreateIssueParams{ProjectID: project.ID, Title: "shared search target", Author: "member"})
+	require.NoError(t, err)
+	emb := newReconcilerArtifactEmbedder(t, "example-model")
+	transition := &bindingTransitionStore{Store: store, binding: db.FederationBinding{ProjectID: project.ID, Role: db.FederationRoleSpoke, HubURL: "https://hub.example", HubProjectID: 1, HubProjectUID: project.UID, Actor: "member", Enabled: true, PushEnabled: true}}
+	r := NewReconciler(transition, openTestVectorIndex(t), emb, ReconcilerConfig{FederationProducerAllowed: func(context.Context, string, embedding.ArtifactIdentity, activity.Admission, bool) (bool, error) {
+		return true, nil
+	}})
+	require.NoError(t, r.reconcileOnce(ctx))
+	require.Empty(t, emb.inputs(), "direct spokes leave generation to their hub")
+	require.EqualValues(t, 1, r.Health().Backlog, "the mirrored issue remains pending")
+}
+
 // TestReconcileOnceColdStartActivatesBeforeFill pins the cold-start contract:
 // with no previously active generation (fresh sidecar or first upgrade), the
 // new generation is activated immediately after EnsureBuilding — before the
@@ -195,7 +228,7 @@ func TestReconcileOnceEmbedsAndActivates(t *testing.T) {
 // failing embedder interrupts reconcileOnce mid-fill, proving activation did
 // not wait for the fill to complete.
 func TestReconcileOnceColdStartActivatesBeforeFill(t *testing.T) {
-	ctx := context.Background()
+	ctx := t.Context()
 	store := newReconcilerTestStore(t)
 	proj, _ := store.CreateProject(ctx, "spoke-project")
 	if _, _, err := store.CreateIssue(ctx, db.CreateIssueParams{ProjectID: proj.ID, Title: "t", Body: "b", Author: "x"}); err != nil {
@@ -222,7 +255,7 @@ func TestReconcileOnceColdStartActivatesBeforeFill(t *testing.T) {
 // one is built in the background and only cut over once its fill completes —
 // an interrupted fill leaves the old generation serving.
 func TestReconcileOnceModelChangeKeepsOldActiveDuringBackfill(t *testing.T) {
-	ctx := context.Background()
+	ctx := t.Context()
 	store := newReconcilerTestStore(t)
 	proj, _ := store.CreateProject(ctx, "spoke-project")
 	if _, _, err := store.CreateIssue(ctx, db.CreateIssueParams{ProjectID: proj.ID, Title: "t", Body: "b", Author: "x"}); err != nil {
@@ -250,7 +283,7 @@ func TestReconcileOnceModelChangeKeepsOldActiveDuringBackfill(t *testing.T) {
 }
 
 func TestReconcileOnceModelChangeCutsOver(t *testing.T) {
-	ctx := context.Background()
+	ctx := t.Context()
 	store := newReconcilerTestStore(t)
 	proj, _ := store.CreateProject(ctx, "spoke-project")
 	if _, _, err := store.CreateIssue(ctx, db.CreateIssueParams{ProjectID: proj.ID, Title: "t", Body: "b", Author: "x"}); err != nil {
@@ -403,7 +436,7 @@ func (e *reconcilerArtifactEmbedder) inputs() [][]string {
 }
 
 func TestReconcileErrorReportsPendingBacklog(t *testing.T) {
-	ctx := context.Background()
+	ctx := t.Context()
 	store := newReconcilerTestStore(t)
 	proj, _ := store.CreateProject(ctx, "spoke-project")
 	for range 2 {
@@ -424,7 +457,7 @@ func TestReconcileErrorReportsPendingBacklog(t *testing.T) {
 }
 
 func TestReconcileReportsProgressDuringFill(t *testing.T) {
-	ctx := context.Background()
+	ctx := t.Context()
 	store := newReconcilerTestStore(t)
 	proj, _ := store.CreateProject(ctx, "spoke-project")
 	for range 2 {
@@ -463,7 +496,7 @@ func TestReconcileReportsProgressDuringFill(t *testing.T) {
 }
 
 func TestReconcileReportsSmoothedRateAndETA(t *testing.T) {
-	ctx := context.Background()
+	ctx := t.Context()
 	store := newReconcilerTestStore(t)
 	proj, _ := store.CreateProject(ctx, "spoke-project")
 	for range 3 {
@@ -566,7 +599,7 @@ func TestEmbeddingProgressEstimatorResetsAcrossDiscontinuities(t *testing.T) {
 // refresh: when the fill stamps some documents before failing, health must
 // report only what is still pending, not the pre-fill count.
 func TestReconcileFillErrorRefreshesPartialBacklog(t *testing.T) {
-	ctx := context.Background()
+	ctx := t.Context()
 	store := newReconcilerTestStore(t)
 	proj, _ := store.CreateProject(ctx, "spoke-project")
 	for range 2 {
@@ -598,7 +631,7 @@ func TestReconcileFillErrorRefreshesPartialBacklog(t *testing.T) {
 }
 
 func TestReconcileDefinitiveErrorPinsHealth(t *testing.T) {
-	ctx := context.Background()
+	ctx := t.Context()
 	store := newReconcilerTestStore(t)
 	proj, _ := store.CreateProject(ctx, "spoke-project")
 	_, _, _ = store.CreateIssue(ctx, db.CreateIssueParams{ProjectID: proj.ID, Title: "t", Body: "b", Author: "x"})
@@ -817,4 +850,42 @@ func TestRunDrainsAfterTransientFailureThenExitsOnCancel(t *testing.T) {
 		require.ErrorIs(t, err, context.Canceled)
 		assert.GreaterOrEqual(t, emb.callCount(), 2)
 	})
+}
+
+func TestReconcileDefersProjectAfterArtifactSyncUnavailable(t *testing.T) {
+	ctx := t.Context()
+	store := newReconcilerTestStore(t)
+	project, err := store.CreateProject(ctx, "shared-project")
+	require.NoError(t, err)
+	for range 2 {
+		_, _, err = store.CreateIssue(ctx, db.CreateIssueParams{ProjectID: project.ID, Title: "shared task", Author: "member"})
+		require.NoError(t, err)
+	}
+	_, err = store.UpsertFederationBinding(ctx, db.FederationBinding{ProjectID: project.ID, Role: db.FederationRoleSpoke, HubURL: "https://hub.example", HubProjectID: 1, HubProjectUID: project.UID, Actor: "member", Enabled: true, PushEnabled: true})
+	require.NoError(t, err)
+	upstream := "00000000000000000000000001"
+	public, _, err := ed25519.GenerateKey(nil)
+	require.NoError(t, err)
+	require.NoError(t, store.PinRootAuthority(ctx, db.RootKeyPin{ProjectUID: project.UID, AuthorityUID: upstream, KeyID: db.RootPublicKeyID(public), PublicKey: public}))
+	_, err = store.SetRelayBindingConfig(ctx, project.ID, db.RelayBindingConfig{ProtocolVersion: db.RelayProtocolVersion, BindingUID: "00000000000000000000000002", UpstreamInstanceUID: upstream, AuthorityUID: upstream, HubPath: []string{upstream, store.InstanceUID()}, LocalActor: "member", ResetEpoch: 1})
+	require.NoError(t, err)
+	emb := newReconcilerArtifactEmbedder(t, "example-model")
+	unavailable := true
+	r := NewReconciler(store, openTestVectorIndex(t), emb, ReconcilerConfig{
+		BatchSize: 1,
+		FederationProducerAllowed: func(_ context.Context, uid string, _ embedding.ArtifactIdentity, _ activity.Admission, syncArtifacts bool) (bool, error) {
+			require.Equal(t, project.UID, uid)
+			if unavailable && syncArtifacts {
+				return false, db.ErrEmbeddingProducerUnavailable
+			}
+			return true, nil
+		},
+	})
+	require.NoError(t, r.reconcileOnce(ctx))
+	require.Empty(t, emb.inputs())
+	require.EqualValues(t, 2, r.Health().Backlog)
+	unavailable = false
+	require.NoError(t, r.reconcileOnce(ctx))
+	require.Len(t, emb.inputs(), 2)
+	require.Zero(t, r.Health().Backlog)
 }

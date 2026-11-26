@@ -24,7 +24,7 @@ func (s *doctorState) resolveDoctorDaemon(ctx context.Context) (client.ResolvedD
 	}
 	namedDaemon := flags.Daemon
 	if !s.workspaceValid && namedDaemon == "" && os.Getenv("KATA_SERVER") == "" {
-		cfg, err := config.ReadDaemonConfig()
+		cfg, err := config.ReadDaemonCatalogAndAuthPolicy()
 		if err != nil {
 			return client.ResolvedDaemon{}, err
 		}
@@ -35,14 +35,9 @@ func (s *doctorState) resolveDoctorDaemon(ctx context.Context) (client.ResolvedD
 			return client.ResolvedDaemon{}, errDoctorWorkspaceUnavailable
 		}
 	}
-	if namedDaemon != "" {
-		resolved, err := client.DiscoverResolvedNamedTargetReadOnly(ctx, namedDaemon)
-		if err == nil && resolved.BaseURL == "" {
-			err = errDoctorNoRunningDaemon
-		}
-		return resolved, err
-	}
-	resolved, found, err := client.DiscoverResolvedReadOnlyInWorkspace(ctx, s.workspace)
+	resolved, found, err := client.DiscoverSelected(ctx, client.DiscoverRequest{
+		WorkspaceStart: s.workspace, Name: namedDaemon, ReadOnly: true,
+	})
 	if err == nil && !found {
 		err = errDoctorNoRunningDaemon
 	}
@@ -51,7 +46,7 @@ func (s *doctorState) resolveDoctorDaemon(ctx context.Context) (client.ResolvedD
 
 // doctorDiscoveryCheck maps a discovery error to its finding. A stopped local
 // daemon and a default runtime directory with loose permissions are normal
-// states that the next ordinary command resolves, so neither is a failure. A
+// states, so neither is a failure. A
 // local profile directory with loose permissions is a failure because ordinary
 // commands reject it without repair.
 func doctorDiscoveryCheck(err error) diagnostics.Check {
@@ -59,7 +54,7 @@ func doctorDiscoveryCheck(err error) diagnostics.Check {
 		return skippedDoctorCheck("Workspace resolution failed")
 	}
 	if errors.Is(err, errDoctorNoRunningDaemon) {
-		return diagnostics.Check{Status: diagnostics.StatusInfo, Summary: "No local daemon is running; the next kata command starts it", Fix: "Run kata daemon start, then rerun kata doctor to check the daemon."}
+		return diagnostics.Check{Status: diagnostics.StatusInfo, Summary: "No local daemon is running", Fix: "Run kata daemon start, or when autostart is disabled start it through its service manager; then rerun kata doctor."}
 	}
 	if _, ok := errors.AsType[*client.LocalProfileDirError](err); ok {
 		return diagnostics.Check{Status: diagnostics.StatusFail, Summary: "Selected local profile's runtime directory is not private", Fix: "Restrict the profile's directory under <profile home>/runtime to its owner, for example with chmod 700 on Unix. Kata does not repair local profile directories."}
@@ -86,10 +81,18 @@ func (s *doctorState) connectDoctorDaemon(ctx context.Context) (*kataapi.Client,
 	}
 	// Diagnostics follow no redirects even for uncredentialed requests.
 	hc.CheckRedirect = func(_ *http.Request, _ []*http.Request) error { return http.ErrUseLastResponse }
+	probeHC := *hc
+	probeHC.Timeout = doctorDocbankProbeTimeout
+	constructFailure := diagnostics.Check{Status: diagnostics.StatusFail, Summary: "Cannot construct a client for the selected daemon", Fix: "Check the selected daemon's credential and transport configuration."}
+	probeClient, err := newDoctorAPIClient(resolved.BaseURL, &probeHC)
+	if err != nil {
+		return nil, false, constructFailure
+	}
 	apiClient, err := newDoctorAPIClient(resolved.BaseURL, hc)
 	if err != nil {
-		return nil, false, diagnostics.Check{Status: diagnostics.StatusFail, Summary: "Cannot construct a client for the selected daemon", Fix: "Check the selected daemon's credential and transport configuration."}
+		return nil, false, constructFailure
 	}
+	s.probeClient = probeClient
 	ping, err := apiClient.PingWithResponse(probe)
 	if err != nil || ping == nil || ping.StatusCode != http.StatusOK || ping.JSON200 == nil || !ping.JSON200.Ok || ping.JSON200.Service != "kata" {
 		return nil, false, diagnostics.Check{Status: diagnostics.StatusFail, Summary: "Selected endpoint did not identify a healthy Kata service", Fix: "Confirm the configured URL or local runtime record belongs to a Kata daemon."}

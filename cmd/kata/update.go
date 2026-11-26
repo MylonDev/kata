@@ -6,13 +6,17 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"os"
 	"path/filepath"
+	"runtime"
+	"strconv"
 	"strings"
 	"time"
 
 	"github.com/spf13/cobra"
+	"go.kenn.io/kata/internal/client"
 	"go.kenn.io/kata/internal/config"
-	"go.kenn.io/kata/internal/daemon"
+	"go.kenn.io/kata/internal/daemonruntime"
 	"go.kenn.io/kata/internal/version"
 	kitdaemon "go.kenn.io/kit/daemon"
 	"go.kenn.io/kit/selfupdate"
@@ -22,6 +26,8 @@ type updateClient interface {
 	Check(context.Context, selfupdate.CheckOptions) (*selfupdate.Info, error)
 	Install(context.Context, *selfupdate.Info, selfupdate.InstallOptions) error
 }
+
+const updateBinaryName = "kata"
 
 type updateGuidance struct {
 	Distribution string
@@ -38,7 +44,7 @@ var newSelfUpdateClient = func(current string) (updateClient, error) {
 	return selfupdate.Client{
 		Owner:                  "kenn-io",
 		Repo:                   "kata",
-		BinaryName:             "kata",
+		BinaryName:             updateBinaryName,
 		CurrentVersion:         current,
 		CacheDir:               filepath.Join(home, "cache", "update"),
 		GitHubToken:            selfupdate.EnvironmentGitHubToken(),
@@ -59,8 +65,8 @@ func newUpdateCmd() *cobra.Command {
 		Short: "check for and install kata updates",
 		Args:  cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
-			if version.Distribution != "" && !checkOnly {
-				return managedUpdateError(version.Distribution)
+			if managed := packageUpdateGuidance(version.Distribution).Distribution; managed != "" && !checkOnly {
+				return managedUpdateError(managed)
 			}
 			currentIsDevBuild := selfupdate.IsDevBuildVersion(version.Version)
 			client, err := newSelfUpdateClient(version.Version)
@@ -101,7 +107,17 @@ func newUpdateCmd() *cobra.Command {
 					return err
 				}
 			}
-			if err := client.Install(cmd.Context(), info, selfupdate.InstallOptions{}); err != nil {
+			executable := ""
+			installOptions := selfupdate.InstallOptions{}
+			if restart := newDaemonRestart(io.Discard); restart != nil {
+				binaryName := updateBinaryName
+				if runtime.GOOS == "windows" {
+					binaryName += ".exe"
+				}
+				executable = filepath.Join(filepath.Dir(restart.executable), binaryName)
+				installOptions.DestinationPath = executable
+			}
+			if err := client.Install(cmd.Context(), info, installOptions); err != nil {
 				return &cliError{
 					Message:  "install update: " + err.Error(),
 					Kind:     kindInternal,
@@ -110,7 +126,7 @@ func newUpdateCmd() *cobra.Command {
 			}
 			// Restart output goes to stderr so JSON and agent stdout stay a
 			// single update record.
-			if err := restartDaemonAfterUpdate(cmd.Context(), cmd.ErrOrStderr()); err != nil {
+			if err := restartDaemonAfterUpdate(cmd.Context(), cmd.ErrOrStderr(), executable, latestUpdateVersion(info)); err != nil {
 				return fmt.Errorf("installed kata %s, but the daemon was not restarted: %w", latestUpdateVersion(info), err)
 			}
 			return printUpdateInstallResult(cmd, info)
@@ -126,29 +142,26 @@ func newUpdateCmd() *cobra.Command {
 // re-execute itself through the newly installed binary. The daemon restarts
 // with its own arguments and environment, so the updater needs neither its
 // startup options nor its credentials. A stopped daemon stays stopped.
-func restartDaemonAfterUpdate(ctx context.Context, stderr io.Writer) error {
-	ns, err := daemon.NewNamespace()
+func restartDaemonAfterUpdate(ctx context.Context, stderr io.Writer, executable, installedVersion string) error {
+	ns, err := daemonruntime.NewNamespace()
 	if err != nil {
 		return err
 	}
-	store := kitdaemon.RuntimeStore{Dir: ns.DataDir}
-	records, err := store.List()
+	records, release, err := lockLiveDaemons(ctx, ns, stderr)
 	if err != nil {
 		return err
 	}
+	defer release()
 	for _, record := range records {
-		if !daemon.RuntimeProcessAlive(record) {
-			continue
+		if !daemonruntime.RuntimeRecordRestartable(record) {
+			return fmt.Errorf("daemon pid %d does not support automatic restart; run 'kata daemon stop', then 'kata daemon start' in its original host shell or service with its original startup options", record.PID)
 		}
-		if !daemon.RuntimeRecordRestartable(record) {
-			return fmt.Errorf("daemon pid %d does not support automatic restart; run 'kata daemon restart' with its original startup options", record.PID)
-		}
-		if err := daemon.SignalDaemonRestart(record, ns.DBHash); err != nil {
-			return fmt.Errorf("signal daemon pid %d: %w", record.PID, err)
-		}
-		replacement, err := waitForDaemonReplacement(ctx, store, record)
+		replacement, err := requestDaemonRestart(ctx, ns, record, executable, nil)
 		if err != nil {
 			return err
+		}
+		if record.Metadata[daemonruntime.RuntimeRestartExecutableKey] != "1" && replacement.Version != installedVersion {
+			return unsupportedDaemonRestartError(replacement)
 		}
 		if _, err := fmt.Fprintf(stderr, "restarted daemon pid=%d address=%s\n",
 			replacement.PID, replacement.Endpoint().ConfigAddress()); err != nil {
@@ -161,44 +174,80 @@ func restartDaemonAfterUpdate(ctx context.Context, stderr io.Writer) error {
 	return nil
 }
 
-// updateDaemonReplacementGrace bounds how long a replacement may take to
-// publish its runtime record once the previous daemon process has exited.
-const updateDaemonReplacementGrace = 5 * time.Second
-
 // waitForDaemonReplacement returns the first live runtime record started
 // after previous. On Unix the daemon keeps its PID across re-execution, so a
 // newer record rather than a new PID identifies the replacement.
 func waitForDaemonReplacement(
-	ctx context.Context, store kitdaemon.RuntimeStore, previous kitdaemon.RuntimeRecord,
+	ctx context.Context, store kitdaemon.RuntimeStore, previous kitdaemon.RuntimeRecord, reply string,
 ) (kitdaemon.RuntimeRecord, error) {
-	deadline := time.Now().Add(daemonRestartProcessWaitTimeout)
-	var exitedAt time.Time
-	for {
+	var replacement kitdaemon.RuntimeRecord
+	wait := daemonReplacementCheckTimeout + daemonShutdownDrainTimeout + daemonOwnerLockWait + 5*time.Second
+	err := client.WaitForDaemonStartup(ctx, nil, wait, nil, func(context.Context) (bool, error) {
 		records, err := store.List()
 		if err != nil {
-			return kitdaemon.RuntimeRecord{}, err
+			return false, err
 		}
 		for _, record := range records {
-			if record.StartedAt.After(previous.StartedAt) && daemon.RuntimeProcessAlive(record) {
-				return record, nil
+			if !record.StartedAt.After(previous.StartedAt) || !daemonruntime.RuntimeProcessAlive(record) {
+				continue
 			}
+			if from := record.Metadata[daemonruntime.RuntimeRestartFromKey]; from != "" && from != restartGeneration(previous) {
+				continue // the replacement of another daemon
+			}
+			replacement = record
+			return true, restartReplyError(reply, previous.PID, &record)
 		}
-		now := time.Now()
-		if exitedAt.IsZero() && !kitdaemon.ProcessAlive(previous.PID) {
-			exitedAt = now
+		if err := restartReplyError(reply, previous.PID, nil); err != nil {
+			return false, err
 		}
-		switch {
-		case !exitedAt.IsZero() && now.Sub(exitedAt) > updateDaemonReplacementGrace:
-			return kitdaemon.RuntimeRecord{}, fmt.Errorf("daemon pid %d exited without starting a replacement; check the daemon log, then run 'kata daemon start' with its original startup options", previous.PID)
-		case now.After(deadline):
-			return kitdaemon.RuntimeRecord{}, fmt.Errorf("daemon pid %d did not restart within %s", previous.PID, daemonRestartProcessWaitTimeout)
+		if daemonruntime.RuntimeProcessAlive(previous) {
+			return false, nil
 		}
-		select {
-		case <-ctx.Done():
-			return kitdaemon.RuntimeRecord{}, ctx.Err()
-		case <-time.After(50 * time.Millisecond):
+		return false, replacementExitError(reply, previous.PID)
+	})
+	return replacement, err
+}
+
+// replacementExitError reports a replacement that can no longer become ready
+// after the previous daemon exited. Unix keeps the PID across exec; a Windows
+// daemon names the separate process it started before exiting.
+func replacementExitError(reply string, pid int) error {
+	if reply == "" {
+		if runtime.GOOS == "windows" {
+			return nil // older daemons do not name their replacement process
 		}
+		return fmt.Errorf("daemon pid %d exited without starting a replacement; check the daemon log", pid)
 	}
+	// A failing replacement writes its reply just before it exits.
+	if err := restartReplyError(reply, pid, nil); err != nil {
+		return err
+	}
+	started, err := os.ReadFile(reply + restartReplacementPIDSuffix) //nolint:gosec // caller-owned file beside the private reply
+	if err != nil {
+		return fmt.Errorf("daemon pid %d exited without starting a replacement; check the daemon log", pid)
+	}
+	replacementPID, err := strconv.Atoi(strings.TrimSpace(string(started)))
+	if err != nil {
+		return fmt.Errorf("read replacement pid for daemon pid %d: %w", pid, err)
+	}
+	if kitdaemon.ProcessAlive(replacementPID) {
+		return nil
+	}
+	return fmt.Errorf("daemon pid %d stopped, and its replacement pid %d exited before it was ready; check the daemon log", pid, replacementPID)
+}
+
+// restartReplyError reads the daemon's refusal of this caller's request after
+// the runtime records were listed. A replacement started for this request
+// names its reply; any other was started for another request or start.
+func restartReplyError(reply string, pid int, replacement *kitdaemon.RuntimeRecord) error {
+	answer, _ := os.ReadFile(reply) //nolint:gosec // caller-owned private reply file
+	switch {
+	case len(answer) != 0:
+		return fmt.Errorf("restart failed: %s", answer)
+	case replacement != nil && reply != "" && replacement.Metadata[daemonruntime.RuntimeRestartReplyKey] != filepath.Base(reply):
+		return fmt.Errorf("another daemon replaced pid %d first; this restart was not applied", pid)
+	}
+	return nil
 }
 
 func printUpdateSummary(cmd *cobra.Command, info *selfupdate.Info) error {
@@ -363,9 +412,13 @@ func printUpdateResult(cmd *cobra.Command, info *selfupdate.Info) error {
 	}
 }
 
+// officialDistribution marks official direct-download builds, which update
+// themselves like builds with no distribution.
+const officialDistribution = "kenn"
+
 func packageUpdateGuidance(distribution string) updateGuidance {
 	switch distribution {
-	case "":
+	case "", officialDistribution:
 		return updateGuidance{}
 	case "homebrew":
 		return updateGuidance{

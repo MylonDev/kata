@@ -9,18 +9,61 @@ import (
 	"go.kenn.io/kata/internal/db"
 )
 
-// ValidateRelayLifecycle checks the project’s retained relay state before lifecycle changes.
+// ValidateRelayLifecycle checks retained federation work before lifecycle changes.
 func (d *Store) ValidateRelayLifecycle(ctx context.Context, projectID int64) error {
-	return d.relayTx(ctx, func(tx *sql.Tx) error { return d.relayReset(tx).ValidateLifecycle(ctx, projectID) })
+	return d.relayTx(ctx, func(tx *sql.Tx) error { return d.validateRelayLifecycleTx(ctx, tx, projectID, false) })
+}
+
+// ValidateFederationLeave checks retained work before detaching a replica.
+func (d *Store) ValidateFederationLeave(ctx context.Context, projectID int64) error {
+	return d.relayTx(ctx, func(tx *sql.Tx) error { return d.validateRelayLifecycleTx(ctx, tx, projectID, true) })
+}
+
+// FenceFederationLeave fences a replica before its credentials are revoked.
+func (d *Store) FenceFederationLeave(ctx context.Context, projectID int64) error {
+	return d.fenceRelayDisconnect(ctx, projectID, true)
 }
 
 // FenceRelayDisconnect validates retained relay work and disables writes in
 // one transaction so a concurrent local mutation cannot slip between the two.
 func (d *Store) FenceRelayDisconnect(ctx context.Context, projectID int64) error {
-	return d.relayTx(ctx, func(tx *sql.Tx) error { return d.relayReset(tx).FenceDisconnect(ctx, projectID) })
+	return d.fenceRelayDisconnect(ctx, projectID, false)
 }
 
-func (d *Store) validateRelayLifecycleTx(ctx context.Context, tx *sql.Tx, projectID int64) error {
+func (d *Store) fenceRelayDisconnect(ctx context.Context, projectID int64, leaving bool) error {
+	// Match the local move lock order before applying a caller's policy fence;
+	// the pending-move check and durable write pause must be indivisible.
+	original := ctx
+	ctx = db.WithTransactionFence(ctx, func(fenceCtx context.Context, tx db.Transaction) error {
+		if err := lockProjectAccess(fenceCtx, tx); err != nil {
+			return err
+		}
+		return db.ApplyTransactionFence(original, tx)
+	})
+	return d.relayTx(ctx, func(tx *sql.Tx) error {
+		if err := db.CheckFederationMoveSourceLifecycle(ctx, tx, projectID, d.InstanceUID(), leaving); err != nil {
+			return err
+		}
+		if leaving {
+			fenced, err := db.FederationLeaveFenceExists(ctx, tx, projectID)
+			if err != nil {
+				return err
+			}
+			if fenced {
+				return d.relayReset(tx).ValidateLifecycle(ctx, projectID)
+			}
+			if err := db.PrepareFederationLeaveFence(ctx, tx, projectID, d.InstanceUID()); err != nil {
+				return err
+			}
+		}
+		return d.relayReset(tx).FenceDisconnect(ctx, projectID, leaving)
+	})
+}
+
+func (d *Store) validateRelayLifecycleTx(ctx context.Context, tx *sql.Tx, projectID int64, leaving bool) error {
+	if err := db.CheckFederationMoveSourceLifecycle(ctx, tx, projectID, d.InstanceUID(), leaving); err != nil {
+		return err
+	}
 	return d.relayReset(tx).ValidateLifecycle(ctx, projectID)
 }
 
@@ -127,10 +170,10 @@ func (b relayResetBackend) RejectExternalRootProject(ctx context.Context, projec
 	return rejectExternalRootFederationProject(ctx, b.tx, projectID)
 }
 
-func (b relayResetBackend) DisableRelayPush(ctx context.Context, projectID int64) error {
+func (b relayResetBackend) DisableRelayPush(ctx context.Context, projectID int64, enabled bool) error {
 	_, err := b.tx.ExecContext(ctx, `UPDATE federation_bindings
-SET enabled=1,push_enabled=0,updated_at=strftime('%Y-%m-%dT%H:%M:%fZ','now')
-WHERE project_id=? AND role=?`, projectID, string(db.FederationRoleSpoke))
+SET enabled=?,push_enabled=0,updated_at=strftime('%Y-%m-%dT%H:%M:%fZ','now')
+WHERE project_id=? AND role=? AND (enabled<>? OR push_enabled<>0)`, enabled, projectID, string(db.FederationRoleSpoke), enabled)
 	return err
 }
 

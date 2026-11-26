@@ -1,6 +1,7 @@
 import type { Component } from 'svelte'
 import ArchiveRestoreIcon from '@lucide/svelte/icons/archive-restore'
 import ArrowRightLeftIcon from '@lucide/svelte/icons/arrow-right-left'
+import CalendarCheckIcon from '@lucide/svelte/icons/calendar-check'
 import CheckCircleIcon from '@lucide/svelte/icons/check-circle-2'
 import CircleIcon from '@lucide/svelte/icons/circle'
 import FlagIcon from '@lucide/svelte/icons/flag'
@@ -23,14 +24,37 @@ export interface KataEventDescriptor {
   tone: KataEventTone
 }
 
+export function describeResolution(event: KataTaskEvent): string {
+  const payload = event.payload ?? {}
+  const reason = typeof payload.reason === 'string' ? payload.reason : 'done'
+  const labels: Record<string, string> = {
+    done: 'Done',
+    wontfix: "Won't do",
+    duplicate: 'Duplicate',
+    superseded: 'Superseded',
+    'audit-no-change': 'No change needed',
+  }
+  const evidence = Array.isArray(payload.evidence) ? payload.evidence : []
+  const target = evidence.find(
+    (item) => item && typeof item === 'object' && typeof item.issue_ref === 'string',
+  )
+  const label = labels[reason] ?? reason
+  return target && (reason === 'duplicate' || reason === 'superseded')
+    ? `${label} ${reason === 'duplicate' ? 'of' : 'by'} ${target.issue_ref}`
+    : label
+}
+
 export function describeKataEvent(event: KataTaskEvent): KataEventDescriptor {
   const payload = event.payload ?? {}
   switch (event.type) {
     case 'issue.created':
       return { icon: PlusIcon, label: 'created the task', tone: 'neutral' }
     case 'issue.closed': {
-      const reason = (payload.reason as string | undefined) ?? 'done'
-      return { icon: CheckCircleIcon, label: `closed (${reason})`, tone: 'positive' }
+      return {
+        icon: CheckCircleIcon,
+        label: `closed as ${describeResolution(event)}`,
+        tone: 'positive',
+      }
     }
     case 'issue.reopened':
       return { icon: RotateCcwIcon, label: 'reopened', tone: 'warning' }
@@ -60,6 +84,12 @@ export function describeKataEvent(event: KataTaskEvent): KataEventDescriptor {
         label: `assignment for ${formatValue(payload.previous_owner)} expired at ${formatValue(payload.assignment_expires_on)}`,
         tone: 'warning',
       }
+    case 'issue.scheduled_reached':
+      return {
+        icon: CalendarCheckIcon,
+        label: `scheduled date reached ${formatValue(payload.value)}`,
+        tone: 'neutral',
+      }
     case 'issue.priority_set':
       return {
         icon: FlagIcon,
@@ -75,6 +105,8 @@ export function describeKataEvent(event: KataTaskEvent): KataEventDescriptor {
     }
     case 'issue.updated':
       return { icon: PencilIcon, label: 'updated the task', tone: 'neutral' }
+    case 'issue.restated':
+      return { icon: PencilIcon, label: 'updated the task from an imported copy', tone: 'neutral' }
     case 'issue.linked':
       return { icon: ArrowRightLeftIcon, label: 'linked', tone: 'neutral' }
     case 'issue.unlinked':

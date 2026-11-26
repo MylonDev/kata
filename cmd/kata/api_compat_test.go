@@ -1,10 +1,10 @@
 package main
 
 import (
-	"context"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"sync"
 	"sync/atomic"
 	"testing"
 
@@ -28,7 +28,7 @@ func TestFilteredReadyAllRejectsOldDaemonBeforeQuery(t *testing.T) {
 	t.Cleanup(server.Close)
 
 	_, _, err := executeRootCapture(t,
-		contextWithBaseURL(context.Background(), server.URL),
+		contextWithBaseURL(t.Context(), server.URL),
 		"ready", "--all", "--label", "handoff")
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "requires daemon API 0.8.0 or newer")
@@ -55,7 +55,7 @@ func TestMoveDryRunRejectsOldDaemonBeforePreview(t *testing.T) {
 	t.Cleanup(server.Close)
 
 	_, _, err := executeRootCapture(t,
-		contextWithBaseURL(context.Background(), server.URL),
+		contextWithBaseURL(t.Context(), server.URL),
 		"--project", "example-project", "move", "abc1", "target-project", "--dry")
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "requires daemon API 0.23.0 or newer")
@@ -81,7 +81,7 @@ func TestFilteredSearchRejectsOldDaemonBeforeQuery(t *testing.T) {
 	t.Cleanup(server.Close)
 
 	_, _, err := executeRootCapture(t,
-		contextWithBaseURL(context.Background(), server.URL),
+		contextWithBaseURL(t.Context(), server.URL),
 		"--project", "example-project", "search", "handoff", "--no-label", "parked")
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "requires daemon API 0.8.0 or newer")
@@ -105,7 +105,7 @@ func TestFilteredListAllRejectsDaemonBeforeGlobalListFilters(t *testing.T) {
 	t.Cleanup(server.Close)
 
 	_, _, err := executeRootCapture(t,
-		contextWithBaseURL(context.Background(), server.URL),
+		contextWithBaseURL(t.Context(), server.URL),
 		"list", "--all", "--unowned")
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "requires daemon API 0.9.0 or newer")
@@ -140,7 +140,7 @@ func TestCloseRetryFlagsMakeOldDaemonRejectCloseBeforeMutation(t *testing.T) {
 	t.Cleanup(server.Close)
 
 	_, _, err := executeRootCapture(t,
-		contextWithBaseURL(context.Background(), server.URL),
+		contextWithBaseURL(t.Context(), server.URL),
 		"--project", "example-project", "close", "abc1",
 		"--wontfix",
 		"--message", "Reviewed the request and recorded why the work should stop here.",
@@ -159,13 +159,15 @@ func TestListAllDefaultsToUnlimited(t *testing.T) {
 			http.NotFound(w, r)
 			return
 		}
-		sentLimit.Store(r.URL.Query().Has("limit"))
+		if r.URL.Query().Get("include_total") == "" { // Skip the empty-list status count.
+			sentLimit.Store(r.URL.Query().Has("limit"))
+		}
 		_, _ = w.Write([]byte(`{"issues":[]}`))
 	}))
 	t.Cleanup(server.Close)
 
 	_, _, err := executeRootCapture(t,
-		contextWithBaseURL(context.Background(), server.URL), "list", "--all")
+		contextWithBaseURL(t.Context(), server.URL), "list", "--all")
 	require.NoError(t, err)
 	assert.False(t, sentLimit.Load(), "list --all must not silently cap a fleet scan at 200 rows")
 }
@@ -206,8 +208,10 @@ func TestListSortDaemonCompatibility(t *testing.T) {
 					}
 					_, _ = w.Write([]byte(`{"ok":true,"api_schema_version":"` + tt.version + `"}`))
 				case "/api/v1/issues":
-					listCalls.Add(1)
-					observedSort = r.URL.Query().Get("sort")
+					if r.URL.Query().Get("include_total") == "" { // Skip the empty-list status count.
+						listCalls.Add(1)
+						observedSort = r.URL.Query().Get("sort")
+					}
 					_, _ = w.Write([]byte(`{"issues":[]}`))
 				default:
 					http.NotFound(w, r)
@@ -216,7 +220,7 @@ func TestListSortDaemonCompatibility(t *testing.T) {
 			t.Cleanup(server.Close)
 
 			_, _, err := executeRootCapture(t,
-				contextWithBaseURL(context.Background(), server.URL), tt.args...)
+				contextWithBaseURL(t.Context(), server.URL), tt.args...)
 			if tt.wantError == "" {
 				require.NoError(t, err)
 			} else {
@@ -233,21 +237,23 @@ func TestListSortDaemonCompatibility(t *testing.T) {
 func TestListParentDaemonCompatibility(t *testing.T) {
 	const parentUID = "01ARZ3NDEKTSV4RRFFQ69G5FAV"
 	tests := []struct {
-		name          string
-		version       string
-		wantError     string
-		wantLookups   int32
-		wantListCalls int32
-		wantParentUID string
+		name           string
+		version        string
+		wantError      string
+		wantLookups    int32
+		wantParentUIDs []string
 	}{
-		{name: "missing version rejects parent", version: "", wantError: "list --parent requires daemon API 0.30.0 or newer"},
-		{name: "old version rejects parent", version: "0.29.0", wantError: "list --parent requires daemon API 0.30.0 or newer"},
-		{name: "current version sends parent uid", version: "0.30.0", wantLookups: 1, wantListCalls: 1, wantParentUID: parentUID},
+		{name: "missing version rejects parent", version: "", wantError: "list --parent requires daemon API 0.72.0 or newer"},
+		{name: "old version rejects parent", version: "0.71.0", wantError: "list --parent requires daemon API 0.72.0 or newer"},
+		// An empty open list is followed by a closed-count probe, which must
+		// apply the same parent filter.
+		{name: "current version sends parent uid", version: "0.72.0", wantLookups: 1, wantParentUIDs: []string{parentUID, parentUID}},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			var lookups, listCalls atomic.Int32
-			var observedParentUID string
+			var lookups atomic.Int32
+			var mu sync.Mutex
+			var observedParentUIDs []string
 			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				switch r.URL.Path {
 				case "/api/v1/health":
@@ -260,8 +266,9 @@ func TestListParentDaemonCompatibility(t *testing.T) {
 					lookups.Add(1)
 					_, _ = w.Write([]byte(`{"issue":{"uid":"` + parentUID + `"}}`))
 				case "/api/v1/issues":
-					listCalls.Add(1)
-					observedParentUID = r.URL.Query().Get("parent_uid")
+					mu.Lock()
+					observedParentUIDs = append(observedParentUIDs, r.URL.Query().Get("parent_uid"))
+					mu.Unlock()
 					_, _ = w.Write([]byte(`{"issues":[]}`))
 				default:
 					http.NotFound(w, r)
@@ -270,7 +277,7 @@ func TestListParentDaemonCompatibility(t *testing.T) {
 			t.Cleanup(server.Close)
 
 			_, _, err := executeRootCapture(t,
-				contextWithBaseURL(context.Background(), server.URL), "list", "--all", "--parent", parentUID)
+				contextWithBaseURL(t.Context(), server.URL), "list", "--all", "--parent", parentUID)
 			if tt.wantError == "" {
 				require.NoError(t, err)
 			} else {
@@ -278,9 +285,76 @@ func TestListParentDaemonCompatibility(t *testing.T) {
 				assert.Contains(t, err.Error(), tt.wantError)
 			}
 			assert.Equal(t, tt.wantLookups, lookups.Load())
-			assert.Equal(t, tt.wantListCalls, listCalls.Load())
-			assert.Equal(t, tt.wantParentUID, observedParentUID)
+			mu.Lock()
+			defer mu.Unlock()
+			assert.Equal(t, tt.wantParentUIDs, observedParentUIDs)
 		})
+	}
+}
+
+func TestNextPriorityDaemonCompatibility(t *testing.T) {
+	for _, version := range []string{"0.41.0", "0.40.0"} {
+		for _, scope := range []struct {
+			name    string
+			all     bool
+			unowned bool
+		}{
+			{name: "project"},
+			{name: "all", all: true},
+			{name: "all-unowned", all: true, unowned: true},
+		} {
+			if scope.all && version != "0.41.0" {
+				continue
+			}
+			t.Run(version+"/"+scope.name, func(t *testing.T) {
+				var readyCalls, healthCalls atomic.Int32
+				server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					switch r.URL.Path {
+					case "/api/v1/health":
+						healthCalls.Add(1)
+						_ = json.NewEncoder(w).Encode(map[string]any{"ok": true, "api_schema_version": version})
+					case "/api/v1/projects/resolve":
+						_, _ = w.Write([]byte(`{"project":{"id":1,"name":"example-project","uid":"01TESTPROJECTAAAAAAAAAAAAAA"}}`))
+					case "/api/v1/projects/1/ready", "/api/v1/ready":
+						readyCalls.Add(1)
+						if scope.unowned {
+							assert.Equal(t, "true", r.URL.Query().Get("unowned"))
+						}
+						if scope.all {
+							assert.Equal(t, "/api/v1/ready", r.URL.Path)
+						} else {
+							assert.Equal(t, "/api/v1/projects/1/ready", r.URL.Path)
+						}
+						if version == "0.41.0" {
+							assert.Equal(t, "1", r.URL.Query().Get("limit"))
+							assert.Equal(t, "priority", r.URL.Query().Get("sort"))
+							_, _ = w.Write([]byte(`{"issues":[{"short_id":"best","title":"priority pick","priority":1,"project_name":"example-project"}]}`))
+						} else {
+							assert.Empty(t, r.URL.Query().Get("limit"))
+							assert.Empty(t, r.URL.Query().Get("sort"))
+							_, _ = w.Write([]byte(`{"issues":[{"short_id":"newer","title":"unprioritized"},{"short_id":"best","title":"priority pick","priority":1,"project_name":"example-project"}]}`))
+						}
+					default:
+						http.NotFound(w, r)
+					}
+				}))
+				t.Cleanup(server.Close)
+				args := []string{"--agent", "next"}
+				if scope.all {
+					args = append(args, "--all")
+				} else {
+					args = append(args, "--project", "example-project")
+				}
+				if scope.unowned {
+					args = append(args, "--unowned")
+				}
+				out, _, err := executeRootCapture(t, contextWithBaseURL(t.Context(), server.URL), args...)
+				require.NoError(t, err)
+				assert.Contains(t, out, `best priority=1 title="priority pick"`)
+				assert.Equal(t, int32(1), readyCalls.Load())
+				assert.Equal(t, int32(1), healthCalls.Load())
+			})
+		}
 	}
 }
 

@@ -43,8 +43,20 @@
   or verified section in pull request descriptions.
 - User or Developer Benefit: Pull requests must have a user-facing benefit or improve the developer
   experience, and the body must say which one.
+- English: Write issues and pull requests in English.
+- AI Attribution: End every commit message with a `Co-authored-by:` trailer naming the agent that
+  wrote the change.
+- AI Model Line: End the pull request description with a `Model used:` line naming the model, such
+  as `Model used: Opus 5.5` or `Model used: GPT-6.1 Sol`. Squash-merge keeps only the description,
+  so put the `Co-authored-by:` trailer there too.
 - No Unrequested GitHub Comments: Do not comment on GitHub issues or pull
   requests unless the user explicitly instructs you to post a comment.
+- No Compiled-In Source Paths: Never locate files from a path returned by
+  `runtime.Caller` or a stack trace; builds use `-trimpath`, so those paths are
+  module-relative. Tests run from their package directory, so use paths
+  relative to it. Trimmed test binaries also cannot fall back to the Go
+  installation's time zone database, so test files that load named zones
+  blank-import `time/tzdata`.
 - No Bash Content-Assertion Tests: Do not add bash tests that assert shell
   script, workflow, or config behavior by grepping for implementation text.
   These are usually tautological: they prove only that the file contains the
@@ -54,7 +66,93 @@
   behavior coverage is not practical, document the manual check instead of
   adding a brittle shell content test.
 
+## Before opening a pull request
+
+- Build for a use you have. Run the change on your own real data, such as an
+  export, archive, or photo library, and say in the body what it did there. If
+  nothing you use needs it yet, don't open it.
+- Make it useful if nothing after it merges. Don't add code that works only
+  once a later PR lands, or a guard for something `main` can't do yet.
+- Start from what the repo already does. Find the closest command, importer,
+  query, or library it already uses, extend it, and name it in the body. If it
+  can't be extended, say why.
+- Add only what the change uses now. Leave out options, states, paging, flags,
+  and API surface until something calls them.
+- Review your diff as a maintainer would: cut what `main` already does and
+  anything without a caller.
+- When review findings keep landing in the same code, rethink the design there
+  instead of patching each one.
+- Before each push, check that your schema, API, and protocol version numbers
+  are still the next ones free on `main`.
+
+## Pull requests from a fork
+
+This section applies only to PRs opened from a fork. PRs from branches in this
+repository are not limited by it.
+
+- Keep one unreviewed PR per stack. Open the next only after a maintainer has
+  reviewed the one below, even if you were asked to open the whole plan.
+  Review usually reshapes a PR, and everything built on it then has to be
+  rebuilt.
+- Keep at most 10 PRs open. Each one waits for a maintainer, and the ones
+  nobody gets to go stale. At 10, hold the next PR and tell the user. Leave
+  open PRs as they are.
+
+## Commit messages
+
+Commit subjects must use the Conventional Commits format. Pull requests are
+squash-merged: the PR title becomes the commit subject and the PR description
+becomes the commit body, so PR titles use the same format.
+
+```text
+type(scope): summary
+```
+
+The scope is optional and names the part of the project the change touches.
+Use one of these types:
+
+- `feat`: a new capability users can see or use.
+- `fix`: a bug fix users can notice.
+- `perf`: faster or lighter behavior users can notice.
+- `refactor`, `test`, `docs`, `build`, `ci`, or `chore`: a change that leaves
+  product behavior as it was.
+
+Mark a breaking change with `!` before the colon, as in
+`feat(api)!: remove the v1 endpoints`, and describe the break in a
+`BREAKING CHANGE:` footer at the end of the commit body or PR description.
+
+This format is required. Releases and release notes are generated from these
+messages: the type decides whether a change appears in the notes and under
+which heading, and the version bump follows the largest change since the last
+release, from a breaking change to `feat` to `fix`.
+
+## Context use
+
+- A Go function that does I/O, runs a process, waits on a channel or timer,
+  or calls the daemon, a hub, a connector, or a database takes
+  `ctx context.Context` first and passes it down. Derive new contexts from it.
+  Create a root context only in `main`, `TestMain`, signal handling, the
+  service and daemon lifetime, or a framework callback that supplies none,
+  such as a Bubble Tea command.
+- Connector, hook, and federation provider children run under
+  `internal/processtree`, which owns their cancellation and termination grace;
+  those `exec.Command` calls carry a `//nolint:noctx` reason.
+- Detach only work that must outlive its caller: cleanup or finalization after
+  cancellation (`context.WithoutCancel(ctx)` with its own timeout), lease and
+  lock release functions, and `Close`. Say why in a short comment.
+- A per-invocation value such as `daemonAPI` may carry that invocation's
+  context. Never keep a context in a struct that outlives one call unless the
+  struct owns that context's lifetime and cancels it.
+- Tests use `t.Context()`. It is canceled before `t.Cleanup` functions run, so
+  cleanup work, and fixtures that must keep serving through later cleanups,
+  use `context.WithoutCancel(t.Context())`.
+- `make lint` checks this with `noctx`, `usetesting`, `fatcontext`, and govet's
+  `lostcancel`; see `.golangci.yml`.
+
 ## Documentation
+
+- Follow the [API contract workflow](docs/development/contributing.md#api-contract-changes)
+  when changing the daemon HTTP API.
 
 - Follow the [page frontmatter policy](docs/development/contributing.md#page-frontmatter)
   when creating or editing guide, operations, and reference pages.
@@ -136,10 +234,10 @@ For long-running work, `kata events --tail` streams NDJSON.
 ## Closing issues
 
 Closing an issue asserts that the work is complete. This is a stronger
-claim than a comment. If the work is not actually done, DO NOT close.
-Instead:
-
-    kata label add <ref> needs-review --comment "<what remains>"
+claim than a comment. If the work is not actually done, or its PR is
+open and not merged, DO NOT close. Instead, leave it open, update
+`work.attention` and `work.attention_msg` with what remains, and add the
+`needs-review` label.
 
 Close each issue as soon as its work is verified, not at the end of a
 batch. By default the daemon allows sibling close bursts when each close
@@ -170,8 +268,13 @@ closes with `kata reopen <ref>`.
 
 ## CI runners
 
-Windows tests use GitHub-hosted runners. Linux tests use Namespace profiles for
-trusted runs and GitHub-hosted runners for forks. Namespace profiles use the
+CI test jobs use GitHub-hosted runners: `ubuntu-latest` for Linux and
+`windows-2025` for Windows. Pull requests call the reusable test workflow from
+the same commit so workflow changes are exercised before merge.
+
+The `CI gate` job in `test-pr.yml` runs on the Namespace profile
+`namespace-profile-linux-1cpu` so it does not wait in the GitHub-hosted queue.
+That profile uses Namespace's
 [Restricted access level](https://namespace.so/docs/solutions/github-actions/runner-controls/access-levels),
 which disables workload access to Namespace features and APIs. GitHub fork
 approvals, token permissions, and secrets are separate controls.
@@ -277,8 +380,10 @@ authorization service. Review browser changes against these boundaries:
   assertions never reach a target. Targets are canonical root HTTP(S) origins,
   bearer credentials are pinned to that origin, and redirects are rejected.
   Identity-bound browser principals remain read-only across a remote gateway
-  hop because Kata has no delegated-identity protocol; request-actor sources
-  remain writable only when the target advertises the same actor policy. Before
+  hop because Kata has no delegated-identity protocol. Request-actor sources
+  remain writable when the target advertises the same actor policy or binds
+  its credential to an account; an account-bound target records every write
+  as that account, as it does for the CLI with the same catalog token. Before
   every remote mutation, the gateway rechecks the exact target origin and
   credential's live writable and actor-policy capabilities without projection
   reads.
@@ -298,6 +403,15 @@ authorization service. Review browser changes against these boundaries:
   continue through daemon bearer/private-network authentication. A bearer
   header never bypasses Host validation. Bearer CLI event streams remain CLI
   traffic. Do not weaken one boundary to make the other client class work.
+- **The daemon `/mcp` mount is a gateway client class.** Only when `[mcp]`
+  mounts it, `/mcp` requires its own constant-time MCP bearer instead of the
+  daemon bearer, skips the browser-listener Origin requirement unless the
+  request carries browser evidence (Origin, Fetch Metadata, session headers,
+  or session cookies), and leaves media-type checks to the MCP SDK. Host
+  validation still applies. Its REST self-calls use the bootstrap token or
+  owner-local socket, so an all-project mount is daemon-wide authority and must
+  be chosen with `all_projects = true`; the mount never registers token, team,
+  or storage tools. An unmounted `/mcp` is an ordinary browser route.
 - **Plain HTTP is local or explicit private-network trust.** Loopback browser
   origins may use HTTP. A non-loopback HTTP public origin requires the same
   explicit `[auth].trust_private_network` opt-in used for plaintext private
@@ -329,9 +443,11 @@ authorization service. Review browser changes against these boundaries:
   `kata ui` opens that validated origin directly. Cookie-only ambient state is ignored; a session header still
   opts into the cookie-plus-header authentication path.
 - **CSP keeps code strict while allowing required layout state.** Production
-  scripts remain same-origin-only. Dynamic component positioning and CSS custom
-  properties require the narrow `style-src-attr 'unsafe-inline'` allowance;
-  never extend that exception to scripts.
+  scripts remain same-origin-only, with `script-src 'self' 'wasm-unsafe-eval'`
+  allowing Shiki's regex engine. JavaScript eval and inline scripts stay
+  blocked. Dynamic component positioning and CSS custom properties require the
+  narrow `style-src-attr 'unsafe-inline'` allowance; never extend that exception
+  to scripts.
 - **Snapshot consistency is a security and correctness boundary.** Matching
   snapshot ETags perform no projection reads, and a built snapshot captures its
   cursor inside the same consistent backend read. SQLite and PostgreSQL must

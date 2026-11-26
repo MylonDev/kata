@@ -13,11 +13,16 @@ import (
 
 	"github.com/stretchr/testify/require"
 	"go.kenn.io/kata/internal/federationsigning"
+	"go.kenn.io/kata/internal/federationsigning/signingpolicy"
+	"go.kenn.io/kata/internal/telemetry"
 )
 
 // Contract: normal daemon startup opts into a separate restricted listener,
 // advertises its private ephemeral address and releases replay ownership on stop.
 func TestDaemonStartsConfiguredFederationIngress(t *testing.T) {
+	original := newTelemetryReporter
+	newTelemetryReporter = func(telemetry.Options) telemetry.Client { return &fakeTelemetryReporter{} }
+	t.Cleanup(func() { newTelemetryReporter = original })
 	for _, secret := range []string{strings.Repeat("k", 64), ""} {
 		t.Run(fmt.Sprintf("key available %t", secret != ""), func(t *testing.T) {
 			resetFlags(t)
@@ -69,7 +74,9 @@ enabled = true
 			case <-time.After(10 * time.Second):
 				t.Fatal("native ingress was not advertised")
 			}
-			resp, err := http.Get("http://" + address + "/api/v1/projects")
+			req, reqErr := http.NewRequestWithContext(t.Context(), http.MethodGet, "http://"+address+"/api/v1/projects", nil)
+			require.NoError(t, reqErr)
+			resp, err := http.DefaultClient.Do(req)
 			require.NoError(t, err)
 			_ = resp.Body.Close()
 			require.Equal(t, http.StatusNotFound, resp.StatusCode)
@@ -80,10 +87,35 @@ enabled = true
 			case <-time.After(15 * time.Second):
 				t.Fatal("daemon did not stop")
 			}
-			source := federationsigning.Source{KeyID: "key-a", KeyEnv: "TEST_DAEMON_SIGNING_KEY"}
-			verifier, err := federationsigning.NewVerifier("https://daemon.example/federation", []federationsigning.Key{{Source: source, EnrollmentID: 1}}, filepath.Join(home, "federation-signing-replay.state"))
+			source := signingpolicy.Source{KeyID: "key-a", KeyEnv: "TEST_DAEMON_SIGNING_KEY"}
+			verifier, err := federationsigning.NewVerifier("https://daemon.example/federation", []signingpolicy.Key{{Source: source, EnrollmentID: 1}}, filepath.Join(home, "federation-signing-replay.state"))
 			require.NoError(t, err)
 			require.NoError(t, verifier.Close())
 		})
 	}
+}
+
+func TestDaemonStartRejectsKeysSharingOneSecretFile(t *testing.T) {
+	resetFlags(t)
+	home := setupKataEnv(t)
+	t.Setenv("PORT", "")
+	secret := strings.Repeat("k", 64)
+	keyFile := filepath.Join(home, "signing.key")
+	require.NoError(t, os.WriteFile(keyFile, []byte(secret), 0600))
+	body := fmt.Sprintf(`[federation.signing]
+external_url = "https://daemon.example/federation"
+[[federation.signing.key]]
+key_id = "key-a"
+enrollment_id = 1
+key_file = %q
+[[federation.signing.key]]
+key_id = "key-b"
+enrollment_id = 2
+key_file = %q
+`, keyFile, keyFile)
+	require.NoError(t, os.WriteFile(filepath.Join(home, "config.toml"), []byte(body), 0600))
+	err := runDaemonWithListen(t.Context(), "", false, false)
+	require.ErrorIs(t, err, signingpolicy.ErrSharedSecret)
+	require.ErrorContains(t, err, "key-a")
+	require.ErrorContains(t, err, "key-b")
 }

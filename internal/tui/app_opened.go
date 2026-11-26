@@ -28,6 +28,8 @@ func (m Model) screenName() string {
 		return ""
 	}
 	switch m.view {
+	case viewCron:
+		return ""
 	case viewHelp:
 		return "help"
 	case viewEmpty:
@@ -40,6 +42,8 @@ func (m Model) screenName() string {
 		return "federation"
 	case viewCredentials:
 		return "credentials"
+	case viewAttention:
+		return "attention"
 	}
 	if m.detailIsActive() {
 		return "issue"
@@ -74,4 +78,34 @@ func (m *Model) screenViewCommand(visit bool) tea.Cmd {
 	}
 	m.telemetryScreen, m.telemetryConnGen, m.telemetryDay = screen, m.connGen, day
 	return m.reportScreenViewed(screen)
+}
+
+func (m Model) reportShownError(action string) tea.Cmd { return reportShownError(m.api, action) }
+
+// reportShownError counts a refusal written to the screen. Actions run through
+// the undo client, so only it reports their errors to the daemon that ran them.
+func reportShownError(api any, action string) tea.Cmd {
+	kind := map[string]string{"create": "issue_created", "close": "issue_closed"}[action]
+	writer, ok := api.(*undoClient)
+	if kind == "" || !ok {
+		return nil
+	}
+	return sendOutcome(writer, "error_shown", kind)
+}
+
+func (m Model) reportOutcome(event, kind string) tea.Cmd {
+	reporter, ok := m.api.(outcomeAPI)
+	if !ok {
+		return nil
+	}
+	return sendOutcome(reporter, event, kind)
+}
+
+func sendOutcome(reporter outcomeAPI, event, kind string) tea.Cmd {
+	return func() tea.Msg {
+		ctx, cancel := context.WithTimeout(context.Background(), defaultHTTPTimeout)
+		defer cancel()
+		_ = reporter.ReportOutcome(ctx, event, kind)
+		return nil
+	}
 }

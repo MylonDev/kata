@@ -13,6 +13,7 @@ import (
 	"github.com/doordash-oss/oapi-codegen-dd/v3/pkg/runtime"
 	"go.kenn.io/kata/pkg/client/generated"
 
+	"go.kenn.io/kata/internal/federationsigning/signingpolicy"
 	"go.kenn.io/kata/internal/httpurl"
 
 	"go.kenn.io/kata/internal/api"
@@ -190,6 +191,14 @@ func RebindFederationReplica(
 			"",
 		)
 	}
+	if credential.NativeLeave != nil {
+		ensureFederationReplicaMu.Unlock()
+		return RebindFederationReplicaResult{}, federationReplicaError(
+			ErrFederationReplicaLeavePending,
+			"explicit federation leave is pending",
+			"abort or finish the leave before reconnecting",
+		)
+	}
 	if err := validateFederationRebindIdentity(project, binding, credential, p.HubCatalog.Name); err != nil {
 		ensureFederationReplicaMu.Unlock()
 		return RebindFederationReplicaResult{}, err
@@ -253,7 +262,7 @@ func RebindFederationReplica(
 			"reread federation credential after rebind validation",
 		)
 	}
-	if !found || currentCredential.LeavePending {
+	if !found || currentCredential.LeavePending || currentCredential.NativeLeave != nil {
 		return RebindFederationReplicaResult{}, federationReplicaError(
 			ErrFederationReplicaLeavePending,
 			"federation credential is pending leave",
@@ -502,7 +511,7 @@ func fetchFederationRebindMetadata(
 	hubURL string,
 	token string,
 	hubProjectID int64,
-	signing *federationsigning.Source,
+	signing *signingpolicy.Source,
 ) (api.ProjectFederationBody, error) {
 	httpClient, err := newFederationRebindHTTPClient(ctx, hubURL, token)
 	if err != nil {
@@ -545,6 +554,9 @@ func fetchFederationRebindMetadata(
 		return api.ProjectFederationBody{}, federationReplicaError(ErrFederationReplicaHubUnavailable, "replacement hub metadata request failed", "check the HTTPS catalog endpoint and retry")
 	}
 	response := result.HTTPResponse
+	if response.StatusCode == http.StatusPreconditionRequired {
+		return api.ProjectFederationBody{}, federationReplicaError(ErrFederationReplicaCredentialConflict, "replacement hub requires signed requests", "Run kata federation signing configure --project-uid <local-project-uid> with --key-id and --key-env or --key-file, and --hub-url <new-https-base>, then retry.")
+	}
 	if response.StatusCode == http.StatusUnauthorized || response.StatusCode == http.StatusForbidden {
 		return api.ProjectFederationBody{}, federationReplicaError(
 			ErrFederationReplicaCredentialConflict,

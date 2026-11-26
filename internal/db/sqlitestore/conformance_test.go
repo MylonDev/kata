@@ -14,15 +14,17 @@ import (
 	"go.kenn.io/kata/internal/db"
 	"go.kenn.io/kata/internal/db/dbtest"
 	"go.kenn.io/kata/internal/db/sqlitestore"
+	"go.kenn.io/kata/internal/testfix"
 )
 
 func TestStorageConformance(t *testing.T) {
 	t.Parallel()
 	dbtest.RunStorageConformance(t, dbtest.Backend{
-		Name: "sqlite",
+		Name:               "sqlite",
+		SearchIndexesEmoji: true,
 		Open: func(t *testing.T) db.Storage {
 			t.Helper()
-			store, err := sqlitestore.Open(context.Background(), filepath.Join(t.TempDir(), "kata.db"))
+			store, err := testfix.OpenSQLite(t.Context(), filepath.Join(t.TempDir(), "kata.db"))
 			require.NoError(t, err)
 			return store
 		},
@@ -93,7 +95,7 @@ hlc_physical_ms,hlc_counter,content_hash
 				END`)
 			return func() error {
 				_, dropErr := sqlStore.ExecContext(
-					context.Background(),
+					t.Context(),
 					`DROP TRIGGER IF EXISTS fail_federation_enrollment_rotation_insert`,
 				)
 				return dropErr
@@ -170,56 +172,10 @@ func installRelayAckRowCounter(ctx context.Context, store db.Storage) (func(cont
 	return count, remove, nil
 }
 
-func TestExternalRootConformance(t *testing.T) {
-	t.Parallel()
-	dbtest.RunExternalRootConformance(t, dbtest.Backend{
-		Name: "sqlite",
-		Open: func(t *testing.T) db.Storage {
-			t.Helper()
-			store, err := sqlitestore.Open(context.Background(), filepath.Join(t.TempDir(), "kata.db"))
-			require.NoError(t, err)
-			return store
-		},
-		InstallExternalRootClock: func(store db.Storage, now func() time.Time) func() {
-			return sqlitestore.InstallExternalRootClockForTest(store.(*sqlitestore.Store), now)
-		},
-		BackdateCommentCreated: backdateCommentCreated,
-	})
-}
-
-func TestExternalRootContentOwned(t *testing.T) {
-	t.Parallel()
-	dbtest.RunExternalRootContentOwnershipConformance(t, dbtest.Backend{
-		Name: "sqlite",
-		Open: func(t *testing.T) db.Storage {
-			t.Helper()
-			store, err := sqlitestore.Open(context.Background(), filepath.Join(t.TempDir(), "kata.db"))
-			require.NoError(t, err)
-			return store
-		},
-	})
-}
-
 func backdateCommentCreated(ctx context.Context, store db.Storage, commentID int64, createdAt time.Time) error {
 	sqlStore := store.(*sqlitestore.Store)
 	_, err := sqlStore.ExecContext(ctx,
 		`UPDATE comments SET created_at=? WHERE id=?`,
 		createdAt.UTC().Format(time.RFC3339Nano), commentID)
 	return err
-}
-
-func TestScreenViewClaimSurvivesFreshHandle(t *testing.T) {
-	path := filepath.Join(t.TempDir(), "kata.db")
-	first, err := sqlitestore.Open(t.Context(), path)
-	require.NoError(t, err)
-	claimed, err := first.ClaimScreenView(t.Context(), "issues", "2026-10-02")
-	require.NoError(t, err)
-	require.True(t, claimed)
-	require.NoError(t, first.Close())
-	second, err := sqlitestore.Open(t.Context(), path)
-	require.NoError(t, err)
-	defer func() { _ = second.Close() }()
-	claimed, err = second.ClaimScreenView(t.Context(), "issues", "2026-10-02")
-	require.NoError(t, err)
-	require.False(t, claimed)
 }

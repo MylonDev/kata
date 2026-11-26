@@ -56,17 +56,17 @@ func recurringWriteContext(ctx context.Context) context.Context {
 	return context.WithValue(ctx, recurringWriteKey{}, true)
 }
 
-func recurringAuthority(ctx context.Context, tx *sql.Tx, projectID int64) (bool, error) {
-	var role string
+func recurringAuthority(ctx context.Context, tx *sql.Tx, projectID int64) (bool, FederationRole, error) {
+	var role FederationRole
 	var enabled int
 	err := tx.QueryRowContext(ctx, `SELECT role,enabled FROM federation_bindings WHERE project_id=$1`, projectID).Scan(&role, &enabled)
 	if errors.Is(err, sql.ErrNoRows) {
-		return true, nil
+		return true, "", nil
 	}
 	if err != nil {
-		return false, err
+		return false, "", err
 	}
-	return role == string(FederationRoleHub) && enabled == 1, nil
+	return role == FederationRoleHub && enabled == 1, role, nil
 }
 
 // recurringParent reads the bound parent and whether it is soft-deleted.
@@ -94,10 +94,7 @@ func readRecurringProgress(parent Issue, jobUID string) (cron.RecurringProgress,
 	if !ok {
 		return p, fmt.Errorf("%w: missing recurring progress for job %s", cron.ErrInvalid, jobUID)
 	}
-	if err := json.Unmarshal(raw, &p, json.RejectUnknownMembers(true)); err != nil {
-		return p, fmt.Errorf("%w: corrupt recurring progress: %v", cron.ErrInvalid, err)
-	}
-	return p, p.Validate()
+	return cron.DecodeRecurringProgress(raw)
 }
 func (a CronSQL) checkRecurringPutTx(ctx context.Context, tx *sql.Tx, req cronPutRequest, current cronRow) error {
 	next := req.definition.(cron.JobDefinition)
@@ -113,11 +110,14 @@ func (a CronSQL) checkRecurringPutTx(ctx context.Context, tx *sql.Tx, req cronPu
 	if !oldNative && !newNative {
 		return nil
 	}
-	authority, err := recurringAuthority(ctx, tx, req.projectID)
+	authority, role, err := recurringAuthority(ctx, tx, req.projectID)
 	if err != nil {
 		return err
 	}
 	if !authority {
+		if role == FederationRoleSpoke {
+			return errors.Join(ErrFederatedReadOnly, ErrFederatedSpokeUnsupported, ErrRecurringHubRequired)
+		}
 		return errors.Join(ErrFederatedReadOnly, ErrFederatedSpokeUnsupported)
 	}
 	if oldNative && (!newNative || old.Issue.ParentUID != next.Issue.ParentUID) {
@@ -215,7 +215,7 @@ func (a CronSQL) DispatchRecurring(ctx context.Context, in DispatchRecurringCron
 		} else if err != nil {
 			return err
 		}
-		authority, err := recurringAuthority(ctx, tx, in.ProjectID)
+		authority, _, err := recurringAuthority(ctx, tx, in.ProjectID)
 		if err != nil || !authority {
 			return err
 		}
@@ -330,12 +330,11 @@ func (a CronSQL) DispatchRecurring(ctx context.Context, in DispatchRecurringCron
 // CheckRecurringSpokeEvent prevents replicas from rewriting hub-owned delivery state.
 // Already accepted events may be retried without becoming a new mutation.
 func CheckRecurringSpokeEvent(ctx context.Context, tx *sql.Tx, event RemoteEvent) error {
-	features, err := PayloadRequiredFeatures(event.Type, string(event.Payload))
+	protected, err := payloadHasNativeRecurringState(event.Type, string(event.Payload))
 	if err != nil {
 		return err
 	}
-	protected := RequireEventFeatures(CronEventFeature, features) != nil
-	if !protected && !strings.HasPrefix(event.Type, "cron.job.") {
+	if event.Type != "issue.moved" && !protected && !strings.HasPrefix(event.Type, "cron.job.") {
 		return nil
 	}
 	var existing bool
@@ -347,6 +346,9 @@ func CheckRecurringSpokeEvent(ctx context.Context, tx *sql.Tx, event RemoteEvent
 	}
 	if protected {
 		return fmt.Errorf("%w: native recurring definitions and delivery metadata are hub-owned", ErrFederationIngestValidation)
+	}
+	if event.Type == "issue.moved" {
+		return checkRecurringMoveSnapshot(ctx, tx, event)
 	}
 	if strings.HasPrefix(event.Type, "cron.job.") {
 		var body struct {
@@ -369,6 +371,46 @@ func CheckRecurringSpokeEvent(ctx context.Context, tx *sql.Tx, event RemoteEvent
 		}
 		if cron.IsRecurringIssueJob(definition) {
 			return fmt.Errorf("%w: native recurring job cannot change from a spoke", ErrFederationIngestValidation)
+		}
+	}
+	return nil
+}
+
+// A distributed move snapshot can become a cold replica's baseline even when
+// this hub already owns the issue. Preserve delivery provenance exactly rather
+// than accepting changes hidden inside the otherwise ordinary move document.
+func checkRecurringMoveSnapshot(ctx context.Context, tx *sql.Tx, event RemoteEvent) error {
+	var proposed map[string]jsontext.Value
+	raw := PayloadMap(FederationMoveSnapshotEvent(event).Payload)["metadata"]
+	if len(raw) != 0 {
+		if err := json.Unmarshal(raw, &proposed); err != nil {
+			return fmt.Errorf("%w: invalid move snapshot metadata", ErrFederationIngestValidation)
+		}
+	}
+	uid := EventIssueUID(event.IssueUID)
+	trustedRaw := "{}"
+	if err := tx.QueryRowContext(ctx, `SELECT metadata FROM issues WHERE uid=$1`, uid).Scan(&trustedRaw); err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return err
+	}
+	var trusted map[string]jsontext.Value
+	if err := json.Unmarshal([]byte(trustedRaw), &trusted); err != nil {
+		return err
+	}
+	for key, value := range trusted {
+		if !recurringMetadataKey(key) {
+			continue
+		}
+		other, present := proposed[key]
+		if !present || !jsonRawEqual(value, other) {
+			return fmt.Errorf("%w: move snapshot cannot rewrite hub-owned recurring metadata", ErrFederationIngestValidation)
+		}
+	}
+	for key := range proposed {
+		if !recurringMetadataKey(key) {
+			continue
+		}
+		if _, present := trusted[key]; !present {
+			return fmt.Errorf("%w: move snapshot cannot add hub-owned recurring metadata", ErrFederationIngestValidation)
 		}
 	}
 	return nil

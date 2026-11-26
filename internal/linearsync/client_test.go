@@ -29,7 +29,7 @@ func mockClient(t *testing.T, fn roundTrip) *Client {
 }
 func sessionFor(t *testing.T, c *Client) Session {
 	t.Helper()
-	s, err := c.ForRun(context.Background(), testConfig())
+	s, err := c.ForRun(t.Context(), testConfig())
 	require.NoError(t, err)
 	return s
 }
@@ -41,7 +41,7 @@ func TestClientOmitsTrashedIssues(t *testing.T) {
 	c := mockClient(t, func(*http.Request) (*http.Response, error) {
 		i := wireIssue()
 		i["trashed"] = true
-		return dataResponse(map[string]any{"issues": map[string]any{"nodes": []any{i}, "pageInfo": map[string]any{"hasNextPage": false}}}), nil
+		return dataResponse(map[string]any{"team": map[string]any{"issues": map[string]any{"nodes": []any{i}, "pageInfo": map[string]any{"hasNextPage": false}}}}), nil
 	})
 	items, err := sessionFor(t, c).Issues(t.Context(), testConfig())
 	require.NoError(t, err)
@@ -52,7 +52,7 @@ func TestClientRequiresSelectedTrashFlag(t *testing.T) {
 	c := mockClient(t, func(*http.Request) (*http.Response, error) {
 		i := wireIssue()
 		delete(i, "trashed")
-		return dataResponse(map[string]any{"issues": map[string]any{"nodes": []any{i}, "pageInfo": map[string]any{"hasNextPage": false}}}), nil
+		return dataResponse(map[string]any{"team": map[string]any{"issues": map[string]any{"nodes": []any{i}, "pageInfo": map[string]any{"hasNextPage": false}}}}), nil
 	})
 	_, err := sessionFor(t, c).Issues(t.Context(), testConfig())
 	require.Error(t, err, "an incomplete selected field cannot prove a source is live")
@@ -102,28 +102,40 @@ func TestClientScopesPaginationAndNullableFields(t *testing.T) {
 			return dataResponse(map[string]any{"viewer": map[string]any{"organization": map[string]any{"id": workspaceID}}, "team": map[string]any{"id": teamID, "name": "Example team", "archivedAt": nil, "organization": map[string]any{"id": workspaceID}}}), nil
 		}
 		require.Contains(t, query, "KataLinearIssues")
-		require.Equal(t, map[string]any{"team": map[string]any{"id": map[string]any{"eq": teamID}}}, v["filter"])
+		require.Equal(t, teamID, v["team"], "the team connection scopes the read")
+		require.Equal(t, map[string]any{}, v["filter"],
+			"Linear's issue filter on team ID can return other teams' issues")
 		if calls == 2 {
-			return dataResponse(map[string]any{"issues": map[string]any{"nodes": []any{wireIssue()}, "pageInfo": map[string]any{"hasNextPage": true, "endCursor": "next"}}}), nil
+			return dataResponse(map[string]any{"team": map[string]any{"issues": map[string]any{"nodes": []any{wireIssue()}, "pageInfo": map[string]any{"hasNextPage": true, "endCursor": "next"}}}}), nil
 		}
 		require.Equal(t, "next", v["after"])
-		return dataResponse(map[string]any{"issues": map[string]any{"nodes": []any{}, "pageInfo": map[string]any{"hasNextPage": false, "endCursor": nil}}}), nil
+		return dataResponse(map[string]any{"team": map[string]any{"issues": map[string]any{"nodes": []any{}, "pageInfo": map[string]any{"hasNextPage": false, "endCursor": nil}}}}), nil
 	})
 	s := sessionFor(t, c)
-	scope, err := s.Scope(context.Background(), testConfig())
+	scope, err := s.Scope(t.Context(), testConfig())
 	require.NoError(t, err)
 	require.Equal(t, workspaceID, scope.WorkspaceID)
-	items, err := s.Issues(context.Background(), testConfig())
+	items, err := s.Issues(t.Context(), testConfig())
 	require.NoError(t, err)
 	require.Len(t, items, 1)
 	require.Empty(t, items[0].Description)
 	require.Empty(t, items[0].AssigneeID)
 	require.Equal(t, 3, calls)
 }
+func TestClientRefusesCommentsOnUnrequestedIssues(t *testing.T) {
+	c := mockClient(t, func(*http.Request) (*http.Response, error) {
+		return dataResponse(map[string]any{"comments": map[string]any{"nodes": []any{
+			map[string]any{"id": "77777777-7777-4777-8777-777777777777", "body": "Another team's note.", "createdAt": "2026-01-03T00:00:00Z", "user": nil, "issue": map[string]any{"id": projectID}},
+		}, "pageInfo": map[string]any{"hasNextPage": false}}}), nil
+	})
+	_, err := sessionFor(t, c).Comments(t.Context(), testConfig(), []string{issueID})
+	require.Error(t, err, "a comment on an issue outside the import is a scope leak")
+}
+
 func TestClientRejectsPartialErrorsAndScopeLeaks(t *testing.T) {
-	for _, body := range []string{`{"data":{"issues":{"nodes":[]}},"errors":[{"message":"example-key private body"}]}`, `{"data":{"issues":{"nodes":[],"pageInfo":{"hasNextPage":true,"endCursor":null}}}}`, `{"data":{"issues":{"nodes":null,"pageInfo":{"hasNextPage":false}}}}`} {
+	for _, body := range []string{`{"data":{"team":{"issues":{"nodes":[],"pageInfo":{"hasNextPage":false}}}},"errors":[{"message":"example-key private body"}]}`, `{"data":{"team":{"issues":{"nodes":[],"pageInfo":{"hasNextPage":true,"endCursor":null}}}}}`, `{"data":{"team":{"issues":{"nodes":null,"pageInfo":{"hasNextPage":false}}}}}`} {
 		c := mockClient(t, func(*http.Request) (*http.Response, error) { return response(200, body), nil })
-		_, err := sessionFor(t, c).Issues(context.Background(), testConfig())
+		_, err := sessionFor(t, c).Issues(t.Context(), testConfig())
 		require.Error(t, err)
 		require.NotContains(t, err.Error(), "example-key")
 		require.NotContains(t, err.Error(), "private body")
@@ -132,9 +144,9 @@ func TestClientRejectsPartialErrorsAndScopeLeaks(t *testing.T) {
 		c := mockClient(t, func(*http.Request) (*http.Response, error) {
 			i := wireIssue()
 			edit(i)
-			return dataResponse(map[string]any{"issues": map[string]any{"nodes": []any{i}, "pageInfo": map[string]any{"hasNextPage": false}}}), nil
+			return dataResponse(map[string]any{"team": map[string]any{"issues": map[string]any{"nodes": []any{i}, "pageInfo": map[string]any{"hasNextPage": false}}}}), nil
 		})
-		_, err := sessionFor(t, c).Issues(context.Background(), testConfig())
+		_, err := sessionFor(t, c).Issues(t.Context(), testConfig())
 		require.Error(t, err)
 	}
 }
@@ -159,17 +171,17 @@ func TestClientAuthenticationAndRetryPacing(t *testing.T) {
 				res.Header.Set("Retry-After", "5")
 				return res, nil
 			}
-			return dataResponse(map[string]any{"issues": map[string]any{"nodes": []any{}, "pageInfo": map[string]any{"hasNextPage": false}}}), nil
+			return dataResponse(map[string]any{"team": map[string]any{"issues": map[string]any{"nodes": []any{}, "pageInfo": map[string]any{"hasNextPage": false}}}}), nil
 		})})
 		s := sessionFor(t, c)
-		_, err := s.Issues(context.Background(), testConfig())
+		_, err := s.Issues(t.Context(), testConfig())
 		require.NoError(t, err)
-		_, err = s.Issues(context.Background(), testConfig())
+		_, err = s.Issues(t.Context(), testConfig())
 		require.NoError(t, err)
 		require.Equal(t, []time.Duration{5 * time.Second, 1500 * time.Millisecond}, waits)
 	}
 	c := mockClient(t, func(*http.Request) (*http.Response, error) { return response(401, "example-key"), nil })
-	_, err := sessionFor(t, c).Issues(context.Background(), testConfig())
+	_, err := sessionFor(t, c).Issues(t.Context(), testConfig())
 	var classified *issuesync.StatusError
 	require.ErrorAs(t, err, &classified)
 	require.True(t, classified.Blocked)
@@ -180,9 +192,9 @@ func TestClientDetectsCursorCycleAndDuplicateIDs(t *testing.T) {
 		calls := 0
 		c := mockClient(t, func(*http.Request) (*http.Response, error) {
 			calls++
-			return dataResponse(map[string]any{"issues": map[string]any{"nodes": []any{wireIssue()}, "pageInfo": map[string]any{"hasNextPage": cycle, "endCursor": "same"}}}), nil
+			return dataResponse(map[string]any{"team": map[string]any{"issues": map[string]any{"nodes": []any{wireIssue()}, "pageInfo": map[string]any{"hasNextPage": cycle, "endCursor": "same"}}}}), nil
 		})
-		_, err := sessionFor(t, c).Issues(context.Background(), testConfig())
+		_, err := sessionFor(t, c).Issues(t.Context(), testConfig())
 		if cycle {
 			require.Error(t, err)
 			require.Equal(t, 2, calls)
@@ -191,9 +203,9 @@ func TestClientDetectsCursorCycleAndDuplicateIDs(t *testing.T) {
 		}
 	}
 	c := mockClient(t, func(*http.Request) (*http.Response, error) {
-		return dataResponse(map[string]any{"issues": map[string]any{"nodes": []any{wireIssue(), wireIssue()}, "pageInfo": map[string]any{"hasNextPage": false}}}), nil
+		return dataResponse(map[string]any{"team": map[string]any{"issues": map[string]any{"nodes": []any{wireIssue(), wireIssue()}, "pageInfo": map[string]any{"hasNextPage": false}}}}), nil
 	})
-	_, err := sessionFor(t, c).Issues(context.Background(), testConfig())
+	_, err := sessionFor(t, c).Issues(t.Context(), testConfig())
 	require.Error(t, err)
 }
 
@@ -223,15 +235,15 @@ func TestClientProjectScopeAndSharedResetCooldown(t *testing.T) {
 	})})
 	cfg := testConfig()
 	cfg.ProjectID = projectID
-	s, err := c.ForRun(context.Background(), cfg)
+	s, err := c.ForRun(t.Context(), cfg)
 	require.NoError(t, err)
-	scope, err := s.Scope(context.Background(), cfg)
+	scope, err := s.Scope(t.Context(), cfg)
 	require.NoError(t, err)
 	require.Equal(t, projectID, scope.ProjectID)
 	// A new run shares the same account client quota instead of bypassing cooldown.
-	s, err = c.ForRun(context.Background(), cfg)
+	s, err = c.ForRun(t.Context(), cfg)
 	require.NoError(t, err)
-	_, err = s.Scope(context.Background(), cfg)
+	_, err = s.Scope(t.Context(), cfg)
 	require.NoError(t, err)
 	require.Equal(t, []time.Duration{10 * time.Second, 1500 * time.Millisecond, 1500 * time.Millisecond}, waits)
 }
@@ -256,9 +268,9 @@ func TestClientRateLimitWaitsForExhaustedBucket(t *testing.T) {
 			res.Header.Set("X-RateLimit-Complexity-Reset", fmt.Sprint(now.Add(time.Hour).UnixMilli()))
 			return res, nil
 		}
-		return dataResponse(map[string]any{"issues": map[string]any{"nodes": []any{}, "pageInfo": map[string]any{"hasNextPage": false}}}), nil
+		return dataResponse(map[string]any{"team": map[string]any{"issues": map[string]any{"nodes": []any{}, "pageInfo": map[string]any{"hasNextPage": false}}}}), nil
 	})})
-	_, err := sessionFor(t, c).Issues(context.Background(), testConfig())
+	_, err := sessionFor(t, c).Issues(t.Context(), testConfig())
 	require.NoError(t, err)
 	require.Equal(t, []time.Duration{10 * time.Second}, waits)
 }

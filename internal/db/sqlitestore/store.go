@@ -1,8 +1,8 @@
 // Package sqlitestore opens the kata SQLite database and bootstraps it from
 // the canonical schema.sql. A fresh DB lands at db.CurrentSchemaVersion() in
 // one transaction; an existing DB at the current version opens unchanged; an
-// older DB returns ErrSchemaCutoverRequired so storeopen can drive a JSONL
-// cutover before reopening.
+// older DB returns ErrSchemaCutoverRequired so storeopen can apply additive
+// upgrades in place or drive JSONL cutover under the cutover lock before reopening.
 package sqlitestore
 
 import (
@@ -28,8 +28,8 @@ import (
 var schemaSQL string
 
 // ErrSchemaCutoverRequired reports that an existing database is older than
-// the binary's schema and must be upgraded through JSONL cutover before it
-// can be opened. storeopen converts this into a cutover-then-reopen flow.
+// the binary's schema and must be upgraded before it can be opened. storeopen
+// applies additive upgrades in place or runs JSONL cutover under the cutover lock.
 var ErrSchemaCutoverRequired = errors.New("schema cutover required")
 
 // Store wraps *sql.DB. Use Open to construct one with PRAGMAs applied and the
@@ -72,7 +72,8 @@ var _ db.Storage = (*Store)(nil)
 // Connection-local PRAGMAs are applied via the connection string; WAL is
 // enabled once during setup. Fresh databases are bootstrapped from schema.sql
 // inside a transaction. Older databases return ErrSchemaCutoverRequired so
-// storeopen can run JSONL cutover before reopening; newer databases are an
+// storeopen can apply additive upgrades in place or run JSONL cutover under
+// the cutover lock before reopening; newer databases are an
 // unrecoverable state for this binary. Open is the single authoritative
 // writer of meta.instance_uid outside an import transaction. After bootstrap,
 // if the row is absent it generates one via uid.New(). The cached value is
@@ -83,8 +84,15 @@ var _ db.Storage = (*Store)(nil)
 // source DB before the destructive replace.
 func Open(ctx context.Context, path string, opts ...db.OpenOption) (*Store, error) {
 	cfg := db.ApplyOpenOptions(opts...)
+	busyTimeout := cfg.SQLiteBusyTimeout
+	if busyTimeout == 0 {
+		busyTimeout = sqliteBusyTimeout
+	}
+	if busyTimeout < time.Millisecond || busyTimeout > 5*time.Minute || busyTimeout%time.Millisecond != 0 {
+		return nil, fmt.Errorf("storage.sqlite.busy_timeout must be a whole-millisecond duration between 1ms and 5m")
+	}
 	if cfg.ReadOnly {
-		return openReadOnly(ctx, path)
+		return openReadOnly(ctx, path, busyTimeout)
 	}
 	fast := sqliteconfig.FastTestMode()
 	synchronous := "NORMAL"
@@ -97,7 +105,7 @@ func Open(ctx context.Context, path string, opts ...db.OpenOption) (*Store, erro
 	}
 	pragmas = append(pragmas,
 		fmt.Sprintf("_pragma=synchronous(%s)", synchronous),
-		fmt.Sprintf("_pragma=busy_timeout(%d)", sqliteBusyTimeout.Milliseconds()),
+		fmt.Sprintf("_pragma=busy_timeout(%d)", busyTimeout.Milliseconds()),
 	)
 	dsn := fmt.Sprintf("file:%s?%s", sqliteURIPath(path), strings.Join(pragmas, "&"))
 	// Writers on this handle take turns through one write queue; reads stay
@@ -186,7 +194,8 @@ func (d *Store) InstanceCreatedAt(ctx context.Context) (time.Time, error) {
 // bootstrap initializes a fresh database from schema.sql or refuses to open
 // an older database. An existing database at the current schema version is
 // left untouched; older databases return ErrSchemaCutoverRequired so the
-// storeopen path can run JSONL cutover; newer databases are an unrecoverable
+// storeopen path can apply additive upgrades in place or run JSONL cutover
+// under the cutover lock; newer databases are an unrecoverable
 // state for this binary.
 func (d *Store) bootstrap(ctx context.Context) error {
 	return d.RetryTransient(ctx, func() error {
@@ -301,10 +310,11 @@ func (d *Store) ensureInstanceUIDOnce(ctx context.Context) error {
 
 // openReadOnly opens an existing kata database without bootstrapping. It is the
 // implementation behind Open(..., db.ReadOnly()).
-func openReadOnly(ctx context.Context, path string) (*Store, error) {
+func openReadOnly(ctx context.Context, path string, busyTimeout time.Duration) (*Store, error) {
 	dsn := fmt.Sprintf(
-		"file:%s?mode=ro&_pragma=foreign_keys(1)&_pragma=busy_timeout(5000)",
+		"file:%s?mode=ro&_pragma=foreign_keys(1)&_pragma=busy_timeout(%d)",
 		sqliteURIPath(path),
+		busyTimeout.Milliseconds(),
 	)
 	sdb, err := sql.Open("sqlite", dsn)
 	if err != nil {
@@ -353,6 +363,7 @@ func (d *Store) Close() error {
 	}
 	var checkpointErr error
 	if !d.readOnly {
+		// Close takes no context; bound the final checkpoint on its own.
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		checkpointErr = d.Checkpoint(ctx)
 		cancel()
@@ -411,6 +422,35 @@ func PeekSchemaVersion(ctx context.Context, path string) (int, error) {
 	}
 	defer func() { _ = d.Close() }()
 	return d.currentVersion(ctx)
+}
+
+// CheckpointForCutover writes every committed WAL page of an existing
+// database into its main file and truncates the WAL. Cutover renames only the
+// main file, so pages left in the WAL would be missing from the backup and
+// replayed into the replacement database. The handle skips bootstrap, so any
+// schema version is accepted.
+func CheckpointForCutover(ctx context.Context, path string) error {
+	dsn := fmt.Sprintf("file:%s?mode=rw&_pragma=busy_timeout(%d)",
+		sqliteURIPath(path), sqliteBusyTimeout.Milliseconds())
+	sdb, err := sql.Open("sqlite", dsn)
+	if err != nil {
+		return fmt.Errorf("open %s for checkpoint: %w", path, err)
+	}
+	sdb.SetMaxOpenConns(1)
+	var busy, logFrames, checkpointedFrames int
+	if err := sdb.QueryRowContext(ctx, `PRAGMA wal_checkpoint(TRUNCATE)`).
+		Scan(&busy, &logFrames, &checkpointedFrames); err != nil {
+		_ = sdb.Close()
+		return fmt.Errorf("checkpoint %s: %w", path, err)
+	}
+	if busy != 0 {
+		_ = sdb.Close()
+		return fmt.Errorf("checkpoint %s: database is in use; stop other kata processes and retry", path)
+	}
+	if err := sdb.Close(); err != nil {
+		return fmt.Errorf("close %s after checkpoint: %w", path, err)
+	}
+	return nil
 }
 
 // HasUserTables reports whether an existing SQLite database contains any
@@ -498,13 +538,22 @@ func (d *Store) hasUserTables(ctx context.Context) (bool, error) {
 // SQLite opens a URI, so literal #/?/% in a filesystem path must be escaped.
 func sqliteURIPath(path string) string { return (&url.URL{Path: filepath.ToSlash(path)}).EscapedPath() }
 
-// ClaimScreenView atomically claims one screen's day across all clients sharing this database.
+// ClaimScreenView atomically claims one screen's day across clients sharing this database.
 func (d *Store) ClaimScreenView(ctx context.Context, screen, day string) (bool, error) {
+	return d.claimTelemetry(ctx, "screen_viewed:"+screen, d.instanceUID+":"+day)
+}
+
+// ReleaseScreenView preserves newer claims when an earlier enqueue fails.
+func (d *Store) ReleaseScreenView(ctx context.Context, screen, day string) error {
+	return d.releaseTelemetry(ctx, "screen_viewed:"+screen, d.instanceUID+":"+day)
+}
+
+func (d *Store) claimTelemetry(ctx context.Context, key, value string) (bool, error) {
 	var claimed bool
 	err := d.RetryTransient(ctx, func() error {
 		result, err := d.ExecContext(ctx, `INSERT INTO meta(key,value) VALUES(?, ?)
    ON CONFLICT(key) DO UPDATE SET value=excluded.value WHERE meta.value <> excluded.value`,
-			"screen_viewed:"+screen, d.instanceUID+":"+day)
+			key, value)
 		if err != nil {
 			return err
 		}
@@ -515,11 +564,10 @@ func (d *Store) ClaimScreenView(ctx context.Context, screen, day string) (bool, 
 	return claimed, err
 }
 
-// ReleaseScreenView preserves newer claims when an earlier enqueue fails.
-func (d *Store) ReleaseScreenView(ctx context.Context, screen, day string) error {
+func (d *Store) releaseTelemetry(ctx context.Context, key, value string) error {
 	return d.RetryTransient(ctx, func() error {
 		_, err := d.ExecContext(ctx, `DELETE FROM meta WHERE key=? AND value=?`,
-			"screen_viewed:"+screen, d.instanceUID+":"+day)
+			key, value)
 		return err
 	})
 }

@@ -7,13 +7,16 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
 
-	"go.kenn.io/kata/internal/daemon"
+	"go.kenn.io/kata/internal/config"
+	"go.kenn.io/kata/internal/daemonruntime"
 	"go.kenn.io/kata/internal/version"
 	kitdaemon "go.kenn.io/kit/daemon"
+	"golang.org/x/mod/semver"
 )
 
 // DiscoveredWebRuntime is the validated browser launch metadata for one live
@@ -79,12 +82,26 @@ const (
 	daemonStartupWait       = 30 * time.Second
 )
 
+// ErrDaemonManagedExternally means the home's supervisor owns implicit startup.
+var ErrDaemonManagedExternally = errors.New("kata daemon is not ready; it is managed externally (autostart = false)")
+
+// ErrDaemonNotReplaceable means this binary left a live daemon of another
+// version running because it cannot open that daemon's storage or is an older
+// release than the daemon.
+var ErrDaemonNotReplaceable = errors.New("left the running daemon in place")
+
+// RestartLocalDaemon is installed by the CLI to replace a capable daemon in
+// its own environment. The caller holds the start lock through readiness.
+var RestartLocalDaemon func(context.Context, *daemonruntime.Namespace, kitdaemon.RuntimeRecord) (kitdaemon.RuntimeRecord, error)
+
+type requireWebAssetsKey struct{}
+
 var (
 	currentVersionForEnsure      = func() string { return version.Version }
 	startDaemonForEnsure         = autoStart
 	startDetachedDaemonForEnsure = kitdaemon.StartDetached
 	stopRunningDaemonsForEnsure  = stopRunningDaemons
-	signalDaemonStopForEnsure    = daemon.SignalDaemonStop
+	signalDaemonStopForEnsure    = daemonruntime.SignalDaemonStop
 	discoverDaemonForAutoStart   = discoverForEnsure
 	checkDaemonStateForEnsure    = func(dataDir string) error {
 		return (kitdaemon.RuntimeStore{Dir: dataDir}).CheckWritable()
@@ -166,23 +183,241 @@ func ensureLocalRunning(ctx context.Context) (string, error) {
 }
 
 func ensureLocalRunningTarget(ctx context.Context) (RunningDaemon, error) {
-	ns, err := daemon.NewNamespace()
+	ns, err := daemonruntime.NewNamespace()
 	if err != nil {
 		return RunningDaemon{}, err
 	}
-	found, err := discoverForEnsure(ctx, ns.DataDir)
+	enabled, configPath, err := config.ReadAutostartEnabled()
 	if err != nil {
 		return RunningDaemon{}, err
 	}
+	if !enabled {
+		return waitForSupervisedDaemon(ctx, configPath, sqliteCutoverLocked, func(ctx context.Context) (ensureDiscovery, error) {
+			return discoverForEnsure(ctx, ns.DataDir)
+		})
+	}
+	found, release, err := discoverForStart(ctx, ns.DataDir)
+	if err != nil {
+		return RunningDaemon{}, err
+	}
+	defer release()
 	switch found.Outcome {
 	case daemonScanCompatible:
 		return runningDaemonForLive(found.Daemon), nil
 	case daemonScanStale:
+		if err := checkDaemonReplaceable(ctx, found.Daemon.Info); err != nil {
+			return RunningDaemon{}, err
+		}
+		if canRestartLocalDaemon(found.Daemon.Record) {
+			return restartLocalDaemon(ctx, ns, found.Daemon.Record)
+		}
 		if err := stopRunningDaemonsForEnsure(ctx, ns.DataDir, ns.DBHash); err != nil {
 			return RunningDaemon{}, err
 		}
 	}
 	return startDaemonForEnsure(ctx, ns.DataDir)
+}
+
+func externallyManagedVersionError(info PingInfo) error {
+	if err := refuseDaemonDowngrade(info); err != nil {
+		return err
+	}
+	return fmt.Errorf("%w: running kata daemon %s differs from this kata binary %s; restart it with your service manager (autostart = false)", ErrDaemonNotReplaceable, daemonVersionLabel(info), currentVersionForEnsure())
+}
+
+// waitForSupervisedDaemon polls scan for the supervisor's daemon within the
+// startup limit. migrating reports a SQLite cutover on the selected storage, so
+// a timeout during migration does not advise restarting the daemon.
+func waitForSupervisedDaemon(
+	ctx context.Context, configPath string, migrating func(context.Context) bool,
+	scan func(context.Context) (ensureDiscovery, error),
+) (RunningDaemon, error) {
+	caller := ctx
+	ctx, cancel := context.WithTimeout(ctx, daemonStartupWait)
+	defer cancel()
+	var running RunningDaemon
+	var unreachable error
+	err := waitForDaemonStartup(ctx, nil, daemonStartupWait, nil, func(ctx context.Context) (bool, error) {
+		found, err := scan(ctx)
+		if err != nil && !errors.Is(err, ErrLocalDaemonUnreachable) {
+			return false, err
+		}
+		unreachable = err
+		switch found.Outcome {
+		case daemonScanCompatible:
+			running = runningDaemonForLive(found.Daemon)
+			return true, nil
+		case daemonScanStale:
+			if (daemonVersionCheckSkipped() || daemonVersionCompatible(found.Daemon.Info)) && placeholderDaemon(ctx, found.Daemon) {
+				if err := refuseDaemonDowngrade(found.Daemon.Info); err != nil {
+					return false, err
+				}
+				return false, fmt.Errorf("%w: the daemon has no web UI; restart it with your service manager (autostart = false)", ErrDaemonNotReplaceable)
+			}
+			return false, externallyManagedVersionError(found.Daemon.Info)
+		}
+		return false, nil
+	}, false)
+	if err == nil {
+		return running, nil
+	}
+	if !errors.Is(err, ErrLocalDaemonUnreachable) && !errors.Is(err, context.DeadlineExceeded) && !errors.Is(err, context.Canceled) {
+		return RunningDaemon{}, err
+	}
+	message := fmt.Errorf("%w; did not become ready (limit %s or the caller's deadline) (%s)", ErrDaemonManagedExternally, daemonStartupWait, configPath)
+	advice := ""
+	if migrating(ctx) {
+		message = fmt.Errorf("%w; a SQLite migration is in progress; retry when it finishes and do not interrupt the daemon (%s)", ErrDaemonManagedExternally, configPath)
+	} else if !errors.Is(caller.Err(), context.Canceled) {
+		advice = "start or restart it with your service manager"
+	}
+	if unreachable != nil {
+		if e, ok := errors.AsType[*LocalDaemonUnreachableError](unreachable); ok {
+			if advice != "" {
+				e.ManagedExternally = true
+				advice = e.RecoveryAdvice()
+			} else if !errors.Is(caller.Err(), context.Canceled) {
+				advice = strings.TrimSpace(e.profilingAdvice())
+			}
+			message = &supervisedWaitError{message: message.Error() + ": " + e.Summary(), cause: errors.Join(message, unreachable)}
+		} else {
+			message = fmt.Errorf("%w: %w", message, unreachable)
+		}
+	}
+	if ctx.Err() != nil && !errors.Is(message, ctx.Err()) {
+		message = fmt.Errorf("%w: %w", message, ctx.Err())
+	}
+	return RunningDaemon{}, &supervisedWaitError{message: message.Error(), cause: message, advice: advice}
+}
+
+type supervisedWaitError struct {
+	message string
+	cause   error
+	advice  string
+}
+
+func (e *supervisedWaitError) Error() string {
+	if e.advice == "" {
+		return e.message
+	}
+	return e.message + "; " + e.advice
+}
+func (e *supervisedWaitError) Summary() string        { return e.message }
+func (e *supervisedWaitError) Unwrap() error          { return e.cause }
+func (e *supervisedWaitError) RecoveryAdvice() string { return e.advice }
+
+func canRestartLocalDaemon(record kitdaemon.RuntimeRecord) bool {
+	return record.Metadata[daemonruntime.RuntimeRestartExecutableKey] == "1" && daemonruntime.RuntimeProcessAlive(record)
+}
+
+func restartLocalDaemon(ctx context.Context, ns *daemonruntime.Namespace, previous kitdaemon.RuntimeRecord) (RunningDaemon, error) {
+	if RestartLocalDaemon == nil {
+		return RunningDaemon{}, errors.New("in-place daemon restart is unavailable in this client")
+	}
+	record, err := RestartLocalDaemon(ctx, ns, previous)
+	if err != nil {
+		return RunningDaemon{}, err
+	}
+	_, baseURL := LocalHTTPClient(record.Endpoint().ConfigAddress())
+	return runningDaemonForLive(liveDaemon{Record: record, BaseURL: baseURL}), nil
+}
+
+// discoverForStart returns a compatible daemon without locking. Any other
+// outcome is discovered again under the runtime store's start lock, which an
+// in-place restart holds until its replacement is ready, so the caller's stop,
+// replace, and start decisions follow that restart. The caller holds the lock
+// until it calls release.
+func discoverForStart(ctx context.Context, dataDir string) (ensureDiscovery, func(), error) {
+	found, err := discoverForEnsure(ctx, dataDir)
+	if (err != nil && !errors.Is(err, ErrLocalDaemonUnreachable)) || found.Outcome == daemonScanCompatible {
+		return found, func() {}, err
+	}
+	release, lockErr := (kitdaemon.RuntimeStore{Dir: dataDir}).AcquireStartLock(ctx)
+	if lockErr != nil {
+		if errors.Is(lockErr, context.DeadlineExceeded) && err != nil {
+			lockErr = errors.Join(err, lockErr)
+		}
+		return ensureDiscovery{}, nil, fmt.Errorf("auto-start daemon: %w", lockErr)
+	}
+	found, err = discoverForEnsure(ctx, dataDir)
+	if err != nil {
+		release()
+		return ensureDiscovery{}, nil, err
+	}
+	return found, release, nil
+}
+
+// checkDaemonReplaceable refuses to stop a live daemon that this binary could
+// not replace: a newer release, or one serving storage whose schema is newer
+// than this binary supports. Older storage stays replaceable because the
+// replacement daemon upgrades it on open, unless PostgreSQL runs in validate
+// mode, where the daemon performs no DDL and starts only on its exact schema.
+func checkDaemonReplaceable(ctx context.Context, live PingInfo) error {
+	if err := refuseDaemonDowngrade(live); err != nil {
+		return err
+	}
+	inspector, err := installedStorageInspector()
+	if err != nil {
+		return fmt.Errorf("inspect storage before replacing kata daemon %s: %w", daemonVersionLabel(live), err)
+	}
+	storage, err := peekStorageSchemaForEnsure(ctx, inspector)
+	if err != nil {
+		return fmt.Errorf("inspect storage before replacing kata daemon %s: %w", daemonVersionLabel(live), err)
+	}
+	binarySchema := inspector.CurrentSchemaVersion()
+	switch {
+	case storage.Version > binarySchema:
+		return fmt.Errorf("%w: kata daemon %s uses storage schema_version %d, which is newer than binary schema %d of this kata binary %s; use a newer kata binary",
+			ErrDaemonNotReplaceable, daemonVersionLabel(live), storage.Version, binarySchema, currentVersionForEnsure())
+	case storage.ValidateOnly && storage.Version != binarySchema:
+		return fmt.Errorf("%w: kata daemon %s uses PostgreSQL schema_version %d, but validate mode starts only on binary schema %d of this kata binary %s; stop the daemon and run this binary's kata storage postgres migrate first",
+			ErrDaemonNotReplaceable, daemonVersionLabel(live), storage.Version, binarySchema, currentVersionForEnsure())
+	}
+	return nil
+}
+
+func daemonVersionLabel(live PingInfo) string {
+	if live.Version == "" {
+		return "(version not reported)"
+	}
+	return live.Version
+}
+
+// refuseDaemonDowngrade keeps a live release daemon that is newer than this
+// release binary. Only plain release versions (vX.Y.Z) have a defined order:
+// development builds report a commit (gabc1234) or a git-describe suffix
+// (v0.19.0-3-gabc1234) that semver would misorder.
+func refuseDaemonDowngrade(live PingInfo) error {
+	running, binary := live.Version, currentVersionForEnsure()
+	if !isReleaseVersion(running) || !isReleaseVersion(binary) || semver.Compare(running, binary) <= 0 {
+		return nil
+	}
+	return fmt.Errorf("%w: kata daemon %s is newer than this kata binary %s; use a newer kata binary",
+		ErrDaemonNotReplaceable, running, binary)
+}
+
+func isReleaseVersion(v string) bool {
+	return semver.IsValid(v) && semver.Canonical(v) == v && semver.Prerelease(v) == ""
+}
+
+// ensureStorageSchema is the schema of the storage a replacement daemon would
+// open. ValidateOnly means that daemon cannot migrate it: PostgreSQL storage
+// configured with mode "validate".
+type ensureStorageSchema struct {
+	Version      int
+	ValidateOnly bool
+}
+
+// peekStorageSchemaForEnsure reads, without migrating, the schema version of
+// the storage a replacement daemon would open, using the same storage settings
+// that daemon reads. The read shares the HTTP timeout budget so unreachable
+// PostgreSQL storage cannot stall the command.
+func peekStorageSchemaForEnsure(ctx context.Context, inspector StorageInspector) (ensureStorageSchema, error) {
+	timeout, _ := ParseHTTPTimeout(os.Getenv(HTTPTimeoutEnvVar), DefaultHTTPTimeout)
+	ctx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+	version, validateOnly, err := inspector.PeekCurrentSchema(ctx)
+	return ensureStorageSchema{Version: version, ValidateOnly: validateOnly}, err
 }
 
 // daemonScanOutcome is the three-case answer to whether a local daemon is
@@ -206,9 +441,13 @@ type ensureDiscovery struct {
 }
 
 func discoverForEnsure(ctx context.Context, dataDir string) (ensureDiscovery, error) {
+	return discoverForEnsureUsing(ctx, dataDir, liveDaemons)
+}
+
+func discoverForEnsureUsing(ctx context.Context, dataDir string, scan liveDaemonScanner) (ensureDiscovery, error) {
 	var stale ensureDiscovery
 	var unreachable error
-	for candidate, err := range liveDaemons(ctx, dataDir) {
+	for candidate, err := range scan(ctx, dataDir) {
 		if err != nil {
 			if errors.Is(err, ErrLocalDaemonUnreachable) {
 				if unreachable == nil {
@@ -218,7 +457,7 @@ func discoverForEnsure(ctx context.Context, dataDir string) (ensureDiscovery, er
 			}
 			return ensureDiscovery{}, err
 		}
-		if daemonVersionCheckSkipped() || daemonVersionCompatible(candidate.Info) {
+		if daemonCompatible(ctx, candidate) {
 			return ensureDiscovery{Outcome: daemonScanCompatible, Daemon: candidate}, nil
 		}
 		if stale.Outcome == daemonScanNone {
@@ -246,6 +485,15 @@ func daemonVersionCompatible(info PingInfo) bool {
 	return info.Service == daemonServiceName && info.Version == currentVersionForEnsure()
 }
 
+func placeholderDaemon(ctx context.Context, candidate liveDaemon) bool {
+	required, _ := ctx.Value(requireWebAssetsKey{}).(bool)
+	return required && slices.Contains(strings.Split(candidate.Record.Metadata["web_capabilities"], ","), daemonruntime.WebCapabilityPlaceholderAssets)
+}
+
+func daemonCompatible(ctx context.Context, candidate liveDaemon) bool {
+	return (daemonVersionCheckSkipped() || daemonVersionCompatible(candidate.Info)) && !placeholderDaemon(ctx, candidate)
+}
+
 func stopRunningDaemons(ctx context.Context, dataDir, dbhash string) error {
 	var targets []kitdaemon.RuntimeRecord
 	var unreachable error
@@ -257,14 +505,26 @@ func stopRunningDaemons(ctx context.Context, dataDir, dbhash string) error {
 			}
 			return err
 		}
-		if candidate.Info.Service != daemonServiceName || daemonVersionCompatible(candidate.Info) {
+		if candidate.Info.Service != daemonServiceName || daemonCompatible(ctx, candidate) {
 			continue
 		}
 		address := candidate.Record.Endpoint().ConfigAddress()
 		if candidate.Info.PID == 0 || candidate.Info.PID != candidate.Record.PID {
 			return fmt.Errorf("daemon at %s is running but its PID could not be verified; stop it manually", address)
 		}
+		// Discovery also returns records whose process identity cannot be
+		// checked. Never signal one, and never wait on it with a liveness check
+		// that already reports it gone.
+		if !daemonruntime.RuntimeProcessAlive(candidate.Record) {
+			return fmt.Errorf("daemon at %s (pid %d) runs an incompatible version, but its process identity cannot be verified; stop it manually", address, candidate.Record.PID)
+		}
 		targets = append(targets, candidate.Record)
+	}
+	if ctx.Err() != nil {
+		if errors.Is(ctx.Err(), context.DeadlineExceeded) && unreachable != nil {
+			return unreachable
+		}
+		return ctx.Err()
 	}
 	if len(targets) == 0 {
 		return unreachable
@@ -287,7 +547,7 @@ func stopRunningDaemons(ctx context.Context, dataDir, dbhash string) error {
 		// soon as the real daemon closes its listener.
 		running := false
 		for _, record := range targets {
-			if !daemon.RuntimeProcessAlive(record) {
+			if !daemonruntime.RuntimeProcessAlive(record) {
 				continue
 			}
 			if _, err := os.Stat(record.SourcePath); errors.Is(err, os.ErrNotExist) {
@@ -310,14 +570,26 @@ func stopRunningDaemons(ctx context.Context, dataDir, dbhash string) error {
 }
 
 func autoStart(ctx context.Context, dataDir string) (RunningDaemon, error) {
-	return autoStartWithEnvironment(ctx, dataDir, append(os.Environ(), daemon.AutoStartMarkerEnv+"=1"))
+	var ownerLocks []string
+	if dsn, err := config.KataDSN(ctx); err == nil {
+		ownerLocks = daemonruntime.StoreOwnerLockPaths(dataDir, dsn)
+	}
+	return autoStartWithMigration(ctx, dataDir, ownerLocks, append(os.Environ(), daemonruntime.AutoStartMarkerEnv+"=1"), true)
 }
 
-func autoStartWithEnvironment(ctx context.Context, dataDir string, env []string) (RunningDaemon, error) {
+// Registered profiles require the current schema before startup and must not
+// consult migration state from the caller's unrelated default home.
+func autoStartWithEnvironment(ctx context.Context, dataDir string, ownerLocks, env []string) (RunningDaemon, error) {
+	return autoStartWithMigration(ctx, dataDir, ownerLocks, env, false)
+}
+
+func autoStartWithMigration(ctx context.Context, dataDir string, ownerLocks, env []string, migrationAllowed bool) (RunningDaemon, error) {
+	exited := make(chan error, 1)
 	opts := kitdaemon.StartDetachedOptions{
 		Args:            []string{"daemon", "start", "--foreground"},
 		Env:             env,
 		RefuseEphemeral: true,
+		Exited:          func(err error) { exited <- err },
 	}
 	// The auto-started daemon outlives this process, so it must not inherit
 	// our stdio. Inheriting the caller's stderr keeps that handle open after
@@ -341,32 +613,32 @@ func autoStartWithEnvironment(ctx context.Context, dataDir string, env []string)
 		opts.Stdout = logw
 		opts.Stderr = logw
 	}
+	if err := daemonruntime.RefuseForeignStoreOwner(ctx, dataDir, ownerLocks); err != nil {
+		return RunningDaemon{}, fmt.Errorf("auto-start daemon: %w", err)
+	}
 	if err := startDetachedDaemonForEnsure(ctx, opts); err != nil {
 		return RunningDaemon{}, fmt.Errorf("auto-start daemon: %w", err)
 	}
-	deadline := time.Now().Add(daemonStartupWait)
+	var running RunningDaemon
 	var unreachable error
-	for time.Now().Before(deadline) {
+	err := waitForDaemonStartup(ctx, ownerLocks, daemonStartupWait, exited, func(ctx context.Context) (bool, error) {
 		found, err := discoverDaemonForAutoStart(ctx, dataDir)
 		if err != nil && !errors.Is(err, ErrLocalDaemonUnreachable) {
-			return RunningDaemon{}, err
+			return false, err
 		}
 		if errors.Is(err, ErrLocalDaemonUnreachable) {
 			unreachable = err
 		}
 		if found.Outcome == daemonScanCompatible {
-			return runningDaemonForLive(found.Daemon), nil
+			running = runningDaemonForLive(found.Daemon)
+			return true, nil
 		}
-		select {
-		case <-ctx.Done():
-			return RunningDaemon{}, ctx.Err()
-		case <-time.After(50 * time.Millisecond):
-		}
-	}
-	if unreachable != nil {
+		return false, nil
+	}, migrationAllowed)
+	if err != nil && errors.Is(err, ErrLocalDaemonUnreachable) && unreachable != nil {
 		return RunningDaemon{}, unreachable
 	}
-	return RunningDaemon{}, fmt.Errorf("daemon failed to start within %s; inspect kata daemon status and kata daemon logs", daemonStartupWait)
+	return running, err
 }
 
 func localRunningDaemon(baseURL, address string) RunningDaemon {

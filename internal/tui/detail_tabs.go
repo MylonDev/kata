@@ -1,13 +1,15 @@
 package tui
 
 import (
-	"cmp"
 	"fmt"
 	"slices"
 	"strings"
 
+	"go.kenn.io/kata/internal/authorname"
 	"go.kenn.io/kata/internal/commentref"
+	"go.kenn.io/kata/internal/metadata"
 
+	"github.com/charmbracelet/x/ansi"
 	"github.com/mattn/go-runewidth"
 )
 
@@ -18,6 +20,9 @@ type tabState struct {
 	commentLinkCursor int
 	loading           bool
 	err               error
+	// attachments is the issue's current attachment references by ID, nil
+	// while the issue is not loaded. The events tab compares closes with it.
+	attachments map[string]metadata.Attachment
 }
 
 // commentChunks builds the chunk slice for the comments tab. Each
@@ -42,9 +47,15 @@ func commentChunks(cs []CommentEntry, width, cursor int, ts tabState) []entryChu
 		if c.EditedAt != nil {
 			header += "  (edited)"
 		}
+		// Preserve the full header and cursor gutter before adding indentation.
+		depth := min(c.depth, max(0, (width-max(32, ansi.StringWidth(header)+2))/2))
+		renderWidth := width - 2*depth
 		lines := []string{applyActivityCursor(header, i == cursor)}
-		for _, row := range creationAttributionLines(c.AttributionView, c.Author, c.Teammate, max(1, width-2)) {
+		for _, row := range creationAttributionLines(c.AttributionView, c.Author, c.Teammate, max(1, renderWidth-2)) {
 			lines = append(lines, "  "+subtleStyle.Render(row))
+		}
+		if tags := commentTags(c.Backlinks); tags != "" {
+			lines = append(lines, wrapCommentTags(tags, renderWidth)...)
 		}
 		if c.Reply != nil {
 			r := c.Reply
@@ -54,7 +65,7 @@ func commentChunks(cs []CommentEntry, width, cursor int, ts tabState) []entryChu
 			}
 			line := "  ↳ " + commentOutgoingLabel(r.Kind) + " " + label
 			if r.Author != "" {
-				line += " by " + r.Author
+				line += " by " + authorname.Display(r.Author)
 				if r.Teammate != "" {
 					line += " / " + r.Teammate
 				}
@@ -65,22 +76,40 @@ func commentChunks(cs []CommentEntry, width, cursor int, ts tabState) []entryChu
 			if r.TargetEdited {
 				line += " — Target edited after this reply"
 			}
-			lines = append(lines, sanitizeForDisplay(line))
+			lines = append(lines, wrapDetailRow("  ", strings.TrimPrefix(sanitizeForDisplay(line), "  "), renderWidth)...)
 		}
 
-		for _, ln := range renderMarkdownLines(c.Body, max(1, width-2)) {
+		for _, ln := range renderMarkdownLines(c.Body, max(1, renderWidth-2)) {
 			lines = append(lines, "  "+ln)
 		}
 
-		lines = append(lines, commentRelationSummaryLines(c, width)...)
+		lines = append(lines, commentRelationSummaryLines(c, renderWidth)...)
 		if c.UID != "" && i == cursor {
-			lines = append(lines, wrapDetailRow("  ", "R typed reply · [/] select evidence · Enter open · Esc back", width)...)
-			lines = append(lines, commentEvidenceLines(c, width, ts.commentLinkCursor)...)
+			lines = append(lines, wrapDetailRow("  ", "R typed reply · [/] select evidence · Enter open · Esc back", renderWidth)...)
+			lines = append(lines, commentEvidenceLines(c, renderWidth, ts.commentLinkCursor)...)
+		}
+		lines = indentLines(lines, depth)
+		for _, leaf := range c.leaves {
+			leafDepth := min(leaf.depth, max(0, (width-32)/2))
+			leafWidth := width - 2*leafDepth
+			rows := wrapDetailRow("  ", "↳ "+sanitizeForDisplay(leaf.link.Kind)+" "+commentEvidenceHeader(leaf.link), leafWidth)
+			if leaf.link.TargetEdited {
+				rows = append(rows, wrapDetailRow("  ", "Target edited after this reply", leafWidth)...)
+			}
+			lines = append(lines, indentLines(rows, leafDepth)...)
 		}
 		lines = append(lines, "")
 		chunks = append(chunks, entryChunk{lines: lines})
 	}
 	return chunks
+}
+
+func wrapCommentTags(tags string, width int) []string {
+	rows := strings.Split(ansi.Hardwrap(tags, max(width-2, 1), true), "\n")
+	for i := range rows {
+		rows[i] = "  " + rows[i]
+	}
+	return rows
 }
 
 // eventChunks builds the chunk slice for the events tab. Most events
@@ -95,7 +124,7 @@ func eventChunks(es []EventLogEntry, width, cursor int, ts tabState) []entryChun
 	}
 	chunks := make([]entryChunk, 0, len(es))
 	for i, e := range es {
-		chunks = append(chunks, entryChunk{lines: eventChunkLines(e, width, i == cursor)})
+		chunks = append(chunks, entryChunk{lines: eventChunkLines(e, width, i == cursor, ts.attachments)})
 	}
 	return chunks
 }
@@ -117,7 +146,7 @@ func linkChunks(ls []LinkEntry, width, cursor int, ts tabState) []entryChunk {
 	for i, l := range ls {
 		line := fmt.Sprintf("[%s] → #%s ← #%s  by %s @ %s",
 			l.Type, l.To.ShortID, l.From.ShortID,
-			sanitizeForDisplay(l.Author), fmtTime(l.CreatedAt))
+			sanitizeForDisplay(authorname.Display(l.Author)), fmtTime(l.CreatedAt))
 		chunks = append(chunks, entryChunk{lines: []string{
 			applyActivityCursor(line, i == cursor),
 		}})
@@ -217,10 +246,11 @@ func commentAuthorWidth(cs []CommentEntry, availableWidth int) int {
 	return min(width, max(1, availableWidth-16))
 }
 func commentAttribution(c CommentEntry) string {
+	author := authorname.Display(c.Author)
 	if c.Teammate == "" {
-		return c.Author
+		return author
 	}
-	return c.Author + " / " + c.Teammate
+	return author + " / " + c.Teammate
 }
 
 // applyActivityCursor prefixes activity rows with a text cursor marker
@@ -406,36 +436,48 @@ func commentEvidenceLines(c CommentEntry, width, cursor int) []string {
 	if c.Reply != nil && selected.UID == c.Reply.UID {
 		evidence = []commentref.Link{selected}
 	}
-	slices.SortFunc(evidence, func(a, b commentref.Link) int {
-		return cmp.Or(a.CreatedAt.Compare(b.CreatedAt), strings.Compare(a.UID, b.UID))
-	})
+	slices.SortFunc(evidence, compareCommentLinks)
 	lines := wrapDetailRow("  ", fmt.Sprintf("evidence %d/%d: %s %s", index+1, len(links), selected.Kind, selected.Handle), width)
 	for _, link := range evidence {
-		actor := link.Author
-		if link.Teammate != "" {
-			actor += " / " + link.Teammate
-		}
-		header := link.Handle + "  " + actor + "  " + formatDocumentTime(link.CreatedAt)
+		header := commentEvidenceHeader(link)
 		if link.UID == selected.UID {
 			header = "> " + header
 		}
-		if link.EditedAt != nil {
-			header += "  (edited)"
-		}
-		if link.Status != "" {
-			header += "  (" + link.Status + ")"
-		}
-		lines = append(lines, wrapDetailRow("  ", sanitizeForDisplay(header), width)...)
+		lines = append(lines, wrapDetailRow("  ", header, width)...)
 		if link.TargetEdited {
 			lines = append(lines, wrapDetailRow("  ", "Target edited after this reply", width)...)
 		}
 		body := link.Body
 		if body == "" {
-			body = "Open reply to read its evidence"
+			body = "Open the reply to read its text"
 		}
 		for _, line := range renderMarkdownLines(body, max(width-4, 1)) {
 			lines = append(lines, "    "+line)
 		}
 	}
 	return lines
+}
+
+// indentLines keeps the cursor gutter at column zero for every depth.
+func indentLines(lines []string, depth int) []string {
+	prefix := strings.Repeat("  ", depth)
+	for i, line := range lines {
+		lines[i] = line[:2] + prefix + line[2:]
+	}
+	return lines
+}
+
+func commentEvidenceHeader(link commentref.Link) string {
+	actor := authorname.Display(link.Author)
+	if link.Teammate != "" {
+		actor += " / " + link.Teammate
+	}
+	header := link.Handle + "  " + actor + "  " + formatDocumentTime(link.CreatedAt)
+	if link.EditedAt != nil {
+		header += "  (edited)"
+	}
+	if link.Status != "" {
+		header += "  (" + link.Status + ")"
+	}
+	return sanitizeForDisplay(header)
 }

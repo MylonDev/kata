@@ -19,16 +19,18 @@ import (
 	"github.com/stretchr/testify/require"
 	clientpkg "go.kenn.io/kata/internal/client"
 	"go.kenn.io/kata/internal/config"
-	"go.kenn.io/kata/internal/daemon"
+	"go.kenn.io/kata/internal/daemonruntime"
 	"go.kenn.io/kata/internal/db/sqlitestore"
 	"go.kenn.io/kata/internal/version"
 	kitdaemon "go.kenn.io/kit/daemon"
 )
 
 func TestDaemonTargetsFromConfigIncludesConfiguredEntries(t *testing.T) {
+	token := t.Name()
+	file := filepath.Join(t.TempDir(), "missing-credential")
 	daemons := []config.CatalogDaemonConfig{
 		{Name: "local", Local: true},
-		{Name: "shared", URL: "http://100.64.0.5:7777", TokenEnv: "KATA_SHARED_TOKEN", AllowInsecure: true}, //nolint:gosec // env var name, not a credential
+		{Name: "shared", URL: "http://100.64.0.5:7777", Token: token, TokenFile: file, TokenEnv: "KATA_SHARED_TOKEN", AllowInsecure: true}, //nolint:gosec // env var name, not a credential
 	}
 
 	targets := daemonTargetsFromConfig(daemons)
@@ -36,10 +38,12 @@ func TestDaemonTargetsFromConfigIncludesConfiguredEntries(t *testing.T) {
 	require.Len(t, targets, 2)
 	assert.Equal(t, daemonTarget{Name: "local", Local: true}, targets[0])
 	assert.Equal(t, daemonTarget{ //nolint:gosec // env var name, not a credential
-		Name:     "shared",
-		URL:      "http://100.64.0.5:7777",
-		TokenEnv: "KATA_SHARED_TOKEN",
-		resolved: clientpkg.ResolvedDaemon{AllowInsecure: true},
+		Name:      "shared",
+		URL:       "http://100.64.0.5:7777",
+		Token:     token,
+		TokenFile: file,
+		TokenEnv:  "KATA_SHARED_TOKEN",
+		resolved:  clientpkg.ResolvedDaemon{Token: token, AllowInsecure: true},
 	}, targets[1])
 }
 
@@ -104,7 +108,7 @@ func TestConnectDaemonTargetLocalUsesLocalOnlyEnsurePath(t *testing.T) {
 		return bootInit{view: viewEmpty, scope: scope{empty: true}}, nil
 	}
 
-	conn, err := connectDaemonTarget(context.Background(), daemonTarget{Name: "local", Local: true})
+	conn, err := connectDaemonTarget(t.Context(), daemonTarget{Name: "local", Local: true})
 
 	require.NoError(t, err)
 	assert.True(t, ensured, "explicit local daemon must use local-only ensure path")
@@ -304,6 +308,22 @@ allow_insecure = true
 	require.NotNil(t, conn.sseHC)
 }
 
+func TestBootDaemonConnectionIgnoresUnusedInvalidWebConfig(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("KATA_HOME", home)
+	t.Setenv("KATA_TRUST_PRIVATE_NETWORK", "")
+	t.Setenv("KATA_AUTH_TOKEN", "")
+	t.Setenv("KATA_AUTH_TOKEN_FILE", "")
+	server := startTUIPingServer(t)
+	t.Setenv("KATA_SERVER", server.URL)
+	require.NoError(t, os.WriteFile(filepath.Join(home, "config.toml"), []byte("[web]\npublic_origin = \"http://daemon.example\"\n"), 0600))
+
+	conn, err := bootDaemonConnection(t.Context(), Options{ProjectName: "example-project"})
+
+	require.NoError(t, err)
+	assert.Equal(t, server.URL, conn.endpoint)
+}
+
 func TestBootDaemonConnectionWithoutActiveKeepsRemoteAwareEnsureRunningPath(t *testing.T) {
 	oldRead := readDaemonConfigForTUI
 	oldEnsure := ensureResolvedForTUI
@@ -344,7 +364,7 @@ func TestBootDaemonConnectionWithoutActiveKeepsRemoteAwareEnsureRunningPath(t *t
 	}
 
 	conn, err := bootDaemonConnection(
-		context.Background(), Options{Workspace: workspace},
+		t.Context(), Options{Workspace: workspace},
 	)
 
 	require.NoError(t, err)
@@ -414,7 +434,7 @@ func TestBootDaemonConnectionOptionsDaemonNameOverridesActiveDaemon(t *testing.T
 	}
 	workspace := t.TempDir()
 
-	conn, err := bootDaemonConnection(context.Background(), Options{
+	conn, err := bootDaemonConnection(t.Context(), Options{
 		DaemonName:  "selected",
 		ProjectName: "project-b",
 		Workspace:   workspace,
@@ -462,7 +482,7 @@ func TestBootDaemonConnectionWithoutActiveLabelsImplicitRemoteEndpoint(t *testin
 	}
 	bootResolveScopePathFreeForTUI = bootResolveScopeForTUI
 
-	conn, err := bootDaemonConnection(context.Background(), Options{})
+	conn, err := bootDaemonConnection(t.Context(), Options{})
 
 	require.NoError(t, err)
 	assert.False(t, conn.target.Local)
@@ -780,7 +800,7 @@ func TestConnectDaemonTargetRemoteUsesPerDaemonAuth(t *testing.T) {
 	}
 	bootResolveScopePathFreeForTUI = bootResolveScopeForTUI
 
-	conn, err := connectDaemonTarget(context.Background(), target)
+	conn, err := connectDaemonTarget(t.Context(), target)
 
 	require.NoError(t, err)
 	assert.Equal(t, "http://daemon.internal:7777", conn.endpoint)
@@ -876,7 +896,7 @@ func TestConnectDaemonTargetRemoteResolvesTokenEnvOnUse(t *testing.T) {
 	}
 	bootResolveScopePathFreeForTUI = bootResolveScopeForTUI
 
-	conn, err := connectDaemonTarget(context.Background(), target)
+	conn, err := connectDaemonTarget(t.Context(), target)
 
 	require.NoError(t, err)
 	assert.Equal(t, "secret-from-env", gotNormal.resolved.Token)
@@ -920,7 +940,7 @@ func TestConnectDaemonTargetRemoteAuthTokenEnvOverridesUnsetTokenEnv(t *testing.
 	}
 	bootResolveScopePathFreeForTUI = bootResolveScopeForTUI
 
-	conn, err := connectDaemonTarget(context.Background(), target)
+	conn, err := connectDaemonTarget(t.Context(), target)
 
 	require.NoError(t, err)
 	assert.Equal(t, "env-token", gotNormal.resolved.Token)
@@ -944,8 +964,12 @@ func TestConnectResolvedLocalTargetRetryRefreshPreservesTargetToken(t *testing.T
 	})
 
 	t.Setenv("KATA_HOME", t.TempDir())
-	socket := filepath.Join(t.TempDir(), "fresh-kata.sock")
-	ln, err := net.Listen("unix", socket)
+	// This test name makes t.TempDir() exceed the macOS socket path limit.
+	socketDir, err := os.MkdirTemp("", "kata-tui-")
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = os.RemoveAll(socketDir) })
+	socket := filepath.Join(socketDir, "fresh-kata.sock")
+	ln, err := new(net.ListenConfig).Listen(t.Context(), "unix", socket)
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = ln.Close() })
 	var gotAuth string
@@ -1027,7 +1051,7 @@ url = "https://daemon.example"
 token_env = "KATA_WORK_TOKEN"
 `), 0o600))
 
-	_, err := connectDaemonTarget(context.Background(),
+	_, err := connectDaemonTarget(t.Context(),
 		daemonTarget{Name: "shared", URL: "https://daemon.example", TokenEnv: "KATA_WORK_TOKEN"}) //nolint:gosec // env var name, not a credential
 
 	require.Error(t, err)
@@ -1042,7 +1066,7 @@ func TestBuildRunModelCarriesDaemonMetadata(t *testing.T) {
 		init:    bootInit{view: viewEmpty, scope: scope{empty: true}},
 	}
 
-	m := buildRunModel(Options{}, &Client{}, conn.init, conn)
+	m := buildRunModel(Options{}, NewClient("http://daemon.example", nil), conn.init, conn)
 
 	assert.Equal(t, "shared", m.activeDaemon.Name)
 	require.Len(t, m.daemonTargets, 2)
@@ -1145,7 +1169,7 @@ func TestLocalProfileAPIAndSSEUseSameSocketAndCredentialAfterReconnect(t *testin
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = os.RemoveAll(socketDir) })
 	socket := filepath.Join(socketDir, "kata.sock")
-	listener, err := net.Listen("unix", socket)
+	listener, err := new(net.ListenConfig).Listen(t.Context(), "unix", socket)
 	require.NoError(t, err)
 	srv := &http.Server{ReadHeaderTimeout: time.Second, Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path == "/api/v1/ping" {
@@ -1164,7 +1188,7 @@ func TestLocalProfileAPIAndSSEUseSameSocketAndCredentialAfterReconnect(t *testin
 	t.Cleanup(func() { _ = srv.Close() })
 	profile, err := config.ResolveLocalProfile(config.CatalogDaemonConfig{Name: "work", Local: true, Home: work, InstanceUID: uid})
 	require.NoError(t, err)
-	ns, err := daemon.NewNamespaceForHome(work, profile.StorageID)
+	ns, err := daemonruntime.NewNamespaceForHome(work, profile.StorageID)
 	require.NoError(t, err)
 	require.NoError(t, ns.EnsureDirs())
 	_, err = (kitdaemon.RuntimeStore{Dir: ns.DataDir}).Write(kitdaemon.RuntimeRecord{Service: "kata", PID: os.Getpid(), Network: "unix", Address: socket})

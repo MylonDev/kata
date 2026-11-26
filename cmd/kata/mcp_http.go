@@ -13,7 +13,9 @@ import (
 	"time"
 
 	"go.kenn.io/kata/internal/config"
+	mcpserver "go.kenn.io/kata/internal/mcp"
 	"go.kenn.io/kata/internal/mcpdiscovery"
+	"go.kenn.io/kata/internal/mcpicon"
 
 	sdkmcp "github.com/modelcontextprotocol/go-sdk/mcp"
 )
@@ -95,24 +97,23 @@ func serveMCPHTTP(
 	status io.Writer,
 	address string,
 	token string,
-	server *sdkmcp.Server,
+	legacyServer, currentServer *sdkmcp.Server,
 	discoveryDirectory, backendURL string,
 ) (result error) {
-	listener, err := net.Listen("tcp", strings.TrimSpace(address))
+	listener, err := new(net.ListenConfig).Listen(ctx, "tcp", strings.TrimSpace(address))
 	if err != nil {
 		return fmt.Errorf("listen for MCP HTTP: %w", err)
 	}
 	defer func() { _ = listener.Close() }()
 
-	var mcpHandler http.Handler = sdkmcp.NewStreamableHTTPHandler(
-		func(*http.Request) *sdkmcp.Server { return server },
-		&sdkmcp.StreamableHTTPOptions{
-			SessionTimeout:               30 * time.Minute,
-			PropagateRequestCancellation: true,
-		},
-	)
-	mcpHandler = http.NewCrossOriginProtection().Handler(mcpHandler)
 	mux := http.NewServeMux()
+	mcpicon.RegisterRoutes(mux)
+	// The 2026-07-28 path serves Events; legacy sessions do not.
+	mcpHandler := http.NewCrossOriginProtection().Handler(mcpserver.NewHTTPHandler(
+		func(*http.Request) *sdkmcp.Server { return legacyServer },
+		func(*http.Request) *sdkmcp.Server { return currentServer },
+		mcpserver.HTTPOptions{},
+	))
 	mux.Handle("/mcp", requireMCPHTTPBearer(token, mcpHandler))
 	mux.HandleFunc("/healthz", serveMCPHTTPHealth)
 	var handler http.Handler = mux

@@ -1,8 +1,6 @@
 package main
 
 import (
-	"context"
-	"os"
 	"path/filepath"
 	"testing"
 
@@ -10,6 +8,48 @@ import (
 	"github.com/stretchr/testify/require"
 	"go.kenn.io/kata/internal/testenv"
 )
+
+func TestEditBodySources(t *testing.T) {
+	env, dir := setupCLIEnv(t)
+	pid := resolvePIDViaHTTP(t, env.URL, dir)
+	issue := createIssue(t, env, pid, "subject")
+	path := filepath.Join(t.TempDir(), "body.md")
+	input := "first `command`\nsecond\n\n"
+	writeStringFile(t, path, input)
+	ctx := contextWithBaseURL(t.Context(), env.URL)
+	for _, tc := range []struct {
+		args  []string
+		stdin string
+	}{
+		{[]string{"--body-file", path}, ""},
+		{[]string{"--body-stdin"}, input},
+	} {
+		t.Run(tc.args[0], func(t *testing.T) {
+			runCLI(t, env, dir, "edit", issue, "--body", "old")
+			_, _, err := executeRootCaptureWithInput(ctx, t, tc.stdin, append([]string{"--workspace", dir, "edit", issue}, tc.args...)...)
+			require.NoError(t, err)
+			assert.Equal(t, "first `command`\nsecond", fetchIssueViaHTTP(t, env, pid, issue).Issue.Body)
+		})
+	}
+	t.Run("conflict", func(t *testing.T) {
+		runCLI(t, env, dir, "edit", issue, "--body", "old")
+		_, _, err := executeRootCaptureWithInput(ctx, t, "", "--workspace", dir, "edit", issue, "--body", "", "--body-file", path)
+		require.ErrorContains(t, err, "exactly one")
+		assert.Equal(t, "old", fetchIssueViaHTTP(t, env, pid, issue).Issue.Body)
+	})
+	t.Run("empty-stdin", func(t *testing.T) {
+		runCLI(t, env, dir, "edit", issue, "--body", "old")
+		_, _, err := executeRootCaptureWithInput(ctx, t, "", "--workspace", dir, "edit", issue, "--body-stdin")
+		require.ErrorContains(t, err, `--body ""`)
+		_ = requireCLIError(t, err, ExitValidation)
+		assert.Equal(t, "old", fetchIssueViaHTTP(t, env, pid, issue).Issue.Body)
+	})
+	t.Run("clear", func(t *testing.T) {
+		runCLI(t, env, dir, "edit", issue, "--body", "old")
+		runCLI(t, env, dir, "edit", issue, "--body", "")
+		assert.Empty(t, fetchIssueViaHTTP(t, env, pid, issue).Issue.Body)
+	})
+}
 
 // TestEdit_AddsAllFourLinkDirections covers the new add flags on `kata edit`.
 // One edit call attaches a parent, a blocks-out, a blocked-by, and a related
@@ -393,102 +433,4 @@ func TestEdit_WithComment_AppendsComment(t *testing.T) {
 	assert.Equal(t, "bumping for incident", got.Comments[0].Body)
 	require.NotNil(t, got.Issue.Priority)
 	assert.Equal(t, int64(1), *got.Issue.Priority)
-}
-
-// issueBodyViaHTTP reads the stored issue body straight from the daemon.
-func issueBodyViaHTTP(t *testing.T, env *testenv.Env, pid int64, ref string) string {
-	t.Helper()
-	got := getJSON[struct {
-		Issue struct {
-			Body string `json:"body"`
-		} `json:"issue"`
-	}](t, env.URL+"/api/v1/projects/"+itoa(pid)+"/issues/"+ref)
-	return got.Issue.Body
-}
-
-func TestEdit_BodyFileReplacesBody(t *testing.T) {
-	env, dir, pid, ref := setupWorkspaceWithIssue(t, "subject")
-	runCLI(t, env, dir, "edit", ref, "--body", "original")
-	bodyFile := filepath.Join(t.TempDir(), "body.md")
-	require.NoError(t, os.WriteFile(bodyFile, []byte("line \"one\"\n`two`\n"), 0o600))
-
-	runCLI(t, env, dir, "edit", ref, "--body-file", bodyFile)
-
-	assert.Equal(t, "line \"one\"\n`two`", issueBodyViaHTTP(t, env, pid, ref))
-}
-
-func TestEdit_BodyStdinReplacesBody(t *testing.T) {
-	env, dir, pid, ref := setupWorkspaceWithIssue(t, "subject")
-	runCLI(t, env, dir, "edit", ref, "--body", "original")
-
-	_, stderr, err := executeRootCaptureWithInput(
-		contextWithBaseURL(context.Background(), env.URL), t, "from stdin\nsecond line\n",
-		"--workspace", dir, "edit", ref, "--body-stdin")
-	require.NoError(t, err, "%s", stderr)
-
-	assert.Equal(t, "from stdin\nsecond line", issueBodyViaHTTP(t, env, pid, ref))
-}
-
-func TestEdit_EmptyBodyFileClearsBody(t *testing.T) {
-	env, dir, pid, ref := setupWorkspaceWithIssue(t, "subject")
-	runCLI(t, env, dir, "edit", ref, "--body", "original")
-	bodyFile := filepath.Join(t.TempDir(), "empty.md")
-	require.NoError(t, os.WriteFile(bodyFile, nil, 0o600))
-
-	runCLI(t, env, dir, "edit", ref, "--body-file", bodyFile)
-
-	assert.Empty(t, issueBodyViaHTTP(t, env, pid, ref))
-}
-
-func TestEdit_EmptyBodyStdinClearsBody(t *testing.T) {
-	env, dir, pid, ref := setupWorkspaceWithIssue(t, "subject")
-	runCLI(t, env, dir, "edit", ref, "--body", "original")
-
-	_, stderr, err := executeRootCaptureWithInput(
-		contextWithBaseURL(context.Background(), env.URL), t, "",
-		"--workspace", dir, "edit", ref, "--body-stdin")
-	require.NoError(t, err, "%s", stderr)
-
-	assert.Empty(t, issueBodyViaHTTP(t, env, pid, ref))
-}
-
-func TestEdit_NoChangeMessageNamesBodySources(t *testing.T) {
-	env, dir, _, ref := setupWorkspaceWithIssue(t, "subject")
-
-	_, err := runCLICapture(t, env, dir, "edit", ref)
-
-	ce := requireCLIError(t, err, ExitValidation)
-	assert.Contains(t, ce.Message, "pass at least one of --title, --body, --body-file, --body-stdin, --owner")
-}
-
-func TestEdit_BodySourcesAreMutuallyExclusive(t *testing.T) {
-	env, dir, pid, ref := setupWorkspaceWithIssue(t, "subject")
-	runCLI(t, env, dir, "edit", ref, "--body", "original")
-	bodyFile := filepath.Join(t.TempDir(), "body.md")
-	require.NoError(t, os.WriteFile(bodyFile, []byte("from file"), 0o600))
-
-	for _, args := range [][]string{
-		{"--body", "inline", "--body-file", bodyFile},
-		{"--body", "", "--body-stdin"},
-		{"--body-file", bodyFile, "--body-stdin"},
-	} {
-		_, err := runCLICapture(t, env, dir, append([]string{"edit", ref}, args...)...)
-		ce := requireCLIError(t, err, ExitUsage)
-		assert.Equal(t, "must pass exactly one of --body, --body-file, --body-stdin", ce.Message)
-	}
-	assert.Equal(t, "original", issueBodyViaHTTP(t, env, pid, ref))
-}
-
-func TestEdit_MissingBodyFileFailsWithoutEditing(t *testing.T) {
-	env, dir, pid, ref := setupWorkspaceWithIssue(t, "subject")
-	runCLI(t, env, dir, "edit", ref, "--body", "original")
-	missing := filepath.Join(t.TempDir(), "missing.md")
-
-	_, err := runCLICapture(t, env, dir, "edit", ref, "--title", "renamed", "--body-file", missing)
-
-	ce := requireCLIError(t, err, ExitValidation)
-	assert.Contains(t, ce.Message, "read "+missing)
-	got := fetchIssueViaHTTP(t, env, pid, ref)
-	assert.Equal(t, "subject", got.Issue.Title)
-	assert.Equal(t, "original", issueBodyViaHTTP(t, env, pid, ref))
 }

@@ -2,6 +2,7 @@ package dbtest
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json/jsontext"
 	"encoding/json/v2"
 	"errors"
@@ -21,7 +22,7 @@ func checkIssueSyncLifecycle(t *testing.T, store db.Storage) error {
 
 func checkIssueSyncLifecycleProvider(t *testing.T, store db.Storage, provider string) error {
 	t.Helper()
-	ctx := context.Background()
+	ctx := t.Context()
 	project, err := store.CreateProject(ctx, provider+"-sync-project")
 	if err != nil {
 		return fmt.Errorf("create issue sync project: %w", err)
@@ -191,7 +192,7 @@ func checkIssueSyncLifecycleProvider(t *testing.T, store db.Storage, provider st
 
 func checkMetadataAndAtomicEdit(t *testing.T, store db.Storage) error {
 	t.Helper()
-	ctx := context.Background()
+	ctx := t.Context()
 	fixture, err := createIssueFixture(ctx, store, "metadata-atomic", "original", "author", nil)
 	if err != nil {
 		return err
@@ -260,7 +261,20 @@ func checkMetadataAndAtomicEdit(t *testing.T, store db.Storage) error {
 	}
 	assert.True(t, clearedIssue.Changed)
 	assert.JSONEq(t, `{"scheduled_on":"2026-07-20"}`, string(clearedIssue.Issue.Metadata))
-
+	executor := store.(interface {
+		ExecContext(context.Context, string, ...any) (sql.Result, error)
+	})
+	_, err = executor.ExecContext(ctx, `UPDATE issues SET metadata=$1 WHERE id=$2`,
+		`{"scheduled_on":"2026-07-20","work.attention":"on-fire"}`, fixture.Issue.ID)
+	require.NoError(t, err)
+	legacyIssue, err := store.PatchIssueMetadata(ctx, db.PatchIssueMetadataIn{
+		IssueID: fixture.Issue.ID, Actor: "metadata-editor",
+		Patch: map[string]jsontext.Value{"custom": jsontext.Value(`"yellow"`)},
+	})
+	if err != nil {
+		return fmt.Errorf("patch beside legacy attention: %w", err)
+	}
+	assert.JSONEq(t, `{"scheduled_on":"2026-07-20","work.attention":"on-fire","custom":"yellow"}`, string(legacyIssue.Issue.Metadata))
 	patchedProject, err := store.PatchProjectMetadata(ctx, db.PatchProjectMetadataIn{
 		ProjectID: fixture.Project.ID, IfMatchRev: new(fixture.Project.Revision), Actor: "metadata-editor",
 		Patch: map[string]jsontext.Value{"area": jsontext.Value(`"Platform"`)},
@@ -527,7 +541,7 @@ func checkMetadataAndAtomicEdit(t *testing.T, store db.Storage) error {
 			rolledBackEvents++
 		}
 	}
-	assert.Equal(t, 2, metadataEvents)
+	assert.Equal(t, 3, metadataEvents)
 	assert.Zero(t, rolledBackEvents)
 
 	guarded, err := createFixtureIssue(ctx, store, fixture.Project.ID, "guarded metadata", "author", nil)
@@ -633,7 +647,7 @@ func checkMetadataAndAtomicEdit(t *testing.T, store db.Storage) error {
 
 func checkImportMappings(t *testing.T, store db.Storage) error {
 	t.Helper()
-	ctx := context.Background()
+	ctx := t.Context()
 	fixture, err := createIssueFixture(ctx, store, "mapping-project", "mapped issue", "importer", nil)
 	if err != nil {
 		return err
@@ -731,7 +745,7 @@ func checkNotionSyncStorage(t *testing.T, store db.Storage) error {
 	if err := checkIssueSyncLifecycleProvider(t, store, "notion"); err != nil {
 		return err
 	}
-	ctx := context.Background()
+	ctx := t.Context()
 	at := time.Date(2026, 9, 28, 1, 0, 0, 0, time.UTC)
 	newBinding := func(name string) (db.Project, db.IssueSyncBinding, db.UpsertIssueSyncBindingParams) {
 		p, err := store.CreateProject(ctx, name)
@@ -844,7 +858,7 @@ func checkNotionSyncStorage(t *testing.T, store db.Storage) error {
 }
 
 func checkIssueSyncExpectedBinding(t *testing.T, store db.Storage) error {
-	ctx := context.Background()
+	ctx := t.Context()
 	project, err := store.CreateProject(ctx, "expected-binding-project")
 	require.NoError(t, err)
 	p := db.UpsertIssueSyncBindingParams{ProjectID: project.ID, Provider: "notion", SourceKey: "notion:source", RemoteID: "source", DisplayName: "Tasks", Config: jsontext.Value(`{"since":"first"}`), IntervalSeconds: 300}

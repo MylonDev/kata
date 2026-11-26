@@ -15,10 +15,11 @@ import (
 	"testing"
 	"time"
 
+	"github.com/gofrs/flock"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"go.kenn.io/kata/internal/config"
-	"go.kenn.io/kata/internal/daemon"
+	"go.kenn.io/kata/internal/daemonruntime"
 	"go.kenn.io/kata/internal/db"
 	"go.kenn.io/kata/internal/db/sqlitestore"
 	"go.kenn.io/kata/internal/version"
@@ -26,7 +27,7 @@ import (
 )
 
 func TestLocalProfileStorageIdentityReadOnly(t *testing.T) {
-	ctx := context.Background()
+	ctx := t.Context()
 	home := t.TempDir()
 	path := filepath.Join(home, "kata.db")
 	store, err := sqlitestore.Open(ctx, path)
@@ -52,11 +53,20 @@ func TestLocalProfileStorageIdentityReadOnly(t *testing.T) {
 	assert.Equal(t, uid, store.InstanceUID())
 }
 
+func TestLocalProfileSQLiteInspectionIgnoresInvalidAmbientBusyTimeout(t *testing.T) {
+	profile, _ := localProfileFixture(t)
+	t.Setenv("KATA_SQLITE_BUSY_TIMEOUT", "invalid")
+
+	identity, err := InspectLocalProfileStorage(t.Context(), profile)
+	require.NoError(t, err)
+	assert.Equal(t, profile.InstanceUID, identity.InstanceUID)
+}
+
 func TestLocalProfileStorageMissingStaysMissing(t *testing.T) {
 	home := t.TempDir()
 	profile, err := config.ResolveLocalProfile(config.CatalogDaemonConfig{Name: "work", Local: true, Home: home, InstanceUID: "01HZZZZZZZZZZZZZZZZZZZZZ01"})
 	require.NoError(t, err)
-	_, err = InspectLocalProfileStorage(context.Background(), profile)
+	_, err = InspectLocalProfileStorage(t.Context(), profile)
 	require.Error(t, err)
 	_, err = os.Stat(profile.DSN)
 	assert.ErrorIs(t, err, os.ErrNotExist)
@@ -72,7 +82,7 @@ func TestLocalProfileUnreadableMetadataIsStorageUnavailable(t *testing.T) {
 			name:  "instance identity",
 			cause: "no such table: meta",
 			corrupt: func(store *sqlitestore.Store) error {
-				_, err := store.ExecContext(context.Background(), "DROP TABLE meta")
+				_, err := store.ExecContext(t.Context(), "DROP TABLE meta")
 				return err
 			},
 		},
@@ -80,13 +90,13 @@ func TestLocalProfileUnreadableMetadataIsStorageUnavailable(t *testing.T) {
 			name:  "schema version",
 			cause: "invalid syntax",
 			corrupt: func(store *sqlitestore.Store) error {
-				_, err := store.ExecContext(context.Background(), "UPDATE meta SET value='invalid' WHERE key='schema_version'")
+				_, err := store.ExecContext(t.Context(), "UPDATE meta SET value='invalid' WHERE key='schema_version'")
 				return err
 			},
 		},
 	} {
 		t.Run(test.name, func(t *testing.T) {
-			ctx := context.Background()
+			ctx := t.Context()
 			home := t.TempDir()
 			store, err := sqlitestore.Open(ctx, filepath.Join(home, "kata.db"))
 			require.NoError(t, err)
@@ -107,7 +117,7 @@ func TestLocalProfileUnreadableMetadataIsStorageUnavailable(t *testing.T) {
 func TestLocalProfileStorageInspectionRetainsUnsupportedSchema(t *testing.T) {
 	for _, version := range []int{db.CurrentSchemaVersion() - 1, db.CurrentSchemaVersion() + 1} {
 		t.Run(fmt.Sprint(version), func(t *testing.T) {
-			ctx := context.Background()
+			ctx := t.Context()
 			home := t.TempDir()
 			path := filepath.Join(home, "kata.db")
 			store, err := sqlitestore.Open(ctx, path)
@@ -163,7 +173,7 @@ func TestLocalProfileDiscoveryRetainsStoppedSelection(t *testing.T) {
 	require.NotNil(t, selected.Profile)
 	assert.Equal(t, profile.Home, selected.Profile.Home)
 	assert.Equal(t, DaemonSourceLocalConfig, selected.Resolved.Source)
-	resolved, ok, err := DiscoverResolvedInWorkspace(t.Context(), root)
+	resolved, ok, err := DiscoverSelected(t.Context(), DiscoverRequest{WorkspaceStart: root})
 	require.NoError(t, err)
 	assert.False(t, ok)
 	require.NotNil(t, resolved.LocalProfile)
@@ -207,12 +217,12 @@ func TestLocalProfileLiveIdentityUsesWorkCredential(t *testing.T) {
 		_, _ = fmt.Fprintf(w, `{"instance_uid":%q}`, profile.InstanceUID)
 	}))
 	defer server.Close()
-	ns, err := daemon.NewNamespaceForHome(profile.Home, profile.StorageID)
+	ns, err := daemonruntime.NewNamespaceForHome(profile.Home, profile.StorageID)
 	require.NoError(t, err)
 	require.NoError(t, ns.EnsureDirs())
 	_, err = (kitdaemon.RuntimeStore{Dir: ns.DataDir}).Write(kitdaemon.RuntimeRecord{Service: "kata", PID: os.Getpid(), Address: strings.TrimPrefix(server.URL, "http://"), Network: "tcp"})
 	require.NoError(t, err)
-	resolved, ok, err := DiscoverResolvedInWorkspace(t.Context(), root)
+	resolved, ok, err := DiscoverSelected(t.Context(), DiscoverRequest{WorkspaceStart: root})
 	require.NoError(t, err)
 	assert.True(t, ok)
 	assert.Equal(t, "Bearer work-token", got)
@@ -282,11 +292,81 @@ func TestLocalProfileUnsupportedSchemaCannotReplaceProcess(t *testing.T) {
 	assert.Zero(t, calls)
 }
 
+func TestLocalProfileKeepsNewerReleaseDaemon(t *testing.T) {
+	profile, root := localProfileFixture(t)
+	t.Setenv("KATA_SKIP_DAEMON_VERSION_CHECK", "")
+	live := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/api/v1/ping" {
+			_, _ = fmt.Fprintf(w, `{"ok":true,"service":"kata","version":"v0.19.0","pid":%d}`, os.Getpid())
+			return
+		}
+		_, _ = fmt.Fprintf(w, `{"instance_uid":%q}`, profile.InstanceUID)
+	}))
+	defer live.Close()
+	ns, err := daemonruntime.NewNamespaceForHome(profile.Home, profile.StorageID)
+	require.NoError(t, err)
+	require.NoError(t, ns.EnsureDirs())
+	_, err = (kitdaemon.RuntimeStore{Dir: ns.DataDir}).Write(kitdaemon.RuntimeRecord{PID: os.Getpid(), Network: "tcp", Address: strings.TrimPrefix(live.URL, "http://"), StartedAt: time.Now()})
+	require.NoError(t, err)
+	calls := 0
+	oldVersion, oldStop, oldStart := currentVersionForEnsure, stopRunningDaemonsForEnsure, startDetachedDaemonForEnsure
+	defer func() {
+		currentVersionForEnsure, stopRunningDaemonsForEnsure, startDetachedDaemonForEnsure = oldVersion, oldStop, oldStart
+	}()
+	currentVersionForEnsure = func() string { return "v0.18.0" }
+	stopRunningDaemonsForEnsure = func(context.Context, string, string) error { calls++; return nil }
+	startDetachedDaemonForEnsure = func(context.Context, kitdaemon.StartDetachedOptions) error { calls++; return nil }
+
+	_, err = EnsureResolvedInWorkspace(t.Context(), root)
+
+	require.ErrorIs(t, err, ErrDaemonNotReplaceable)
+	assert.Contains(t, err.Error(), "kata daemon v0.19.0 is newer than this kata binary v0.18.0")
+	assert.Zero(t, calls)
+}
+
+func TestLocalProfileDiscoveryWaitsForStartLockBeforeStoppingDaemon(t *testing.T) {
+	profile, root := localProfileFixture(t)
+	t.Setenv("KATA_SKIP_DAEMON_VERSION_CHECK", "")
+	live := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/api/v1/ping" {
+			_, _ = fmt.Fprintf(w, `{"ok":true,"service":"kata","version":"v0.19.0","pid":%d}`, os.Getpid())
+			return
+		}
+		_, _ = fmt.Fprintf(w, `{"instance_uid":%q}`, profile.InstanceUID)
+	}))
+	defer live.Close()
+	ns, err := daemonruntime.NewNamespaceForHome(profile.Home, profile.StorageID)
+	require.NoError(t, err)
+	require.NoError(t, ns.EnsureDirs())
+	identity, _ := kitdaemon.ReadProcessIdentity(os.Getpid())
+	_, err = (kitdaemon.RuntimeStore{Dir: ns.DataDir}).Write(kitdaemon.RuntimeRecord{PID: os.Getpid(), ProcessIdentityV2: identity, Network: "tcp", Address: strings.TrimPrefix(live.URL, "http://"), StartedAt: time.Now()})
+	require.NoError(t, err)
+	calls := 0
+	oldVersion, oldStop, oldStart := currentVersionForEnsure, stopRunningDaemonsForEnsure, startDetachedDaemonForEnsure
+	defer func() {
+		currentVersionForEnsure, stopRunningDaemonsForEnsure, startDetachedDaemonForEnsure = oldVersion, oldStop, oldStart
+	}()
+	currentVersionForEnsure = func() string { return "v0.20.0" }
+	stopRunningDaemonsForEnsure = func(context.Context, string, string) error { calls++; return nil }
+	startDetachedDaemonForEnsure = func(context.Context, kitdaemon.StartDetachedOptions) error { calls++; return nil }
+
+	release, err := (kitdaemon.RuntimeStore{Dir: ns.DataDir}).AcquireStartLock(t.Context())
+	require.NoError(t, err)
+	defer release()
+	ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+	defer cancel()
+
+	_, err = EnsureResolvedInWorkspace(ctx, root)
+
+	assert.ErrorIs(t, err, context.DeadlineExceeded)
+	assert.Zero(t, calls, "another restart owns validation; its profile daemon must keep running")
+}
+
 func TestLocalProfileNamedDiscoveryCannotUsePersonalRuntime(t *testing.T) {
 	profile, _ := localProfileFixture(t)
 	personal := startResolvableDaemon(t)
 	require.NoError(t, writeRuntimeRecord(t, os.Getenv("KATA_HOME"), strings.TrimPrefix(personal.URL, "http://")))
-	resolved, err := DiscoverResolvedNamed(t.Context(), "work")
+	resolved, _, err := DiscoverSelected(t.Context(), DiscoverRequest{Name: "work"})
 	require.NoError(t, err)
 	assert.Empty(t, resolved.BaseURL)
 	_, err = os.Stat(filepath.Join(profile.Home, "runtime"))
@@ -301,7 +381,7 @@ func TestLocalProfileDiscoveryDoesNotRepairRuntimePermissions(t *testing.T) {
 	dir := filepath.Join(profile.Home, "runtime", profile.StorageID)
 	require.NoError(t, os.MkdirAll(dir, 0700))
 	require.NoError(t, os.Chmod(dir, 0755)) //nolint:gosec // Regression fixture must retain deliberately non-private permissions.
-	_, _, err := DiscoverResolvedInWorkspace(t.Context(), root)
+	_, _, err := DiscoverSelected(t.Context(), DiscoverRequest{WorkspaceStart: root})
 	require.Error(t, err)
 	info, err := os.Stat(dir)
 	require.NoError(t, err)
@@ -331,15 +411,24 @@ func TestLocalProfileHTTPClientIgnoresParentProxy(t *testing.T) {
 	transport.Proxy = func(*http.Request) (*url.URL, error) { return proxyURL, nil }
 	http.DefaultTransport = transport
 	defer func() { http.DefaultTransport = original; transport.CloseIdleConnections() }()
-	resolved := ResolvedDaemon{BaseURL: target.URL, Token: "work-token", LocalProfile: &LocalProfileIdentity{Home: t.TempDir()}}
-	hc, err := NewHTTPClientForResolved(t.Context(), resolved, Opts{})
-	require.NoError(t, err)
-	req, err := http.NewRequestWithContext(t.Context(), http.MethodGet, target.URL+"/api/v1/instance", nil)
-	require.NoError(t, err)
-	response, err := hc.Do(req)
-	require.NoError(t, err)
-	defer func() { _ = response.Body.Close() }()
-	assert.Equal(t, http.StatusNoContent, response.StatusCode)
+	for _, tc := range []struct {
+		name     string
+		resolved ResolvedDaemon
+	}{
+		{"local profile", ResolvedDaemon{BaseURL: target.URL, Token: "work-token", LocalProfile: &LocalProfileIdentity{Home: t.TempDir()}}},
+		{"Direct", ResolvedDaemon{BaseURL: target.URL, Token: "work-token", Direct: true}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			hc, err := NewHTTPClientForResolved(t.Context(), tc.resolved, Opts{})
+			require.NoError(t, err)
+			req, err := http.NewRequestWithContext(t.Context(), http.MethodGet, target.URL+"/api/v1/instance", nil)
+			require.NoError(t, err)
+			response, err := hc.Do(req)
+			require.NoError(t, err)
+			defer func() { _ = response.Body.Close() }()
+			assert.Equal(t, http.StatusNoContent, response.StatusCode)
+		})
+	}
 }
 
 func TestLocalProfileRemoteViewCannotFallThroughToActiveRemote(t *testing.T) {
@@ -401,7 +490,7 @@ func TestLocalProfileWrongLiveUIDCannotReplace(t *testing.T) {
 		_, _ = fmt.Fprintf(w, `{"ok":true,"service":"kata","version":"earlier-test-version","pid":%d}`, os.Getpid())
 	}))
 	defer server.Close()
-	ns, err := daemon.NewNamespaceForHome(profile.Home, profile.StorageID)
+	ns, err := daemonruntime.NewNamespaceForHome(profile.Home, profile.StorageID)
 	require.NoError(t, err)
 	require.NoError(t, ns.EnsureDirs())
 	_, err = (kitdaemon.RuntimeStore{Dir: ns.DataDir}).Write(kitdaemon.RuntimeRecord{PID: os.Getpid(), Network: "tcp", Address: strings.TrimPrefix(server.URL, "http://")})
@@ -469,7 +558,7 @@ func TestLocalProfileEnsureSelectsAndVerifiesCompatibleRuntime(t *testing.T) {
 				compatibleUID = "01HZZZZZZZZZZZZZZZZZZZZZ01"
 			}
 			compatible := server(version.Version, os.Getppid(), compatibleUID)
-			ns, err := daemon.NewNamespaceForHome(profile.Home, profile.StorageID)
+			ns, err := daemonruntime.NewNamespaceForHome(profile.Home, profile.StorageID)
 			require.NoError(t, err)
 			require.NoError(t, ns.EnsureDirs())
 			for i, entry := range []struct {
@@ -547,14 +636,14 @@ func TestLocalProfileDiscoveryUsesLiveIdentityWithoutStorage(t *testing.T) {
 				_, _ = fmt.Fprintf(w, `{"instance_uid":%q}`, uid)
 			}))
 			defer server.Close()
-			ns, err := daemon.NewNamespaceForHome(profile.Home, profile.StorageID)
+			ns, err := daemonruntime.NewNamespaceForHome(profile.Home, profile.StorageID)
 			require.NoError(t, err)
 			require.NoError(t, ns.EnsureDirs())
 			_, err = (kitdaemon.RuntimeStore{Dir: ns.DataDir}).Write(kitdaemon.RuntimeRecord{
 				PID: os.Getpid(), Network: "tcp", Address: strings.TrimPrefix(server.URL, "http://"),
 			})
 			require.NoError(t, err)
-			resolved, found, err := DiscoverResolvedInWorkspace(t.Context(), root)
+			resolved, found, err := DiscoverSelected(t.Context(), DiscoverRequest{WorkspaceStart: root})
 			if wrongUID {
 				require.ErrorIs(t, err, ErrProfileIdentityMismatch)
 				assert.False(t, found)
@@ -565,4 +654,116 @@ func TestLocalProfileDiscoveryUsesLiveIdentityWithoutStorage(t *testing.T) {
 			}
 		})
 	}
+}
+
+// Client-only programs never install local profile storage. Discovery of a
+// live profile must still work, and starting one must fail before any process
+// is stopped or started.
+func TestLocalProfileWithoutInstalledStorageDiscoversButCannotStart(t *testing.T) {
+	profile, root := localProfileFixture(t)
+	previousStorage := storageInspector
+	UseStorageInspector(nil)
+	defer UseStorageInspector(previousStorage)
+
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/api/v1/ping" {
+			_, _ = fmt.Fprintf(w, `{"ok":true,"service":"kata","pid":%d}`, os.Getpid())
+			return
+		}
+		_, _ = fmt.Fprintf(w, `{"instance_uid":%q}`, profile.InstanceUID)
+	}))
+	defer server.Close()
+	ns, err := daemonruntime.NewNamespaceForHome(profile.Home, profile.StorageID)
+	require.NoError(t, err)
+	require.NoError(t, ns.EnsureDirs())
+	_, err = (kitdaemon.RuntimeStore{Dir: ns.DataDir}).Write(kitdaemon.RuntimeRecord{
+		PID: os.Getpid(), Network: "tcp", Address: strings.TrimPrefix(server.URL, "http://"),
+	})
+	require.NoError(t, err)
+
+	resolved, found, err := DiscoverSelected(t.Context(), DiscoverRequest{WorkspaceStart: root})
+	require.NoError(t, err)
+	assert.True(t, found)
+	assert.Equal(t, server.URL, resolved.BaseURL)
+
+	calls := 0
+	oldStop, oldStart := stopRunningDaemonsForEnsure, startDetachedDaemonForEnsure
+	defer func() { stopRunningDaemonsForEnsure = oldStop; startDetachedDaemonForEnsure = oldStart }()
+	stopRunningDaemonsForEnsure = func(context.Context, string, string) error { calls++; return nil }
+	startDetachedDaemonForEnsure = func(context.Context, kitdaemon.StartDetachedOptions) error { calls++; return nil }
+	_, err = EnsureResolvedInWorkspace(t.Context(), root)
+	require.ErrorIs(t, err, ErrProfileStorageUnavailable)
+	assert.Zero(t, calls)
+}
+
+func TestLocalProfileStaleCapableDaemonByAutostart(t *testing.T) {
+	for _, autostart := range []bool{true, false} {
+		t.Run(fmt.Sprintf("autostart=%t", autostart), func(t *testing.T) {
+			testLocalProfileStaleCapableDaemon(t, autostart)
+		})
+	}
+}
+
+func testLocalProfileStaleCapableDaemon(t *testing.T, autostart bool) {
+	profile, root := localProfileFixture(t)
+	if !autostart {
+		require.NoError(t, os.WriteFile(filepath.Join(profile.Home, "config.toml"), []byte("autostart = false\n"), 0600))
+	}
+	t.Setenv("KATA_SKIP_DAEMON_VERSION_CHECK", "")
+	live := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/api/v1/ping" {
+			_, _ = fmt.Fprintf(w, `{"ok":true,"service":"kata","version":"v0.1.0","pid":%d}`, os.Getpid())
+			return
+		}
+		_, _ = fmt.Fprintf(w, `{"instance_uid":%q}`, profile.InstanceUID)
+	}))
+	defer live.Close()
+	ns, err := daemonruntime.NewNamespaceForHome(profile.Home, profile.StorageID)
+	require.NoError(t, err)
+	require.NoError(t, ns.EnsureDirs())
+	identity, _ := kitdaemon.ReadProcessIdentity(os.Getpid())
+	record := kitdaemon.RuntimeRecord{
+		PID: os.Getpid(), Network: "tcp", Address: strings.TrimPrefix(live.URL, "http://"), StartedAt: time.Now(),
+		ProcessIdentityV2: identity,
+		Metadata:          map[string]string{daemonruntime.RuntimeRestartExecutableKey: "1"},
+	}
+	_, err = (kitdaemon.RuntimeStore{Dir: ns.DataDir}).Write(record)
+	require.NoError(t, err)
+	state := patchEnsureHooks(t, "v0.2.0", "http://caller-started")
+	original := RestartLocalDaemon
+	t.Cleanup(func() { RestartLocalDaemon = original })
+	requests := 0
+	RestartLocalDaemon = func(_ context.Context, target *daemonruntime.Namespace, previous kitdaemon.RuntimeRecord) (kitdaemon.RuntimeRecord, error) {
+		requests++
+		require.Equal(t, ns.DataDir, target.DataDir)
+		require.Equal(t, profile.StorageID, target.DBHash)
+		require.Equal(t, os.Getpid(), previous.PID)
+		path, err := (kitdaemon.RuntimeStore{Dir: target.DataDir}).LockPath()
+		require.NoError(t, err)
+		lock := flock.New(path)
+		defer func() { require.NoError(t, lock.Close()) }()
+		acquired, err := lock.TryLock()
+		require.NoError(t, err)
+		require.False(t, acquired, "start lock must remain held through replacement readiness")
+		return record, nil
+	}
+	originalStart := startDetachedDaemonForEnsure
+	t.Cleanup(func() { startDetachedDaemonForEnsure = originalStart })
+	startDetachedDaemonForEnsure = func(context.Context, kitdaemon.StartDetachedOptions) error {
+		return errors.New("replacement started from caller")
+	}
+
+	resolved, err := EnsureResolvedInWorkspace(t.Context(), root)
+
+	if !autostart {
+		require.ErrorIs(t, err, ErrDaemonNotReplaceable)
+		assert.Zero(t, requests)
+		assert.Zero(t, state.stopCalls)
+		assert.Zero(t, state.startCalls)
+		return
+	}
+	require.NoError(t, err)
+	assert.Equal(t, 1, requests, "older profile daemon must receive an in-place request")
+	assert.Zero(t, state.stopCalls)
+	assert.Equal(t, live.URL, resolved.BaseURL)
 }

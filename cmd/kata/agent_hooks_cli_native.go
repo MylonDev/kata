@@ -2,7 +2,6 @@ package main
 
 import (
 	"bufio"
-	"bytes"
 	"encoding/json/v2"
 	"errors"
 	"fmt"
@@ -321,9 +320,7 @@ func newNativeAgentHooksMutationCmdWithTerminalCheck(remove bool, isTerminal fun
 			if warning != "" {
 				result.Warnings = append(result.Warnings, warning)
 			}
-			for _, change := range plan.Changes {
-				result.Changed = result.Changed || (change.Remove && change.OriginalExists) || (!change.Remove && (!change.OriginalExists || !bytes.Equal(change.Original, change.Content)))
-			}
+			result.Changed = nativeAgentHookPlanChanged(plan)
 			if remove {
 				result.State = "absent"
 				if result.Changed {
@@ -336,7 +333,7 @@ func newNativeAgentHooksMutationCmdWithTerminalCheck(remove bool, isTerminal fun
 				result.State = "partial"
 			}
 			if !remove && agentHookUsesKit(opts.Agent) {
-				hint, err := agentHookDuplicateHint(agenthook.Agent(opts.Agent), plan.Path, dir)
+				hint, err := agentHookDuplicateHint(cmd.Context(), agenthook.Agent(opts.Agent), plan.Path, dir)
 				if err != nil {
 					result.Warnings = append(result.Warnings, err.Error())
 				}
@@ -368,7 +365,7 @@ func newNativeAgentHooksMutationCmdWithTerminalCheck(remove bool, isTerminal fun
 	cmd.Flags().StringVar(&config, "config", "", "explicit native config file; requires exactly one supported command target")
 	cmd.Flags().BoolVar(&attention, "attention", true, "include available attention directions; --attention=false selects contract only")
 	if !remove {
-		cmd.Flags().StringVar(&executable, "executable", "", "existing executable path or command on PATH to install")
+		cmd.Flags().StringVar(&executable, "executable", "", "existing executable path or command on PATH; bare kata/kata.exe is recorded as given")
 		cmd.Flags().StringVar(&source, "source", "", "contract prompt file for an owned native code adapter")
 		cmd.Flags().StringVar(&api, "api", "", "advanced OpenCode API override: v1 or v2 (default: probe opencode --version)")
 		cmd.Flags().BoolVar(&managed, "managed-attention", false, "grant Muse global forwarding of Kata variables, including KATA_AUTH_TOKEN, to all Muse managed hooks")
@@ -435,7 +432,7 @@ func newAgentHooksStatusCmd() *cobra.Command {
 			}
 			targets = append(targets, selected...)
 		}
-		report := collectAgentHookWorkspaceStatus(dir)
+		report := collectAgentHookWorkspaceStatus(cmd.Context(), dir)
 		report.Warnings = append(report.Warnings, "Offline status reports owned configured artifacts; it cannot confirm native loading, hook trust, or runtime permissions.")
 		var inspectionErrors []error
 		appendStatus := func(row agentHookHarnessStatus) {

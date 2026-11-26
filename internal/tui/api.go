@@ -16,13 +16,22 @@ import (
 // the union held by Model.api so a single value can be passed to those
 // narrower seams.
 type KataAPI interface {
+	cronAPI
 	listAPI
 	detailAPI
 	federationSpokeAPI
+	federationHubSpokesAPI
+	readIssue(ctx context.Context, projectID int64, ref string) (*IssueDetail, error)
 
+	Reopen(ctx context.Context, projectID int64, ref, actor string) (*MutationResp, error)
 	ListProjectsWithStats(ctx context.Context) ([]ProjectSummaryWithStats, error)
 	ListLabels(ctx context.Context, projectID int64) ([]LabelCount, error)
 	ResolveProject(ctx context.Context, startPath string) (*ResolveResp, error)
+}
+
+type federationHubSpokesAPI interface {
+	ListFederationEnrollments(ctx context.Context) ([]FederationEnrollment, error)
+	NameFederationSpoke(ctx context.Context, instanceUID, name string) (string, error)
 }
 
 type federationSpokeAPI interface {
@@ -60,4 +69,9 @@ type appOpenedAPI interface {
 // screenViewedAPI is optional for clients without telemetry support.
 type screenViewedAPI interface {
 	ReportScreenViewed(ctx context.Context, screen string) error
+}
+
+// outcomeAPI reports search and action outcomes without user content.
+type outcomeAPI interface {
+	ReportOutcome(context.Context, string, string) error
 }

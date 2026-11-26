@@ -1,9 +1,9 @@
 package daemon_test
 
 import (
-	"context"
 	"encoding/json"
 	"encoding/json/jsontext"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -25,7 +25,8 @@ func TestResolve_FailsOutsideKataTomlAndWithoutAlias(t *testing.T) {
 	resp, bs := postJSON(t, ts, "/api/v1/projects/resolve", map[string]any{
 		"start_path": t.TempDir(),
 	})
-	assertAPIError(t, resp.StatusCode, bs, 404, "project_not_initialized")
+	envelope := assertAPIError(t, resp.StatusCode, bs, 404, "project_not_initialized")
+	assert.Empty(t, envelope.Error.Data, string(bs))
 }
 
 func TestInit_FromGitRemoteCreatesProject(t *testing.T) {
@@ -72,7 +73,7 @@ func TestProjectMutations_IdentityModeBootstrapTokenCannotWrite(t *testing.T) {
 				return http.MethodPost, "/api/v1/projects", map[string]any{"name": "new-project"}
 			},
 			verify: func(t *testing.T, env *testenv.Env) {
-				_, err := env.DB.ProjectByName(context.Background(), "new-project")
+				_, err := env.DB.ProjectByName(t.Context(), "new-project")
 				assert.ErrorIs(t, err, db.ErrNotFound)
 			},
 		},
@@ -85,9 +86,9 @@ func TestProjectMutations_IdentityModeBootstrapTokenCannotWrite(t *testing.T) {
 					map[string]any{"source_project_id": source}
 			},
 			verify: func(t *testing.T, env *testenv.Env) {
-				_, err := env.DB.ProjectByName(context.Background(), "source")
+				_, err := env.DB.ProjectByName(t.Context(), "source")
 				require.NoError(t, err)
-				_, err = env.DB.ProjectByName(context.Background(), "target")
+				_, err = env.DB.ProjectByName(t.Context(), "target")
 				require.NoError(t, err)
 			},
 		},
@@ -99,9 +100,9 @@ func TestProjectMutations_IdentityModeBootstrapTokenCannotWrite(t *testing.T) {
 					map[string]any{"name": "new-name"}
 			},
 			verify: func(t *testing.T, env *testenv.Env) {
-				_, err := env.DB.ProjectByName(context.Background(), "old-name")
+				_, err := env.DB.ProjectByName(t.Context(), "old-name")
 				require.NoError(t, err)
-				_, err = env.DB.ProjectByName(context.Background(), "new-name")
+				_, err = env.DB.ProjectByName(t.Context(), "new-name")
 				assert.ErrorIs(t, err, db.ErrNotFound)
 			},
 		},
@@ -157,9 +158,9 @@ func TestProjectMutations_RequireAttributedActor(t *testing.T) {
 	}
 }
 
-func TestResolveProject_IdentityModeBootstrapCannotMutateAliases(t *testing.T) {
+func TestResolveProject_IdentityModeBootstrapCanResolveWithoutMutatingAliases(t *testing.T) {
 	env := testenv.New(t, testenv.WithAuthToken("bootstrap-token"), testenv.WithRequireTokenIdentity())
-	project, err := env.DB.CreateProject(context.Background(), "target")
+	project, err := env.DB.CreateProject(t.Context(), "target")
 	require.NoError(t, err)
 
 	resp, bs := envDoRaw(t, env, http.MethodPost, "/api/v1/projects/resolve",
@@ -171,11 +172,23 @@ func TestResolveProject_IdentityModeBootstrapCannotMutateAliases(t *testing.T) {
 			},
 		},
 		map[string]string{"Authorization": "Bearer bootstrap-token"})
-	assertAPIError(t, resp.StatusCode, bs, http.StatusForbidden, "bootstrap_token_write_forbidden")
+	require.Equalf(t, http.StatusOK, resp.StatusCode, "body: %s", string(bs))
+	var resolved struct {
+		Project struct {
+			ID int64 `json:"id"`
+		} `json:"project"`
+	}
+	require.NoError(t, json.Unmarshal(bs, &resolved))
+	assert.Equal(t, project.ID, resolved.Project.ID)
 
-	aliases, err := env.DB.ProjectAliases(context.Background(), project.ID)
+	aliases, err := env.DB.ProjectAliases(t.Context(), project.ID)
 	require.NoError(t, err)
 	assert.Empty(t, aliases)
+
+	resp, bs = envDoRaw(t, env, http.MethodPost, "/api/v1/projects/resolve",
+		map[string]any{"alias": map[string]any{"identity": "github.com/wesm/target", "kind": "git"}},
+		map[string]string{"Authorization": "Bearer bootstrap-token"})
+	assertAPIError(t, resp.StatusCode, bs, http.StatusNotFound, "project_not_initialized")
 
 	resp, bs = envDoRaw(t, env, http.MethodPost, "/api/v1/projects/resolve",
 		map[string]any{"name": "target"},
@@ -247,9 +260,9 @@ func TestResolve_ByProjectName_NotRegistered(t *testing.T) {
 	resp, bs := postJSON(t, ts, "/api/v1/projects/resolve", map[string]any{
 		"name": "never-registered",
 	})
-	assert.Equal(t, http.StatusNotFound, resp.StatusCode, string(bs))
-	assert.Contains(t, string(bs), "project_not_initialized")
-	assert.Contains(t, string(bs), "never-registered")
+	envelope := assertAPIError(t, resp.StatusCode, bs, http.StatusNotFound, "project_not_initialized")
+	assert.Equal(t, map[string]any{"project": "never-registered"}, map[string]any(envelope.Error.Data), string(bs))
+	assert.Equal(t, `run kata projects create -- never-registered`, envelope.Error.Hint)
 }
 
 // TestResolve_NeitherFieldSet rejects a request that supplies neither
@@ -305,7 +318,102 @@ func TestResolve_ByAliasInput_NotRegistered(t *testing.T) {
 			"kind":     "git",
 		},
 	})
-	assertAPIError(t, resp.StatusCode, bs, http.StatusNotFound, "project_not_initialized")
+	envelope := assertAPIError(t, resp.StatusCode, bs, http.StatusNotFound, "project_not_initialized")
+	assert.Equal(t, map[string]any{"alias": "github.com/wesm/never-seen"}, map[string]any(envelope.Error.Data), string(bs))
+	assert.Equal(t, `run "kata init": it attaches this workspace to the active project "never-seen", or creates it if none exists`, envelope.Error.Hint)
+
+	resp, bs = postJSON(t, ts, "/api/v1/projects/resolve", map[string]any{"alias": map[string]any{"identity": "github.com/example/", "kind": "git"}})
+	assertAPIError(t, resp.StatusCode, bs, http.StatusBadRequest, "validation")
+
+	resp, bs = postJSON(t, ts, "/api/v1/projects/resolve", map[string]any{
+		"alias": map[string]any{
+			"identity": "github.com/wesm/never-seen",
+			"kind":     "git",
+		},
+		"name": "ghost-project",
+	})
+	envelope = assertAPIError(t, resp.StatusCode, bs, http.StatusNotFound, "project_not_initialized")
+	assert.Equal(t, map[string]any{"project": "ghost-project"}, map[string]any(envelope.Error.Data), string(bs))
+	assert.Equal(t, `run "kata init" with --project set to "ghost-project": it attaches this workspace to the active project "ghost-project", or creates it if none exists`, envelope.Error.Hint)
+}
+
+func TestResolve_NotInitializedHint(t *testing.T) {
+	for _, shape := range []string{"alias", "alias with name", "name", "path with config", "path"} {
+		for _, state := range []string{"missing", "active", "archived"} {
+			if shape != "path" && state != "archived" {
+				continue
+			}
+			t.Run(shape+"/"+state, func(t *testing.T) {
+				ts, h := startDefaultTestServer(t)
+				name := "remote-project"
+				request := map[string]any{}
+				if shape == "path" || shape == "path with config" {
+					dir := t.TempDir()
+					testfix.RunGit(t, dir, "init", "--quiet")
+					testfix.RunGit(t, dir, "remote", "add", "origin", "https://github.com/example/remote-project.git")
+					request["start_path"] = dir
+					if shape == "path with config" {
+						testfix.WriteKataToml(t, dir, "saved-project")
+					}
+				}
+				if shape == "alias" || shape == "alias with name" {
+					request = map[string]any{"alias": map[string]any{"identity": "github.com/example/remote-project", "kind": "git"}}
+					if shape == "alias with name" {
+						name = "saved-project"
+						request["name"] = name
+					}
+				}
+				if shape == "name" || shape == "path with config" {
+					name = "saved-project"
+					if shape == "name" {
+						request = map[string]any{"name": name}
+					}
+				}
+				hint := fmt.Sprintf(`run "kata init": it attaches this workspace to the active project %q, or creates it if none exists`, name)
+				switch shape {
+				case "name":
+					hint = fmt.Sprintf(`run kata projects create -- %s`, name)
+				case "alias with name":
+					hint = fmt.Sprintf(`run "kata init" with --project set to %q: it attaches this workspace to the active project %q, or creates it if none exists`, name, name)
+				}
+				if state != "missing" {
+					project, err := h.db.CreateProject(t.Context(), name)
+					require.NoError(t, err)
+					if state == "archived" {
+						_, _, err = h.db.RemoveProject(t.Context(), db.RemoveProjectParams{ProjectID: project.ID, Actor: "tester"})
+						require.NoError(t, err)
+						hint = fmt.Sprintf(`run "kata projects restore %d", then run "kata init" in this workspace`, project.ID)
+						switch shape {
+						case "name":
+							hint = fmt.Sprintf(`run "kata projects restore %d"`, project.ID)
+						case "alias with name":
+							hint = fmt.Sprintf(`run "kata projects restore %d", then run "kata init" with --project set to %q in this workspace`, project.ID, name)
+						}
+					}
+				}
+				resp, bs := postJSON(t, ts, "/api/v1/projects/resolve", request)
+				envelope := assertAPIError(t, resp.StatusCode, bs, http.StatusNotFound, "project_not_initialized")
+				assert.Equal(t, hint, envelope.Error.Hint)
+			})
+		}
+	}
+}
+
+// TestResolve_ByStartPath_KataTomlNamesUnregisteredProject reports the
+// bound project name in error.data when .kata.toml names a project the
+// daemon does not know.
+func TestResolve_ByStartPath_KataTomlNamesUnregisteredProject(t *testing.T) {
+	ts := newTestServer(t)
+	dir := t.TempDir()
+	testfix.RunGit(t, dir, "init", "--quiet")
+	testfix.WriteKataToml(t, dir, "ghost-project")
+
+	resp, bs := postJSON(t, ts, "/api/v1/projects/resolve", map[string]any{
+		"start_path": dir,
+	})
+	envelope := assertAPIError(t, resp.StatusCode, bs, http.StatusNotFound, "project_not_initialized")
+	assert.Equal(t, map[string]any{"project": "ghost-project"}, map[string]any(envelope.Error.Data), string(bs))
+	assert.Equal(t, `run "kata init": it attaches this workspace to the active project "ghost-project", or creates it if none exists`, envelope.Error.Hint)
 }
 
 func TestListProjects_IncludeArchived(t *testing.T) {
@@ -502,7 +610,8 @@ func TestResolve_ByAliasInput_RejectsArchivedProject(t *testing.T) {
 			"kind":     "git",
 		},
 	})
-	assertAPIError(t, resp2.StatusCode, bs2, http.StatusNotFound, "project_not_initialized")
+	envelope := assertAPIError(t, resp2.StatusCode, bs2, http.StatusNotFound, "project_not_initialized")
+	assert.Equal(t, map[string]any{"alias": "github.com/wesm/kata"}, map[string]any(envelope.Error.Data), string(bs2))
 	assert.Contains(t, string(bs2), "archived")
 }
 

@@ -1,6 +1,7 @@
 package db
 
 import (
+	"context"
 	"encoding/json/jsontext"
 	"time"
 
@@ -108,11 +109,13 @@ type CloseIssueParams struct {
 
 // ListIssuesParams filters single-project list output.
 type ListIssuesParams struct {
-	PriorityUnset bool                 // only issues with no priority
-	CreatedFirst  bool                 // created_at DESC; OldestFirst selects ASC
-	After         *pagination.Position // stable keyset boundary
+	PriorityUnset     bool                 // only issues with no priority
+	CreatedFirst      bool                 // created_at DESC; OldestFirst selects ASC
+	ShortestBodyFirst bool                 // body length ASC, id ASC
+	After             *pagination.Position // stable keyset boundary
 
 	ProjectID     int64
+	ExactTitle    string       // empty = no filter; otherwise identical full title text
 	Status        string       // "open" | "closed" | "" (any)
 	Priority      *int64       // nil = no filter; non-nil = exactly this value
 	MaxPriority   *int64       // nil = no filter; non-nil = priority <= MaxPriority
@@ -286,6 +289,7 @@ type ExpireAssignmentsParams struct {
 
 // ReadyIssuesFilter holds optional filters for the ready query.
 type ReadyIssuesFilter struct {
+	PriorityFirst bool     // priority ascending, unprioritized last, then ready order
 	Unowned       bool     // only issues effectively unassigned at At
 	Owner         string   // only active assignments to this owner (empty = no filter)
 	Labels        []string // issues must have ALL these labels (AND logic)
@@ -308,6 +312,8 @@ type SearchFTSParams struct {
 	Status          string // "open" | "closed" | "" (any)
 	ProjectID       int64
 	Query           string
+	TitleQuery      string // title prefix; opts into SQLite look-alike scoring
+	TitleBody       string // original body for look-alike scoring
 	Limit           int
 	IncludeDeleted  bool
 	Labels          []string // issues must have ALL these labels (AND logic)
@@ -356,6 +362,11 @@ type EditIssueAtomicParams struct {
 	// identities inside the mutation transaction. Missing entries retain the
 	// legacy unrestricted behavior for non-scoped clients.
 	ExpectedLinkProjectUIDs map[int64]string
+
+	// ExpectedContentRevision, when non-nil, must equal the issue's current
+	// content_revision inside the mutation transaction or nothing is written
+	// and *ContentRevisionConflictError is returned. nil = unconditional.
+	ExpectedContentRevision *int64
 }
 
 // PeerIdentity is the stable identity of a link peer as captured inside
@@ -441,6 +452,14 @@ type LabelEventParams struct {
 	Actor     string
 }
 
+// ChangeLabelsParams removes and adds labels on one issue in one transaction.
+// Callers pass disjoint Add and Remove lists.
+type ChangeLabelsParams struct {
+	Add    []string
+	Remove []string
+	Actor  string
+}
+
 // AliasRow is the slim view of a project alias the hook resolver needs.
 // Field naming is normalized vs. ProjectAlias (which uses Alias-prefixed
 // fields) so resolver call sites read cleanly.
@@ -497,6 +516,11 @@ type PurgeProjectParams struct {
 	ProjectID int64
 	Actor     string
 	Reason    *string
+	// RetireHubBinding lets the purge remove an archived project that is a
+	// federation hub. The purge deletes the hub binding and every enrollment
+	// scoped to the project in the same transaction. A spoke replica is still
+	// refused: it must leave its hub first.
+	RetireHubBinding bool
 }
 
 // DetachAliasParams identifies a single alias to drop. ProjectID scopes the
@@ -544,8 +568,14 @@ type ProjectMergeResult struct {
 
 // MoveIssueProjectIn carries inputs for MoveIssueProject.
 type MoveIssueProjectIn struct {
+	// AuthorizeProjects checks source project UIDs resolved inside the transaction.
+	AuthorizeProjects func([]string) error
+	// ExpectedIssueIDs fences externally validated subtree membership.
+	ExpectedIssueIDs []int64
 	// DryRun validates inside the move transaction, then rolls back without moving.
-	DryRun        bool
+	DryRun bool
+	// Single moves only the selected issue; the default includes descendants.
+	Single        bool
 	IssueID       int64
 	FromProjectID int64
 	ToProjectID   int64
@@ -555,6 +585,8 @@ type MoveIssueProjectIn struct {
 
 // MoveIssueProjectOut carries results from a successful MoveIssueProject call.
 type MoveIssueProjectOut struct {
+	Issues      []Issue
+	Events      []Event
 	Issue       Issue
 	Event       *Event `json:"-"`
 	EventID     int64
@@ -600,18 +632,26 @@ type PatchIssueMetadataOut struct {
 
 // ReconcileDueNotificationIn identifies one issue for an atomic due-date
 // inbox reconciliation. Now is supplied by the daemon so tests and every
-// backend make the same due decision.
+// backend make the same due decision. ScheduledReachedFloor is the stored
+// floor from EnsureScheduledReachedFloor; nil records no reached schedule.
 type ReconcileDueNotificationIn struct {
-	IssueID         int64
-	Now             time.Time
-	DefaultTimezone string
+	IssueID               int64
+	Now                   time.Time
+	DefaultTimezone       string
+	ScheduledReachedFloor *time.Time
 }
 
-// ReconcileDueNotificationOut reports the ordinary metadata event created by
-// reconciliation. Event is nil when the issue needs no inbox change.
+// ReconcileDueNotificationOut reports the events created by reconciliation.
+// Event is the ordinary metadata event, nil when the issue needs no inbox
+// change. Reached is the issue.scheduled_reached event, nil unless this pass
+// first saw the current scheduled_on value reached. NotificationErr reports an
+// inbox request that could not be planned, such as an invalid recipient; the
+// reached event is still recorded.
 type ReconcileDueNotificationOut struct {
-	Event   *Event
-	Changed bool
+	Event           *Event
+	Reached         *Event
+	Changed         bool
+	NotificationErr error
 }
 
 // PatchProjectMetadataIn carries inputs for PatchProjectMetadata.
@@ -673,7 +713,10 @@ type CreateRecurrenceIn struct {
 // CreateRecurrenceForIssueIn creates a recurrence and attaches an existing
 // issue as its first occurrence in the same transaction.
 type CreateRecurrenceForIssueIn struct {
-	IssueID    int64
+	IssueID int64
+	// IfMatchRev, when set, is the issue revision the caller read; the
+	// attachment fails with RevisionConflictError if the issue moved on.
+	IfMatchRev *int64
 	Recurrence CreateRecurrenceIn
 }
 
@@ -806,6 +849,9 @@ type AdoptProjectIntoFederationResult struct {
 	Binding               FederationBinding
 	AdoptionSnapshotCount int64
 	CreatedEvent          *Event
+	// Committed stream invalidations are transient publisher inputs.
+	ResetProjectIDs   []int64 `json:"-"`
+	ResetAfterEventID int64   `json:"-"`
 }
 
 // LeaveFederationResult reports what LeaveFederationReplica removed. ProjectUID
@@ -826,6 +872,14 @@ type FederationIngestEvent struct {
 // FederationIngestParams is the all-or-nothing DB ingest boundary used by the
 // hub transport handler.
 type FederationIngestParams struct {
+	// MoveSourceEnrollmentIDs contains supplemental grants authenticated by transport.
+	// A matching spoke/actor enrollment alone does not prove token possession.
+	MoveSourceEnrollmentIDs map[string]int64
+	// AuthorizeReference checks a different actor only for explicit direct link additions.
+	AuthorizeReference func(context.Context, Transaction, FederationEnrollment, Project) error
+	// AuthorizeMove checks supplemental host authority for move sources and the
+	// current owners of fresh events, using a transactionally fenced native grant.
+	AuthorizeMove                    func(context.Context, Transaction, FederationEnrollment, Project) error
 	EventFeatures                    string
 	ProjectID                        int64
 	FederationEnrollmentID           int64
@@ -850,6 +904,7 @@ const (
 // only fresh events, including generated claim audit events in insertion order,
 // so callers can avoid rebroadcasting response-lost retries.
 type FederationIngestResult struct {
+	Resets []FederationProjectReset `json:"-"`
 	// Events retains every committed event in transaction insertion order.
 	Events                []Event
 	RequiredEventFeatures string
@@ -857,11 +912,16 @@ type FederationIngestResult struct {
 	Duplicates            int
 	PushCursorEventID     int64
 	InsertedEventUIDs     []string
+	// SupersededEventUIDs lists pushed adoption snapshots the hub did not
+	// store because its project already holds the issue. The pushing spoke
+	// deletes them and takes the hub's state.
+	SupersededEventUIDs []string
 }
 
 // CreateFederationEnrollmentParams carries the plaintext token at creation
 // time only. The database stores only its SHA-256 hash.
 type CreateFederationEnrollmentParams struct {
+	SpokeName                    string // Optional hub-local display name; empty leaves it unchanged.
 	Token                        string
 	SpokeInstanceUID             string
 	ProjectID                    *int64

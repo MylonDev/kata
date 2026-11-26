@@ -1,7 +1,6 @@
 package main
 
 import (
-	"context"
 	"encoding/json"
 	"encoding/json/jsontext"
 	"regexp"
@@ -153,7 +152,7 @@ func TestNext_AgentFullUsesNextHeaderAndShowSections(t *testing.T) {
 	assert.Contains(t, out, "Priority: 1\n")
 	assert.Contains(t, out, "Body:\n```text\nDetailed issue context.\n```\n")
 	assert.Contains(t, out, "Comments:\n")
-	assert.Regexp(t, regexp.MustCompile(`(?m)^- uid=[0-9A-HJKMNP-TV-Z]{26} author=tester handle=c:[0-9a-hjkmnp-tv-z]{6,26} issue_uid=[0-9A-HJKMNP-TV-Z]{26} issue_short_id=[0-9a-z]{4,26} creation="attribution=legacy source=tester" created_at=[^ \n]+$`), out)
+	assert.Regexp(t, regexp.MustCompile(`(?m)^- uid=[0-9A-HJKMNP-TV-Z]{26} author=tester handle=c:[0-9a-hjkmnp-tv-z]{6,26} issue_uid=[0-9A-HJKMNP-TV-Z]{26} issue_short_id=[0-9a-z]{4,26} creation="attribution=legacy source=tester" created_at=[^ \n]+ author_filter=tester$`), out)
 	assert.Contains(t, out, "Detailed comment record.")
 }
 
@@ -178,7 +177,7 @@ func TestNext_JSONFullUsesShowEnvelope(t *testing.T) {
 func TestNext_AllFullResolvesQualifiedProject(t *testing.T) {
 	env, _, pid := setupCLIWorkspace(t)
 	peer := createIssue(t, env, pid, "local peer")
-	project, err := env.DB.CreateProject(context.Background(), "example-project")
+	project, err := env.DB.CreateProject(t.Context(), "example-project")
 	require.NoError(t, err)
 	target := createNextTestIssue(t, env, project.ID, "global full candidate", new(int64(0)))
 	postJSONOK(t, env.URL+"/api/v1/projects/"+itoa(project.ID)+"/issues/"+target+"/links",

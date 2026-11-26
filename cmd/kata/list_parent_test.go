@@ -1,7 +1,6 @@
 package main
 
 import (
-	"context"
 	"encoding/json"
 	"testing"
 
@@ -12,14 +11,14 @@ import (
 
 func TestList_Parent(t *testing.T) {
 	env, dir, projectID := setupCLIWorkspace(t)
-	ctx := context.Background()
+	ctx := t.Context()
 	parent := createIssue(t, env, projectID, "parent issue")
 	openChild := createIssue(t, env, projectID, "open child")
 	closedChild := createIssue(t, env, projectID, "closed child")
 	createIssue(t, env, projectID, "unrelated issue")
 	createLinkViaHTTP(t, env, projectID, openChild, "parent", parent)
 	createLinkViaHTTP(t, env, projectID, closedChild, "parent", parent)
-	require.NoError(t, closeIssueHTTP(env, projectID, closedChild))
+	require.NoError(t, closeIssueHTTP(ctx, env, projectID, closedChild))
 
 	parentIssue := fetchIssueViaHTTP(t, env, projectID, parent).Issue
 	other, err := env.DB.CreateProject(ctx, "other-project")

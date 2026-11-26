@@ -22,12 +22,15 @@ import (
 	"go.kenn.io/kata/internal/api"
 	"go.kenn.io/kata/internal/config"
 	"go.kenn.io/kata/internal/db"
+	"go.kenn.io/kata/internal/docbank"
 	"go.kenn.io/kata/internal/embedding"
 	"go.kenn.io/kata/internal/federationsigning"
 	"go.kenn.io/kata/internal/githubsync"
 	"go.kenn.io/kata/internal/hooks"
 	"go.kenn.io/kata/internal/issuesync"
 	"go.kenn.io/kata/internal/linearsync"
+	"go.kenn.io/kata/internal/mcpevents"
+	"go.kenn.io/kata/internal/mcpicon"
 	"go.kenn.io/kata/internal/notionsync"
 	"go.kenn.io/kata/internal/planesync"
 	"go.kenn.io/kata/internal/rootbridge"
@@ -35,7 +38,6 @@ import (
 	"go.kenn.io/kata/internal/todoistsync"
 	"go.kenn.io/kata/internal/twentysync"
 	"go.kenn.io/kata/internal/vector"
-	"golang.org/x/net/netutil"
 )
 
 // ServerConfig wires the daemon's runtime dependencies. DB and StartedAt are
@@ -44,6 +46,7 @@ import (
 // through). Hooks is optional and defaults to hooks.NewNoop() when nil so
 // mutation handlers can fan out events unconditionally.
 type ServerConfig struct {
+	EmbeddingProjectAllowed   func(context.Context, string) (bool, error)
 	FederationSigning         *federationsigning.Verifier
 	FederationSigningRequired bool
 	DB                        db.Storage
@@ -63,7 +66,25 @@ type ServerConfig struct {
 	StartedAt       time.Time
 	Endpoint        *kitdaemon.Endpoint
 	Broadcaster     *EventBroadcaster
-	FederationWake  func()
+	// MCPEvents serves the /api/v1/mcp-events routes. Nil means Events is not
+	// running in this process; MCPEventsDisabledReason then says why, and the
+	// routes report it. Ordinary daemon operation is unaffected either way.
+	MCPEvents *mcpevents.Service
+	// MCPEventsDisabledReason is the status reason when MCPEvents is nil.
+	// Empty reports mcpevents.ReasonNotConfigured.
+	MCPEventsDisabledReason string
+	FederationWake          func()
+	// FederationPushPending drains existing direct push replication under caller-held coordination.
+	FederationPushPending func(context.Context, db.FederationBinding, config.FederationCredential) error
+	// FederationHubClient builds the bearer-pinned hub client for a stored
+	// credential. It is injected so the daemon does not import the client package.
+	FederationHubClient func(context.Context, config.FederationCredential) (*http.Client, error)
+	// FederationPullOnce performs one synchronous pull-only turn for the
+	// supplied binding and credential. It is used when a forwarded claim
+	// discovers that the issue has moved into another joined hub project.
+	FederationPullOnce func(context.Context, db.FederationBinding, config.FederationCredential) error
+	// FederationSyncOnce exchanges pending project events before an origin write.
+	FederationSyncOnce func(context.Context, db.FederationBinding, config.FederationCredential) error
 	// EmbeddingWake notifies the existing local worker after artifact commit.
 	EmbeddingWake                 func()
 	FederationCredentials         config.FederationCredentialStore
@@ -119,6 +140,8 @@ type ServerConfig struct {
 	// WebHandler serves optional public browser assets. Non-API paths bypass
 	// the bearer check. Nil keeps the server API-only without bundled assets.
 	WebHandler http.Handler
+	// MCPHandler owns its bearer authentication; the daemon token doesn't apply.
+	MCPHandler http.Handler
 
 	// WebSessions owns browser cookie+header session state. Nil keeps
 	// the browser-only routes and middleware disabled for embedded/API-only use.
@@ -131,7 +154,9 @@ type ServerConfig struct {
 	// WebDaemons is the client daemon catalog exposed to the first-class web
 	// UI. Credentials remain server-side and are used only by the selected-
 	// daemon proxy. ActiveWebDaemon selects the initial catalog entry.
-	WebDaemons      []config.CatalogDaemonConfig
+	WebDaemons []config.CatalogDaemonConfig
+	// WebSyncHubs names mapped hubs without a browsing token.
+	WebSyncHubs     []string
 	ActiveWebDaemon string
 
 	// InsecureReadonly permits unauthenticated GETs on non-loopback TCP
@@ -144,22 +169,34 @@ type ServerConfig struct {
 	// per-test logger so output is observable and isolated.
 	Logger *slog.Logger
 
+	// federationPollWaits is owned by the server NewServer builds; it bounds
+	// and wakes held federation event polls.
+	federationPollWaits *federationPollWaits
+
 	// Embedder is the semantic-search embedding client. Nil means semantic
 	// search is disabled and the search handler falls back to lexical-only.
-	Embedder *embedding.Client
+	Embedder      *embedding.Client
+	Docbank       *docbank.Client
+	DocbankFolder string
 
 	// VectorIndex is the semantic-search sidecar index. Nil means semantic and
 	// hybrid search are unavailable, exactly like a nil Embedder.
-	VectorIndex *vector.Index
+	VectorIndex                *vector.Index
+	EmbeddingUnavailableReason string
 
 	// ReconcilerHealth snapshots the embedding reconciler's operator-visible
 	// state for /health. Nil means semantic search is disabled, in which case
 	// the health response omits the embeddings block entirely.
 	ReconcilerHealth func() ReconcilerHealth
+	LocalEmbeddings  LocalEmbeddings
 
 	// FederationConfigHealth snapshots declarative federation convergence for
 	// /health. Nil means no mappings are configured, so the block is omitted.
 	FederationConfigHealth func() api.FederationConfigHealth
+
+	// FederationSyncRetry reports a spoke binding's automatic retry schedule
+	// for federation status. Nil means this server has no federation runner.
+	FederationSyncRetry func(projectID int64) (api.FederationSyncRetry, bool)
 
 	// HostAccess enables in-process authentication and authorization supplied
 	// by a mounting application. It is nil for the standalone daemon.
@@ -172,7 +209,8 @@ type ServerConfig struct {
 
 	// HostFederationAccess optionally adds host-owned authorization after Kata
 	// authenticates a project-scoped federation enrollment.
-	HostFederationAccess HostFederationAccessController
+	HostFederationAccess         HostFederationAccessController
+	AuthorizeFederationReference func(context.Context, db.Transaction, HostFederationAccessRequest, HostFederationAccessRequest) error
 
 	// IdleAdmission admits ordinary HTTP requests as foreground daemon work.
 	// Nil disables idle lifecycle handling.
@@ -252,14 +290,16 @@ func NewDefaultGitHubSyncRunner(cfg GitHubSyncRunnerConfig) GitHubSyncRunner {
 
 // Server bundles the http handler and lifecycle.
 type Server struct {
-	federationIngestAdmission  chan struct{}
-	federationControlAdmission chan struct{}
-	cfg                        ServerConfig
-	baseHandler                http.Handler
-	handler                    http.Handler
-	api                        huma.API
-	authPolicy                 authPolicy
-	noProjectDataRoutes        noProjectDataRouteMatcher
+	federationIngestAdmission   chan struct{}
+	federationTransferAdmission chan struct{}
+	federationReadAdmission     chan struct{}
+	stopFederationPollBridge    func()
+	cfg                         ServerConfig
+	baseHandler                 http.Handler
+	handler                     http.Handler
+	api                         huma.API
+	authPolicy                  authPolicy
+	noProjectDataRoutes         noProjectDataRouteMatcher
 
 	shutdownTimeout time.Duration
 }
@@ -348,7 +388,7 @@ func NewServer(cfg ServerConfig) *Server {
 	}
 	humaConfig.OpenAPIPath = "" // Plan 1: no /openapi.json served at runtime; see `kata openapi` + OpenAPIDocument
 	humaConfig.DocsPath = ""
-	humaConfig.Transformers = append(humaConfig.Transformers, api.TransformHumaError)
+	humaConfig.Transformers = append(humaConfig.Transformers, api.TransformHumaError, scopedNotificationTransformer(cfg.DB))
 	// Drop DefaultConfig's SchemaLinkTransformer: it rebuilds response structs
 	// via reflection (adding a $schema field), which silently bypasses any
 	// MarshalJSON. Our APIError relies on MarshalJSON to emit the wire-spec
@@ -361,18 +401,25 @@ func NewServer(cfg ServerConfig) *Server {
 	withRootAttribution(humaAPI, cfg.RootSigning)
 	withExternalRootAdministration(humaAPI, cfg.Auth.AllowIdentityConnectorAdministration)
 
+	cfg.federationPollWaits = newFederationPollWaits(federationPollCPUs())
 	s := &Server{
 		cfg: cfg, api: humaAPI,
-		federationIngestAdmission:  make(chan struct{}, 2),
-		federationControlAdmission: make(chan struct{}, 16),
+		federationIngestAdmission:   make(chan struct{}, 2),
+		federationTransferAdmission: make(chan struct{}, 2),
+		federationReadAdmission:     make(chan struct{}, 16),
 	}
 	registerRoutes(humaAPI, mux, cfg)
+	s.stopFederationPollBridge = startFederationPollBridge(cfg)
 	if cfg.WebSessions != nil {
 		registerUISessionHandlers(mux, cfg.WebSessions)
 	}
 	registerWebDaemonHandlers(mux, cfg)
 	registerOpenAPIYAML(mux, cfg.HostAccess)
 	registerPprofHandlers(mux)
+	if cfg.MCPHandler != nil {
+		mcpicon.RegisterRoutes(mux)
+		mux.Handle(mcpPath, cfg.MCPHandler)
+	}
 	if cfg.WebHandler != nil {
 		mux.Handle("/", cfg.WebHandler)
 	}
@@ -442,6 +489,7 @@ func (s *Server) HandlerFor(policy ListenerPolicy) (http.Handler, error) {
 		}
 		base = requireBrowserSession(s.cfg.WebSessions, policy, base)
 	}
+	policy.MCP = s.cfg.MCPHandler != nil
 	handler, err := ApplyListenerPolicy(base, policy)
 	if err != nil {
 		return nil, err
@@ -455,6 +503,9 @@ func (s *Server) API() huma.API { return s.api }
 // Close releases signing replay ownership. Call it after HTTP handlers drain;
 // the database remains owned by the caller.
 func (s *Server) Close() error {
+	if s.stopFederationPollBridge != nil {
+		s.stopFederationPollBridge()
+	}
 	if s.cfg.FederationSigning != nil {
 		return s.cfg.FederationSigning.Close()
 	}
@@ -528,7 +579,6 @@ func (s *Server) serve(
 		httpSrv.ReadTimeout = 60 * time.Second
 		httpSrv.WriteTimeout = 60 * time.Second
 		httpSrv.IdleTimeout = 10 * time.Second
-		l = netutil.LimitListener(l, 16)
 	}
 	shutdownDone := make(chan error, 1)
 	go func() {
@@ -662,22 +712,22 @@ func (s *Server) ServeListenersWithLifecycle(
 // Origin so this is transparent for our own clients. Errors are emitted as
 // JSON envelopes matching api.ErrorEnvelope so the wire contract holds for
 // every non-2xx response, not just handler-returned ones.
-func withCSRFGuards(next http.Handler) http.Handler {
+func withCSRFGuards(next http.Handler, mcpMounted bool) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if origin := r.Header.Get("Origin"); origin != "" {
 			api.WriteEnvelope(w, http.StatusForbidden, "origin_forbidden",
 				"Origin header forbidden")
 			return
 		}
-		requireJSONMutation(next).ServeHTTP(w, r)
+		requireJSONMutation(next, mcpMounted).ServeHTTP(w, r)
 	})
 }
 
-func requireJSONMutation(next http.Handler) http.Handler {
+func requireJSONMutation(next http.Handler, mcpMounted bool) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if isMutation(r.Method) && r.ContentLength != 0 {
+		if (!mcpMounted || r.URL.Path != mcpPath) && isMutation(r.Method) && r.ContentLength != 0 {
 			ct := r.Header.Get("Content-Type")
-			if !strings.HasPrefix(ct, "application/json") {
+			if !strings.HasPrefix(ct, "application/json") && !isAttachmentUpload(r) {
 				api.WriteEnvelope(w, http.StatusUnsupportedMediaType, "unsupported_media_type",
 					"Content-Type must be application/json")
 				return
@@ -704,6 +754,7 @@ func isMutation(method string) bool {
 // contract around the Huma streaming route.
 func registerRoutes(humaAPI huma.API, mux *http.ServeMux, cfg ServerConfig) {
 	registerHealth(humaAPI, cfg)
+	registerLocalEmbeddingsHandlers(humaAPI, cfg)
 	registerDoctorHandlers(humaAPI, cfg)
 	registerInstanceHandlers(humaAPI, cfg)
 	registerTokenHandlers(humaAPI, cfg)
@@ -722,8 +773,10 @@ func registerRoutes(humaAPI huma.API, mux *http.ServeMux, cfg ServerConfig) {
 	registerDestructive(humaAPI, cfg)
 	registerRecurrences(humaAPI, cfg)
 	registerMetadata(humaAPI, cfg)
+	registerAttachmentHandlers(humaAPI, cfg)
 	registerMove(humaAPI, cfg)
 	registerEventsHandlers(humaAPI, mux, cfg)
+	registerMCPEventsHandlers(humaAPI, cfg)
 	registerFederationHandlers(humaAPI, cfg)
 	registerIssueSyncHandlers(humaAPI, cfg)
 	registerExternalRootHandlers(humaAPI, cfg)
@@ -766,7 +819,7 @@ func registerLinks(humaAPI huma.API, cfg ServerConfig) {
 	registerLinksHandlers(humaAPI, cfg)
 }
 
-// registerLabels registers POST/DELETE /labels and GET /labels (counts) routes.
+// registerLabels registers POST/PATCH/DELETE /labels and GET /labels (counts) routes.
 func registerLabels(humaAPI huma.API, cfg ServerConfig) {
 	registerLabelsHandlers(humaAPI, cfg)
 }
@@ -806,6 +859,7 @@ func registerRecurrences(humaAPI huma.API, cfg ServerConfig) {
 // registerMetadata registers metadata patch routes.
 func registerMetadata(humaAPI huma.API, cfg ServerConfig) {
 	registerMetadataHandlers(humaAPI, cfg)
+	registerNotificationHandlers(humaAPI, cfg)
 }
 
 // registerMove registers the cross-project issue move action route.

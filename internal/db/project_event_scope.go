@@ -34,6 +34,7 @@ func EventRequiresProjectScopeReset(
 	event Event,
 	issueByUID func(string) (Issue, error),
 	issueByRef func(string, string) (Issue, error),
+	commentIssueByUID func(string) (Issue, error),
 ) (bool, error) {
 	if federationEventStream(ctx) {
 		return false, nil
@@ -60,18 +61,59 @@ func EventRequiresProjectScopeReset(
 		_, visible := allowed[issue.ProjectUID]
 		return !visible, nil
 	}
+	refIsPrivate := func(ref string) (bool, error) {
+		if ref == "" || issueByRef == nil {
+			return true, nil
+		}
+		issue, err := issueByRef(event.ProjectUID, ref)
+		if errors.Is(err, ErrNotFound) {
+			return true, nil
+		}
+		if err != nil {
+			return false, err
+		}
+		_, visible := allowed[issue.ProjectUID]
+		return !visible, nil
+	}
+	commentIsPrivate := func(uid, kind string) (bool, error) {
+		if len(uid) != 26 || !ValidCommentReplyKind(kind) || commentIssueByUID == nil {
+			return true, nil
+		}
+		issue, err := commentIssueByUID(uid)
+		if errors.Is(err, ErrNotFound) {
+			return true, nil
+		}
+		if err != nil {
+			return false, err
+		}
+		if _, visible := allowed[issue.ProjectUID]; !visible {
+			return true, nil
+		}
+		RecordExposedIssue(ctx, issue.ID)
+		return false, nil
+	}
+	projectIsPrivate := func(uid string) (bool, error) { _, visible := allowed[uid]; return !visible, nil }
+	return walkEventProjectReferences(event, issueIsPrivate, issueIsPrivate, refIsPrivate, commentIsPrivate, projectIsPrivate)
+}
+
+// walkEventProjectReferences visits structured references without selecting a visibility policy.
+func walkEventProjectReferences(event Event, issueIsPrivate, linkIsPrivate func(string) (bool, error), refIsPrivate func(string) (bool, error), commentIsPrivate func(string, string) (bool, error), projectIsPrivate func(string) (bool, error)) (bool, error) {
 	for _, relatedUID := range []*string{event.RelatedIssueUID} {
 		if relatedUID == nil {
 			continue
 		}
-		private, err := issueIsPrivate(*relatedUID)
+		check := issueIsPrivate
+		if event.Type == "issue.linked" || event.Type == "issue.unlinked" {
+			check = linkIsPrivate
+		}
+		private, err := check(*relatedUID)
 		if err != nil || private {
 			return private, err
 		}
 	}
 	checkUIDs := func(uids []string) (bool, error) {
 		for _, uid := range uids {
-			private, err := issueIsPrivate(uid)
+			private, err := linkIsPrivate(uid)
 			if err != nil || private {
 				return private, err
 			}
@@ -80,44 +122,14 @@ func EventRequiresProjectScopeReset(
 	}
 	checkRefs := func(refs []string) (bool, error) {
 		for _, ref := range refs {
-			if ref == "" || issueByRef == nil {
-				return true, nil
-			}
-			issue, err := issueByRef(event.ProjectUID, ref)
-			if errors.Is(err, ErrNotFound) {
-				return true, nil
-			}
-			if err != nil {
-				return false, err
-			}
-			if _, visible := allowed[issue.ProjectUID]; !visible {
-				return true, nil
+			private, err := refIsPrivate(ref)
+			if err != nil || private {
+				return private, err
 			}
 		}
 		return false, nil
 	}
-
-	switch event.Type {
-	case "issue.moved":
-		var payload map[string]jsontext.Value
-		if err := json.Unmarshal([]byte(event.Payload), &payload); err != nil {
-			return true, nil
-		}
-		for _, key := range []string{"from_project_uid", "to_project_uid"} {
-			uid, ok := StringValue(payload[key])
-			if !ok || uid == "" {
-				return true, nil
-			}
-			if _, visible := allowed[uid]; !visible {
-				return true, nil
-			}
-		}
-		return false, nil
-	case "issue.created", "issue.snapshot":
-		var payload map[string]jsontext.Value
-		if err := json.Unmarshal([]byte(event.Payload), &payload); err != nil {
-			return true, nil
-		}
+	checkSnapshotLinks := func(payload map[string]jsontext.Value) (bool, error) {
 		rawLinks, found := payload["links"]
 		if !found {
 			return false, nil
@@ -135,6 +147,77 @@ func EventRequiresProjectScopeReset(
 			uids = append(uids, uid)
 		}
 		return checkUIDs(uids)
+	}
+	checkSnapshotReferences := func(payload map[string]jsontext.Value) (bool, error) {
+		reset, err := checkSnapshotLinks(payload)
+		if err != nil {
+			return false, err
+		}
+		raw, found := payload["comments"]
+		if !found {
+			return reset, nil
+		}
+		var comments *[]struct {
+			ReplyToUID string `json:"reply_to_uid"`
+			ReplyKind  string `json:"reply_kind"`
+		}
+		if err := json.Unmarshal(raw, &comments); err != nil || comments == nil {
+			return true, nil
+		}
+		for _, comment := range *comments {
+			if comment.ReplyToUID == "" && comment.ReplyKind == "" {
+				continue
+			}
+			private, err := commentIsPrivate(comment.ReplyToUID, comment.ReplyKind)
+			if err != nil || private {
+				return private, err
+			}
+		}
+		return reset, nil
+	}
+
+	switch event.Type {
+	case "issue.linked", "issue.unlinked":
+		var payload map[string]jsontext.Value
+		if err := json.Unmarshal([]byte(event.Payload), &payload); err != nil {
+			return true, nil
+		}
+		var uids []string
+		for _, key := range []string{"from_uid", "to_uid", "from_issue_uid", "to_issue_uid", "link_from_uid", "link_to_uid"} {
+			if uid, ok := StringValue(payload[key]); ok && uid != "" {
+				uids = append(uids, uid)
+			}
+		}
+		return checkUIDs(uids)
+	case "issue.moved":
+		var payload map[string]jsontext.Value
+		if err := json.Unmarshal([]byte(event.Payload), &payload); err != nil {
+			return true, nil
+		}
+		for _, key := range []string{"from_project_uid", "to_project_uid"} {
+			uid, ok := StringValue(payload[key])
+			if !ok || uid == "" {
+				return true, nil
+			}
+			private, err := projectIsPrivate(uid)
+			if err != nil || private {
+				return private, err
+			}
+		}
+		if snapshot, found := payload["snapshot"]; found {
+			var snapshotPayload map[string]jsontext.Value
+			if err := json.Unmarshal(snapshot, &snapshotPayload); err != nil {
+				return true, nil
+			}
+			return checkSnapshotReferences(snapshotPayload)
+		}
+		return false, nil
+	case "issue.created", "issue.snapshot", RepeatedImportEventType:
+		var payload map[string]jsontext.Value
+		if err := json.Unmarshal([]byte(event.Payload), &payload); err != nil {
+			return true, nil
+		}
+		return checkSnapshotReferences(payload)
 	case "issue.closed":
 		var payload struct {
 			ParentUID     *string    `json:"parent_uid"`
@@ -144,9 +227,10 @@ func EventRequiresProjectScopeReset(
 		if err := json.Unmarshal([]byte(event.Payload), &payload); err != nil {
 			return true, nil
 		}
+		reset := false
 		if payload.ParentUID == nil || *payload.ParentUID == "" {
 			if payload.ParentShortID != nil && *payload.ParentShortID != "" {
-				return true, nil
+				reset = true
 			}
 		} else {
 			private, err := issueIsPrivate(*payload.ParentUID)
@@ -160,7 +244,8 @@ func EventRequiresProjectScopeReset(
 				refs = append(refs, evidence.IssueRef)
 			}
 		}
-		return checkRefs(refs)
+		private, err := checkRefs(refs)
+		return reset || private, err
 	case "issue.links_changed":
 		var payload map[string]jsontext.Value
 		if err := json.Unmarshal([]byte(event.Payload), &payload); err != nil {

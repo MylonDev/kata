@@ -14,6 +14,7 @@ import (
 	"go.kenn.io/kata/internal/httpurl"
 
 	"github.com/BurntSushi/toml"
+	"go.kenn.io/kit/embedconfig"
 )
 
 // DaemonConfig is the parsed contents of <KATA_HOME>/config.toml. The
@@ -37,6 +38,8 @@ type DaemonConfig struct {
 	// AutostartIdleTimeout stops implicitly auto-started local daemons after
 	// foreground inactivity. Empty or zero disables idle shutdown.
 	AutostartIdleTimeout string `toml:"autostart_idle_timeout"`
+	// Autostart permits implicit client starts; absent means enabled.
+	Autostart *bool `toml:"autostart"`
 	// ActiveDaemon names the daemon catalog entry selected by default.
 	// Empty preserves the legacy implicit endpoint resolution.
 	ActiveDaemon string `toml:"active_daemon"`
@@ -54,15 +57,20 @@ type DaemonConfig struct {
 	Close CloseConfig `toml:"close"`
 	// Auth carries the daemon's bearer-auth token, if any.
 	Auth AuthConfig `toml:"auth"`
+	// MCP configures the optional daemon-mounted MCP listener.
+	MCP MCPConfig `toml:"mcp"`
 	// Web carries browser-listener and externally published origin settings.
 	Web    WebConfig    `toml:"web"`
 	Backup BackupConfig `toml:"backup"`
+	// MCPEvents enables daemon-owned MCP Events delivery.
+	MCPEvents MCPEventsConfig `toml:"mcp_events"`
 	// Storage carries DB selection plus backend-specific startup policy; see
 	// config.KataDSN for DSN precedence (env > file > default).
 	Storage StorageConfig `toml:"storage"`
 	// Search carries opt-in semantic-search settings. An empty
 	// [search.embeddings] section leaves kata on lexical-only FTS.
-	Search SearchConfig `toml:"search"`
+	Search  SearchConfig  `toml:"search"`
+	Docbank DocbankConfig `toml:"docbank"`
 	// GitHubSync carries daemon-owned GitHub API credential settings for
 	// background synchronization.
 	GitHubSync   GitHubSyncConfig   `toml:"github_sync"`
@@ -74,6 +82,35 @@ type DaemonConfig struct {
 	TickTickSync TickTickSyncConfig `toml:"ticktick_sync"`
 	// Connectors declares operator-controlled external root connector processes.
 	Connectors []ConnectorConfig `toml:"connector"`
+}
+
+// MCPConfig configures the daemon's /mcp endpoint. Secrets resolve at startup.
+type MCPConfig struct {
+	Enabled         bool     `toml:"enabled"`
+	Actor           string   `toml:"actor"`
+	Projects        []string `toml:"projects"`
+	AllProjects     bool     `toml:"all_projects"` // required when Projects is empty
+	StartupSections []string `toml:"startup_sections"`
+	TokenFile       string   `toml:"token_file"`
+	TokenEnv        string   `toml:"token_env"`
+}
+
+// AutostartEnabled reports whether clients may start this home's daemon.
+func (c DaemonConfig) AutostartEnabled() bool {
+	return c.Autostart == nil || *c.Autostart
+}
+
+// ReadAutostartEnabled reads only the home startup policy, without resolving
+// daemon credentials or applying the caller's deployment environment.
+func ReadAutostartEnabled() (bool, string, error) {
+	var file struct {
+		Autostart *bool `toml:"autostart"`
+	}
+	path, err := decodeConfigSection("autostart", &file)
+	if err != nil {
+		return false, path, err
+	}
+	return (DaemonConfig{Autostart: file.Autostart}).AutostartEnabled(), path, nil
 }
 
 // MinAutostartIdleTimeout leaves enough time for detached startup discovery
@@ -110,11 +147,13 @@ type SearchConfig struct {
 	Embeddings EmbeddingsConfig `toml:"embeddings"`
 }
 
-// EmbeddingsConfig is the [search.embeddings] block. It is opt-in: when BaseURL
-// and Model are both empty kata stays on lexical-only search. BaseURL and Model
-// must be set together (a partial config is rejected at load). Credentials use
-// inline > file > environment precedence.
+// EmbeddingsConfig opts into semantic search with Local or a BaseURL and Model.
+// Credentials use inline > file > environment precedence.
 type EmbeddingsConfig struct {
+	// API selects the embedding protocol. Empty selects OpenAI-compatible.
+	API embedconfig.API `toml:"api"`
+	// Local uses the shared built-in Nomic embeddings server.
+	Local bool `toml:"local"`
 	// BaseURL is the OpenAI-compatible endpoint base, e.g.
 	// "http://localhost:11434/v1". The client appends "/embeddings".
 	BaseURL string `toml:"base_url"`
@@ -156,11 +195,20 @@ type EmbeddingsConfig struct {
 	TrustPrivateNetwork bool `toml:"trust_private_network"`
 }
 
-// Enabled reports whether semantic search is configured. Both base_url and
-// model are required; validateEmbeddings rejects a partial config so Enabled
-// never sees a half-set section.
+// Enabled reports whether semantic search uses a local or configured server.
 func (e EmbeddingsConfig) Enabled() bool {
-	return strings.TrimSpace(e.BaseURL) != "" && strings.TrimSpace(e.Model) != ""
+	return e.Local || strings.TrimSpace(e.BaseURL) != "" && strings.TrimSpace(e.Model) != ""
+}
+
+// UsesLocal reports whether the built-in server is selected without a configured endpoint.
+func (e EmbeddingsConfig) UsesLocal() bool {
+	return e.Local && strings.TrimSpace(e.BaseURL) == ""
+}
+
+// LocalRecipeCompatible reports whether the built-in server supports this model and width.
+func (e EmbeddingsConfig) LocalRecipeCompatible() bool {
+	return (e.Model == "nomic-embed-text" || e.Model == "nomic-embed-text:latest" || e.Model == "nomic-embed-text:v1.5") &&
+		(e.Dims == 0 || e.Dims == 768 || e.Dims > 0 && e.Dims < 768 && e.RequestDimensions)
 }
 
 // StorageConfig is the [storage] block of <KATA_HOME>/config.toml. An empty
@@ -168,6 +216,7 @@ func (e EmbeddingsConfig) Enabled() bool {
 // default <KATA_HOME>/kata.db wins. See config.KataDSN.
 type StorageConfig struct {
 	DSN      string                `toml:"dsn"`
+	SQLite   SQLiteStorageConfig   `toml:"sqlite"`
 	Postgres PostgresStorageConfig `toml:"postgres"`
 }
 
@@ -301,8 +350,10 @@ type CatalogDaemonConfig struct {
 	// Home and InstanceUID bind a local entry to an existing spoke database.
 	Home        string `toml:"home"`
 	InstanceUID string `toml:"instance_uid"`
-	// Token is the inline bearer token, mutually exclusive with TokenEnv.
+	// Token is the inline bearer token; it wins over TokenFile and TokenEnv.
 	Token string `toml:"token"`
+	// TokenFile names an owner-only credential file.
+	TokenFile string `toml:"token_file"`
 	// TokenEnv names an environment variable holding the bearer token, so
 	// the secret stays out of the config file. Resolved by clients only when
 	// they select this daemon target.
@@ -312,8 +363,8 @@ type CatalogDaemonConfig struct {
 
 // CloseConfig is the [close] block of <KATA_HOME>/config.toml.
 type CloseConfig struct {
-	Throttle   CloseThrottleConfig   `toml:"throttle"`
-	Transcript CloseTranscriptConfig `toml:"transcript"`
+	Throttle   CloseThrottleConfig `toml:"throttle"`
+	Transcript closeTranscriptFile `toml:"transcript"`
 }
 
 const defaultCloseThrottleWindow = 60 * time.Second
@@ -356,6 +407,16 @@ func (c CloseThrottleConfig) ThrottleWindow() (time.Duration, error) {
 	return d, nil
 }
 
+// SafeDiagnosticError marks a configuration error whose text contains no
+// credentials, file contents, or parser output. It may name a validated
+// address or field and is suitable for display in diagnostic reports.
+type SafeDiagnosticError struct {
+	err error
+}
+
+func (e *SafeDiagnosticError) Error() string { return e.err.Error() }
+func (e *SafeDiagnosticError) Unwrap() error { return e.err }
+
 // ReadDaemonConfig parses <KATA_HOME>/config.toml. Returns a zero-value
 // DaemonConfig and nil error when the file is absent — daemon startup
 // should not fail just because the file isn't there. Other I/O or parse
@@ -365,13 +426,13 @@ func ReadDaemonConfig() (*DaemonConfig, error) {
 	if err != nil {
 		return nil, err
 	}
-	return readDaemonConfig(path, true)
+	return readDaemonConfig(path, true, false)
 }
 
 // ReadDaemonConfigForHome reads a selected home's configuration without
 // applying the calling client's daemon environment overrides.
 func ReadDaemonConfigForHome(home string) (*DaemonConfig, error) {
-	return readDaemonConfig(filepath.Join(home, "config.toml"), false)
+	return readDaemonConfig(filepath.Join(home, "config.toml"), false, false)
 }
 
 // ReadDaemonCatalogAndAuthPolicy reads the selected daemon, catalog, and
@@ -421,7 +482,7 @@ func ReadDaemonCatalogAndAuthPolicy() (*DaemonConfig, error) {
 	return cfg, nil
 }
 
-func readDaemonConfig(path string, mergeEnv bool) (*DaemonConfig, error) {
+func readDaemonConfig(path string, mergeEnv, skipSupervisedAuth bool) (*DaemonConfig, error) {
 	var cfg DaemonConfig
 	data, err := os.ReadFile(path) // #nosec G304 -- path is derived from KATA_HOME, not user input
 	switch {
@@ -433,7 +494,7 @@ func readDaemonConfig(path string, mergeEnv bool) (*DaemonConfig, error) {
 		if u := meta.Undecoded(); len(u) > 0 {
 			keys := make([]string, 0, len(u))
 			for _, k := range u {
-				if !isDisplayConfigKey(k) {
+				if !isClientConfigKey(k) {
 					keys = append(keys, k.String())
 				}
 			}
@@ -470,17 +531,25 @@ func readDaemonConfig(path string, mergeEnv bool) (*DaemonConfig, error) {
 			return nil, err
 		}
 	}
-	if err := resolveAuthCredential(&cfg.Auth); err != nil {
-		return nil, err
+	if !skipSupervisedAuth || cfg.AutostartEnabled() {
+		if err := resolveAuthCredential(&cfg.Auth); err != nil {
+			return nil, err
+		}
 	}
 	if cfg.Sources["auth"] != "KATA_AUTH_TOKEN" {
 		cfg.Sources["auth"], _, _ = strings.Cut(cfg.Auth.Source, ":")
+	}
+	if _, err := cfg.Storage.SQLite.BusyTimeoutDuration(); err != nil {
+		return nil, err
 	}
 	if _, err := cfg.AutostartIdleTimeoutDuration(); err != nil {
 		return nil, err
 	}
 	cfg.Backup.Dir = strings.TrimSpace(cfg.Backup.Dir)
 	if _, _, err := cfg.Backup.Durations(); err != nil {
+		return nil, err
+	}
+	if _, err := cfg.MCPEvents.MaxTTLDuration(); err != nil {
 		return nil, err
 	}
 	if cfg.Timezone != "" {
@@ -497,7 +566,10 @@ func readDaemonConfig(path string, mergeEnv bool) (*DaemonConfig, error) {
 	if _, err := cfg.Close.Throttle.ThrottleWindow(); err != nil {
 		return nil, err
 	}
-	if err := validateEmbeddings(cfg.Search.Embeddings); err != nil {
+	if err := normalizeDocbank(&cfg.Docbank); err != nil {
+		return nil, err
+	}
+	if err := ValidateEmbeddings(cfg.Search.Embeddings); err != nil {
 		return nil, err
 	}
 	if err := validateGitHubSync(cfg.GitHubSync); err != nil {
@@ -541,8 +613,10 @@ func readDaemonConfig(path string, mergeEnv bool) (*DaemonConfig, error) {
 	if err := normalizeDaemonCatalog(&cfg); err != nil {
 		return nil, err
 	}
+	// SafeDiagnosticError shows these errors in kata doctor, so errors added to
+	// normalizeFederationSigning must not contain credentials, file contents, or parser output.
 	if err := normalizeFederationSigning(&cfg, filepath.Dir(path)); err != nil {
-		return nil, err
+		return nil, &SafeDiagnosticError{err: err}
 	}
 	if err := validateFederationConfig(&cfg); err != nil {
 		return nil, err
@@ -554,35 +628,11 @@ func readDaemonConfig(path string, mergeEnv bool) (*DaemonConfig, error) {
 // <KATA_HOME>/config.toml. It validates only the [display] section so
 // unrelated daemon and client settings do not affect renderer selection.
 func ReadDisplayConfig() (DisplayConfig, error) {
-	path, err := DaemonConfigPath()
-	if err != nil {
-		return DisplayConfig{}, err
-	}
-	data, err := os.ReadFile(path) // #nosec G304 -- path is derived from KATA_HOME, not user input
-	if errors.Is(err, os.ErrNotExist) {
-		return DisplayConfig{}, nil
-	}
-	if err != nil {
-		return DisplayConfig{}, fmt.Errorf("read %s: %w", path, err)
-	}
-
 	var file struct {
 		Display DisplayConfig `toml:"display"`
 	}
-	meta, err := toml.Decode(string(data), &file)
-	if err != nil {
-		return DisplayConfig{}, fmt.Errorf("parse %s: %w", path, err)
-	}
-	var unknown []string
-	for _, key := range meta.Undecoded() {
-		if isDisplayConfigKey(key) {
-			unknown = append(unknown, key.String())
-		}
-	}
-	if len(unknown) > 0 {
-		return DisplayConfig{}, fmt.Errorf(
-			"parse %s: unknown display key(s): %s", path, strings.Join(unknown, ", "),
-		)
+	if _, err := decodeConfigSection("display", &file); err != nil {
+		return DisplayConfig{}, err
 	}
 	if len(file.Display.MarkdownRenderer) > 0 && file.Display.MarkdownRenderer[0] == "" {
 		return DisplayConfig{}, fmt.Errorf("display.markdown_renderer executable must not be empty")
@@ -590,8 +640,102 @@ func ReadDisplayConfig() (DisplayConfig, error) {
 	return file.Display, nil
 }
 
-func isDisplayConfigKey(key toml.Key) bool {
-	return len(key) > 0 && key[0] == "display"
+// ReadTUIConfig reads only the client preferences in [tui].
+func ReadTUIConfig() (TUIConfig, error) {
+	var file struct {
+		TUI TUIConfig `toml:"tui"`
+	}
+	if _, err := decodeConfigSection("tui", &file); err != nil {
+		return TUIConfig{}, err
+	}
+	return file.TUI, nil
+}
+
+// ReadSearchConfig reads [search] with the daemon's embedding environment
+// overrides and validation. Unrelated sections remain opaque.
+func ReadSearchConfig() (SearchConfig, error) {
+	var file struct {
+		Search SearchConfig `toml:"search"`
+	}
+	if _, err := decodeConfigSection("search", &file); err != nil {
+		return SearchConfig{}, err
+	}
+	return resolveSearchConfig(file.Search)
+}
+
+// ParseSearchConfig applies the same environment overrides and validation as daemon startup.
+func ParseSearchConfig(data []byte) (SearchConfig, error) {
+	search, err := ParseSearchFile(data)
+	if err != nil {
+		return SearchConfig{}, err
+	}
+	return resolveSearchConfig(search)
+}
+
+// ParseSearchFile reads [search] as written, without environment overrides or validation.
+func ParseSearchFile(data []byte) (SearchConfig, error) {
+	var file struct {
+		Search SearchConfig `toml:"search"`
+	}
+	if err := decodeSectionData(data, "search", &file); err != nil {
+		return SearchConfig{}, err
+	}
+	cfg := DaemonConfig{Search: file.Search}
+	trimSearchEmbeddings(&cfg)
+	return cfg.Search, nil
+}
+
+func resolveSearchConfig(search SearchConfig) (SearchConfig, error) {
+	// Reuse the daemon's deployment overlay so search environment overrides stay consistent.
+	cfg := DaemonConfig{Search: search}
+	trimSearchEmbeddings(&cfg)
+	initializeDeploymentSources(&cfg)
+	if err := applyDeploymentEnv(&cfg); err != nil {
+		return SearchConfig{}, err
+	}
+	if err := ValidateEmbeddings(cfg.Search.Embeddings); err != nil {
+		return SearchConfig{}, err
+	}
+	return cfg.Search, nil
+}
+
+func decodeConfigSection(name string, dst any) (string, error) {
+	path, err := DaemonConfigPath()
+	if err != nil {
+		return path, err
+	}
+	data, err := os.ReadFile(path) // #nosec G304 -- path is derived from KATA_HOME, not user input
+	if errors.Is(err, os.ErrNotExist) {
+		return path, nil
+	}
+	if err != nil {
+		return path, fmt.Errorf("read %s: %w", path, err)
+	}
+	if err := decodeSectionData(data, name, dst); err != nil {
+		return path, fmt.Errorf("parse %s: %w", path, err)
+	}
+	return path, nil
+}
+
+func decodeSectionData(data []byte, name string, dst any) error {
+	meta, err := toml.Decode(string(data), dst)
+	if err != nil {
+		return err
+	}
+	var unknown []string
+	for _, key := range meta.Undecoded() {
+		if len(key) > 0 && key[0] == name {
+			unknown = append(unknown, key.String())
+		}
+	}
+	if len(unknown) > 0 {
+		return fmt.Errorf("unknown %s key(s): %s", name, strings.Join(unknown, ", "))
+	}
+	return nil
+}
+
+func isClientConfigKey(key toml.Key) bool {
+	return len(key) > 0 && (key[0] == "display" || key[0] == "create")
 }
 
 func normalizeWebConfig(cfg *WebConfig, trustPrivateNetwork bool) error {
@@ -687,7 +831,7 @@ func readAuthConfig(resolveCredential bool) (AuthConfig, error) {
 		if u := meta.Undecoded(); len(u) > 0 {
 			keys := make([]string, 0, len(u))
 			for _, k := range u {
-				if !isDisplayConfigKey(k) {
+				if !isClientConfigKey(k) {
 					keys = append(keys, k.String())
 				}
 			}
@@ -726,8 +870,12 @@ func clearAuthCredential(auth *AuthConfig) {
 
 func trimSearchEmbeddings(cfg *DaemonConfig) {
 	e := &cfg.Search.Embeddings
+	e.API = embedconfig.API(strings.TrimSpace(string(e.API)))
 	e.BaseURL = strings.TrimSpace(e.BaseURL)
 	e.Model = strings.TrimSpace(e.Model)
+	if e.UsesLocal() && e.Model == "" {
+		e.Model = "nomic-embed-text"
+	}
 	e.APIKey = strings.TrimSpace(e.APIKey)
 	e.APIKeyEnv = strings.TrimSpace(e.APIKeyEnv)
 	e.APIKeyFile = strings.TrimSpace(e.APIKeyFile)
@@ -740,6 +888,7 @@ func trimDaemonCatalog(cfg *DaemonConfig) {
 		cfg.Daemons[i].Name = strings.TrimSpace(cfg.Daemons[i].Name)
 		cfg.Daemons[i].URL = strings.TrimSpace(cfg.Daemons[i].URL)
 		cfg.Daemons[i].Token = strings.TrimSpace(cfg.Daemons[i].Token)
+		cfg.Daemons[i].TokenFile = strings.TrimSpace(cfg.Daemons[i].TokenFile)
 		cfg.Daemons[i].TokenEnv = strings.TrimSpace(cfg.Daemons[i].TokenEnv)
 	}
 }
@@ -797,9 +946,6 @@ func normalizeDaemonCatalog(cfg *DaemonConfig) error {
 		if d.Local == (d.URL != "") {
 			return fmt.Errorf("daemon %q: exactly one of local or url is required", d.Name)
 		}
-		if d.Token != "" && d.TokenEnv != "" {
-			return fmt.Errorf("daemon %q: token and token_env are mutually exclusive", d.Name)
-		}
 		if err := normalizeLocalProfileEntry(d); err != nil {
 			return err
 		}
@@ -828,15 +974,32 @@ func validateAuthProxy(p ProxyConfig) error {
 	return nil
 }
 
-// validateEmbeddings rejects partial or contradictory [search.embeddings]
+// ValidateEmbeddings rejects partial or contradictory [search.embeddings]
 // config. base_url and model must both be set or both omitted (a half-set
 // section is an operator mistake, not a usable default). Credential precedence
 // is documented; multiple credential sources are allowed.
 // The numeric knobs are sizes/durations, so negatives are invalid.
-func validateEmbeddings(e EmbeddingsConfig) error {
+func ValidateEmbeddings(e EmbeddingsConfig) error {
+	if e.API != "" && e.API != embedconfig.APIOpenAI && e.API != embedconfig.APIVertex {
+		return errors.New("search.embeddings: api must be openai or vertex")
+	}
+	if e.API == embedconfig.APIVertex && (e.Local || e.APIKey != "" || e.APIKeyFile != "" || e.APIKeyEnv != "") {
+		return errors.New("search.embeddings: vertex cannot use local or an API key")
+	}
+	if e.API == embedconfig.APIVertex && e.RequestDimensions {
+		return errors.New("search.embeddings: vertex cannot use request_dimensions")
+	}
 	hasBase := strings.TrimSpace(e.BaseURL) != ""
 	hasModel := strings.TrimSpace(e.Model) != ""
-	if hasBase != hasModel {
+	if e.API == embedconfig.APIVertex && (!hasBase || !hasModel) {
+		return errors.New("search.embeddings: vertex requires base_url and model")
+	}
+	if e.UsesLocal() {
+		// Kit embedserver/handler.go defines the built-in model aliases and widths.
+		if !e.LocalRecipeCompatible() {
+			return errors.New("search.embeddings: local requires a nomic-embed-text model and dims 768, or request_dimensions for a smaller width")
+		}
+	} else if hasBase != hasModel {
 		return errors.New(
 			"search.embeddings: base_url and model must both be set or both omitted")
 	}
@@ -898,6 +1061,7 @@ func applyDaemonConfigEnv(cfg *DaemonConfig, includeAuthCredentials bool) {
 		}
 	}
 	applyPostgresStorageEnv(&cfg.Storage.Postgres)
+	applySQLiteStorageEnv(&cfg.Storage.SQLite)
 }
 
 func applyPostgresStorageEnv(cfg *PostgresStorageConfig) {

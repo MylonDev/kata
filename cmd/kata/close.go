@@ -2,6 +2,7 @@ package main
 
 import (
 	"encoding/json/v2"
+	"errors"
 	"fmt"
 	"maps"
 	"strings"
@@ -28,10 +29,11 @@ func newCloseCmd() *cobra.Command {
 		sugarAuditNoChange bool
 		sugarDuplicateOf   string
 		sugarSupersededBy  string
-		sugarCommit        string
-		sugarPR            string
-		sugarTest          string
+		sugarCommit        []string
+		sugarPR            []string
+		sugarTest          []string
 		sugarReviewed      []string
+		sugarDocbank       []string
 	)
 	cmd := &cobra.Command{
 		Use:   "close <issue-ref>",
@@ -48,9 +50,10 @@ stricter burst/prose throttling via
 Each successful CLI close prints a reminder that the close is a completion
 claim and that the message and evidence should be specific to the issue.
 
-If you have not completed and tested this work, do not close it.
-Instead, label and comment:
-    kata label add <ref> needs-review --comment "<what remains>"
+If you have not completed and tested this work, or its PR is open and
+not merged, do not close it. Instead, leave it open, update work.attention
+and work.attention_msg with what remains, and add the needs-review label.
+Closing removes the needs-review label.
 
 The close message has a minimum length that depends on the reason:
     --done, --audit-no-change           at least 40 characters
@@ -112,14 +115,14 @@ The close message has a minimum length that depends on the reason:
 			}
 
 			// Resolve sugar -> evidence (appended to user-supplied --evidence values).
-			if sugarCommit != "" {
-				evidence = append(evidence, "commit:"+sugarCommit)
+			for _, sha := range sugarCommit {
+				evidence = append(evidence, "commit:"+sha)
 			}
-			if sugarPR != "" {
-				evidence = append(evidence, "pr:"+sugarPR)
+			for _, url := range sugarPR {
+				evidence = append(evidence, "pr:"+url)
 			}
-			if sugarTest != "" {
-				evidence = append(evidence, "test:"+sugarTest)
+			for _, command := range sugarTest {
+				evidence = append(evidence, "test:"+command)
 			}
 			for _, p := range sugarReviewed {
 				evidence = append(evidence, "reviewed-paths:"+p)
@@ -137,7 +140,12 @@ The close message has a minimum length that depends on the reason:
 			}
 			if dup := findDuplicateEvidence(parsed); dup != "" {
 				return &cliError{Kind: kindUsage, ExitCode: ExitUsage,
-					Message: fmt.Sprintf("flag conflict: duplicate evidence item %s (provided via both canonical and sugar)", dup)}
+					Message: fmt.Sprintf("flag conflict: duplicate evidence item %s (provided more than once via canonical and/or sugar)", dup)}
+			}
+
+			parsed, err = prepareCloseAttachments(cmd, args[0], reason, message, parsed, sugarDocbank, dryRun)
+			if err != nil {
+				return err
 			}
 
 			extra := map[string]any{
@@ -145,11 +153,6 @@ The close message has a minimum length that depends on the reason:
 				"message":  message,
 				"evidence": parsed,
 				"dry_run":  dryRun,
-			}
-			if len(parsed) > 0 {
-				if ref := closeTranscript(cmd); ref != nil {
-					extra["transcript"] = ref
-				}
 			}
 			// Route the dry-run banner to stderr only in human mode so
 			// machine-parseable output modes stay unprefixed.
@@ -181,7 +184,7 @@ The close message has a minimum length that depends on the reason:
 	cmd.Flags().StringArrayVar(&evidence, "evidence", nil,
 		"typed evidence, repeatable: commit:<sha>, pr:<url>, test:<cmd>, "+
 			"reviewed-paths:<path>, external:<account>, no-change-audit:<text>, "+
-			"duplicate-of:<N>, superseded-by:<N>")
+			"duplicate-of:<N>, superseded-by:<N>, attachment:<id-or-suffix>")
 	cmd.Flags().BoolVar(&dryRun, "dry", false,
 		"validate without mutating; reports the would-be close event")
 	cmd.Flags().StringVar(&idempotencyKey, "idempotency-key", "",
@@ -194,10 +197,11 @@ The close message has a minimum length that depends on the reason:
 	cmd.Flags().BoolVar(&sugarAuditNoChange, "audit-no-change", false, "sugar for --reason audit-no-change")
 	cmd.Flags().StringVar(&sugarDuplicateOf, "duplicate-of", "", "sugar for --reason duplicate --evidence duplicate-of:<ref>")
 	cmd.Flags().StringVar(&sugarSupersededBy, "superseded-by", "", "sugar for --reason superseded --evidence superseded-by:<ref>")
-	cmd.Flags().StringVar(&sugarCommit, "commit", "", "sugar for --evidence commit:<sha>")
-	cmd.Flags().StringVar(&sugarPR, "pr", "", "sugar for --evidence pr:<url>")
-	cmd.Flags().StringVar(&sugarTest, "test", "", "sugar for --evidence test:<command>")
+	cmd.Flags().StringArrayVar(&sugarCommit, "commit", nil, "sugar for --evidence commit:<sha>, repeatable")
+	cmd.Flags().StringArrayVar(&sugarPR, "pr", nil, "sugar for --evidence pr:<url>, repeatable")
+	cmd.Flags().StringArrayVar(&sugarTest, "test", nil, "sugar for --evidence test:<command>, repeatable")
 	cmd.Flags().StringArrayVar(&sugarReviewed, "reviewed", nil, "sugar for --evidence reviewed-paths:<path>, repeatable")
+	cmd.Flags().StringArrayVar(&sugarDocbank, "docbank", nil, "link a Docbank node id or absolute path as done evidence, repeatable")
 	addCommentFlag(cmd)
 	cmd.Flags().SetNormalizeFunc(normalizeCloseBodyFlag)
 	return cmd
@@ -217,6 +221,11 @@ func parseEvidenceFlags(raw []string) ([]api.Evidence, error) {
 		}
 		kind, value := api.EvidenceType(before), after
 		switch kind {
+		case api.EvidenceAttachment:
+			if strings.TrimSpace(value) == "" {
+				return nil, evidenceValueError("attachment requires an id or unique suffix")
+			}
+			out = append(out, api.Evidence{Type: kind, AttachmentID: value})
 		case api.EvidenceCommit:
 			out = append(out, api.Evidence{Type: kind, SHA: value})
 		case api.EvidencePR:
@@ -291,20 +300,32 @@ func runActionWithHeaders(
 	if err != nil {
 		return err
 	}
-	if action == "close" && body["transcript"] != nil {
-		if err := dropUnsupportedTranscript(ctx, cmd, client, baseURL, body); err != nil {
-			return err
-		}
-	}
 	apiClient, err := kataclient.NewWithHTTPClient(baseURL, client)
 	if err != nil {
 		return err
+	}
+	if action == "close" {
+		unconfigured := false
+		if evidence, ok := body["evidence"].([]api.Evidence); ok && len(evidence) > 0 {
+			ref, selection, noEntry := prepareCloseTranscript(ctx, cmd, baseURL, pid, issue, headers["Idempotency-Key"] != "")
+			unconfigured = noEntry
+			if ref != nil {
+				body["transcript"] = ref
+				if selection != nil {
+					body["transcript_selection"] = selection
+				}
+			}
+		}
+		if err := dropUnrecordedTranscript(ctx, cmd, client, baseURL, body, unconfigured, headers["Idempotency-Key"] != ""); err != nil {
+			return err
+		}
 	}
 	encoded, err := json.Marshal(body)
 	if err != nil {
 		return err
 	}
 	var bs []byte
+	var parentRef string
 	switch action {
 	case "close":
 		var payload generated.CloseIssueBody
@@ -332,6 +353,9 @@ func runActionWithHeaders(
 			return err
 		}
 		bs = response.Body
+		if response.JSON200 != nil && response.JSON200.ParentReady != nil {
+			parentRef = response.JSON200.ParentReady.QualifiedID
+		}
 	case "reopen":
 		var payload generated.ReopenIssueBody
 		if err := json.Unmarshal(encoded, &payload); err != nil {
@@ -350,6 +374,9 @@ func runActionWithHeaders(
 	default:
 		return fmt.Errorf("unknown issue action %q", action)
 	}
+	if extra["dry_run"] == true {
+		return printMutationWithApplied(cmd, bs, nil, issue.ProjectName)
+	}
 	commentKey := ""
 	if key := headers["Idempotency-Key"]; key != "" {
 		commentKey = "close-comment:" + key
@@ -366,12 +393,31 @@ func runActionWithHeaders(
 		commentProjectID = response.Body.Issue.ProjectID
 		commentIssueRef = response.Body.Issue.UID
 	}
-	if err := postFollowupCommentWithKey(
+	commentErr := postFollowupCommentWithKey(
 		ctx, client, baseURL, commentProjectID, commentIssueRef, actor, comment, handle, commentKey,
-	); err != nil {
-		return err
+	)
+	if commentErr != nil && parentRef == "" {
+		return commentErr
 	}
-	return printMutation(cmd, bs)
+	if parentRef != "" {
+		bs, err = reportHint(cmd, bs, parentReadyHint(parentRef))
+		if err != nil {
+			return errors.Join(commentErr, err)
+		}
+	}
+	if err := printMutationWithApplied(cmd, bs, nil, issue.ProjectName); err != nil {
+		return errors.Join(commentErr, err)
+	}
+	return commentErr
+}
+
+func parentReadyHint(ref string) cliHint {
+	quoted := shellQuote(ref)
+	if project, short, ok := strings.Cut(ref, "#"); ok && shellQuote(project) == project && shellQuote(short) == short {
+		quoted = ref
+	}
+	command := "kata close " + quoted + moveBatchRecoveryFlags() + " --done …"
+	return cliHint{Code: "parent_ready", Message: fmt.Sprintf("parent %s has no open children: close it with %s", ref, command)}
 }
 
 // findDuplicateEvidence returns the first duplicate "type:value" pair, or
@@ -390,6 +436,8 @@ func findDuplicateEvidence(items []api.Evidence) string {
 
 func evidencePayloadKey(e api.Evidence) string {
 	switch e.Type {
+	case api.EvidenceAttachment:
+		return e.AttachmentID
 	case api.EvidenceCommit:
 		return e.SHA
 	case api.EvidencePR:

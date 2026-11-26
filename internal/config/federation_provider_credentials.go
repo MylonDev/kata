@@ -22,6 +22,15 @@ type FederationProviderCredential struct {
 	HubProjectUID    string                    `toml:"hub_project_uid,omitempty"`
 	EnrollmentID     int64                     `toml:"enrollment_id,omitempty"`
 	ExpiresAt        time.Time                 `toml:"expires_at,omitempty"`
+	// PreviousActor is the bound actor an intent change replaces. The
+	// approval for the new intent may name a new actor, which takes its
+	// place once the replica has no open work under it.
+	PreviousActor string `toml:"previous_actor,omitempty"`
+	// ReleaseStarted records that an intent change sent release for this
+	// request and has not seen the provider's answer. The provider may have
+	// revoked the approval, so the next attempt finishes the release and asks
+	// for a new approval even when the mapping's intent matches this one.
+	ReleaseStarted bool `toml:"release_started,omitempty"`
 }
 
 // Equal compares the whole retained credential by value, including optional
@@ -34,19 +43,43 @@ func (credential FederationCredential) Equal(other FederationCredential) bool {
 	}
 	left, right := credential.Provider, other.Provider
 	credential.Provider, other.Provider = nil, nil
+	leftLeave, rightLeave := credential.NativeLeave, other.NativeLeave
+	credential.NativeLeave, other.NativeLeave = nil, nil
 	if credential != other {
 		return false
 	}
-	if left == nil || right == nil {
-		return left == right
+	if (left == nil) != (right == nil) {
+		return false
 	}
-	return left.RequestID == right.RequestID &&
-		slices.Equal(left.Command, right.Command) &&
-		left.Intent == right.Intent &&
-		left.SpokeInstanceUID == right.SpokeInstanceUID &&
-		left.LocalProjectUID == right.LocalProjectUID &&
-		left.Status == right.Status &&
-		left.HubProjectUID == right.HubProjectUID &&
-		left.EnrollmentID == right.EnrollmentID &&
-		left.ExpiresAt.Equal(right.ExpiresAt)
+	if left != nil && (left.RequestID != right.RequestID ||
+		!slices.Equal(left.Command, right.Command) ||
+		left.Intent != right.Intent ||
+		left.SpokeInstanceUID != right.SpokeInstanceUID ||
+		left.LocalProjectUID != right.LocalProjectUID ||
+		left.Status != right.Status ||
+		left.HubProjectUID != right.HubProjectUID ||
+		left.EnrollmentID != right.EnrollmentID ||
+		left.PreviousActor != right.PreviousActor ||
+		left.ReleaseStarted != right.ReleaseStarted ||
+		!left.ExpiresAt.Equal(right.ExpiresAt)) {
+		return false
+	}
+	if (leftLeave == nil) != (rightLeave == nil) {
+		return false
+	}
+	if leftLeave == nil {
+		return true
+	}
+	if leftLeave.Enabled != rightLeave.Enabled || leftLeave.PushEnabled != rightLeave.PushEnabled ||
+		leftLeave.CreatedCredential != rightLeave.CreatedCredential ||
+		len(leftLeave.Preparations) != len(rightLeave.Preparations) {
+		return false
+	}
+	for i, preparation := range leftLeave.Preparations {
+		otherPreparation := rightLeave.Preparations[i]
+		if preparation.ID != otherPreparation.ID || !slices.Equal(preparation.Keys, otherPreparation.Keys) {
+			return false
+		}
+	}
+	return true
 }

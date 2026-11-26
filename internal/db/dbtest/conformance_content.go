@@ -5,6 +5,7 @@ import (
 	"encoding/json/jsontext"
 	"encoding/json/v2"
 	"fmt"
+	"strings"
 	"testing"
 	"time"
 
@@ -58,7 +59,7 @@ func createFixtureIssue(
 // archived project hydrates into BlockedBy but must not set ActivelyBlocked,
 // and a soft-deleted parent is still a parent.
 func checkIssueRelationships(t *testing.T, store db.Storage) error {
-	ctx := context.Background()
+	ctx := t.Context()
 	home, err := store.CreateProject(ctx, "spoke-project")
 	if err != nil {
 		return fmt.Errorf("create home project: %w", err)
@@ -158,7 +159,7 @@ func checkIssueRelationships(t *testing.T, store db.Storage) error {
 
 func checkComments(t *testing.T, store db.Storage) error {
 	t.Helper()
-	ctx := context.Background()
+	ctx := t.Context()
 	originalOwner := "original-author"
 	primary, err := createIssueFixture(
 		ctx, store, "comment-project", "comment behavior", "original-author", &originalOwner,
@@ -369,7 +370,7 @@ func checkComments(t *testing.T, store db.Storage) error {
 
 func checkLabels(t *testing.T, store db.Storage) error {
 	t.Helper()
-	ctx := context.Background()
+	ctx := t.Context()
 	fixture, err := createIssueFixture(ctx, store, "label-project", "first labeled issue", "label-author", nil)
 	if err != nil {
 		return err
@@ -518,9 +519,140 @@ func checkLabels(t *testing.T, store db.Storage) error {
 	return nil
 }
 
+func checkChangeLabels(t *testing.T, store db.Storage) error {
+	t.Helper()
+	ctx := t.Context()
+	project, err := store.CreateProject(ctx, "change-labels-project")
+	if err != nil {
+		return err
+	}
+	// Imported issues keep the updated_at they are given, so a store that
+	// skips the touch, or touches on a no-op, leaves a visible difference.
+	importedAt := time.Date(2026, 7, 1, 10, 0, 0, 0, time.UTC)
+	imported, _, err := store.ImportBatch(ctx, db.ImportBatchParams{
+		ProjectID: project.ID, Source: "tracker", Actor: "label-author",
+		Items: []db.ImportItem{
+			{
+				ExternalID: "swap", Title: "swap labels", Author: "label-author", Status: "open",
+				CreatedAt: importedAt, UpdatedAt: importedAt, Labels: []string{"ready-for-agent"},
+			},
+			{
+				ExternalID: "settled", Title: "already swapped", Author: "label-author", Status: "open",
+				CreatedAt: importedAt, UpdatedAt: importedAt, Labels: []string{"ready-for-human"},
+			},
+		},
+	})
+	if err != nil {
+		return fmt.Errorf("import fixtures: %w", err)
+	}
+	require.Len(t, imported.Items, 2)
+	importedIssue := func(i int) db.Issue {
+		t.Helper()
+		issue, err := store.IssueByShortID(ctx, project.ID, imported.Items[i].IssueShortID, db.IncludeDeletedNo)
+		require.NoError(t, err)
+		require.True(t, issue.UpdatedAt.Equal(importedAt), "fixture keeps the imported updated_at")
+		return issue
+	}
+	before, settled := importedIssue(0), importedIssue(1)
+	issueID := before.ID
+	labelNames := func() []string {
+		t.Helper()
+		rows, err := store.LabelsByIssue(ctx, issueID)
+		require.NoError(t, err)
+		names := make([]string, 0, len(rows))
+		for _, row := range rows {
+			names = append(names, row.Label)
+		}
+		return names
+	}
+	eventCount := func() int {
+		t.Helper()
+		events, err := store.EventsAfter(ctx, db.EventsAfterParams{ProjectID: project.ID, Limit: 1000})
+		require.NoError(t, err)
+		return len(events)
+	}
+	labelEventPayload := func(e db.Event) (label, updatedAt string) {
+		t.Helper()
+		var payload struct {
+			IssueUID  string `json:"issue_uid"`
+			Label     string `json:"label"`
+			UpdatedAt string `json:"updated_at"`
+		}
+		require.NoError(t, json.Unmarshal([]byte(e.Payload), &payload))
+		assert.Equal(t, before.UID, payload.IssueUID)
+		return payload.Label, payload.UpdatedAt
+	}
+
+	params := db.ChangeLabelsParams{
+		Add:    []string{"ready-for-human"},
+		Remove: []string{"ready-for-agent"},
+		Actor:  "label-author",
+	}
+	labels, events, err := store.ChangeLabelsAndEvents(ctx, issueID, params)
+	if err != nil {
+		return fmt.Errorf("swap labels: %w", err)
+	}
+	assert.Equal(t, []string{"ready-for-human"}, labels)
+	require.Len(t, events, 2)
+	assert.Equal(t, "issue.unlabeled", events[0].Type)
+	assert.Equal(t, "issue.labeled", events[1].Type)
+	assert.Equal(t, "label-author", events[0].Actor)
+	assert.Equal(t, "label-author", events[1].Actor)
+	removedLabel, removedAt := labelEventPayload(events[0])
+	addedLabel, addedAt := labelEventPayload(events[1])
+	assert.Equal(t, "ready-for-agent", removedLabel)
+	assert.Equal(t, "ready-for-human", addedLabel)
+	assert.Equal(t, removedAt, addedAt, "events of one call share a timestamp")
+	assert.Less(t, events[0].ID, events[1].ID)
+	assert.Equal(t, []string{"ready-for-human"}, labelNames())
+	after, err := store.IssueByID(ctx, issueID)
+	require.NoError(t, err)
+	touchedAt, err := time.Parse(time.RFC3339Nano, addedAt)
+	require.NoError(t, err)
+	assert.True(t, after.UpdatedAt.Equal(touchedAt), "updated_at %v is the call's timestamp %s", after.UpdatedAt, addedAt)
+	assert.True(t, after.UpdatedAt.After(before.UpdatedAt), "updated_at must move")
+	assert.Equal(t, before.Revision, after.Revision, "label edits do not bump revision")
+
+	eventsBeforeNoop := eventCount()
+	labels, events, err = store.ChangeLabelsAndEvents(ctx, settled.ID, params)
+	if err != nil {
+		return fmt.Errorf("swap already applied: %w", err)
+	}
+	assert.Equal(t, []string{"ready-for-human"}, labels)
+	assert.Empty(t, events)
+	assert.Equal(t, eventsBeforeNoop, eventCount())
+	unchanged, err := store.IssueByID(ctx, settled.ID)
+	require.NoError(t, err)
+	assert.True(t, unchanged.UpdatedAt.Equal(importedAt), "no-op call must not touch updated_at")
+
+	labels, events, err = store.ChangeLabelsAndEvents(ctx, issueID, db.ChangeLabelsParams{
+		Remove: []string{"ready-for-human"}, Actor: "label-author",
+	})
+	require.NoError(t, err)
+	assert.Equal(t, []string{}, labels, "no labels is an empty slice, not nil")
+	assert.Len(t, events, 1)
+	_, err = store.AddLabel(ctx, issueID, "ready-for-human", "label-author")
+	require.NoError(t, err)
+
+	eventsBeforeInvalid := eventCount()
+	_, events, err = store.ChangeLabelsAndEvents(ctx, issueID, db.ChangeLabelsParams{
+		Add:    []string{"fine-label", "Not Valid!"},
+		Remove: []string{"ready-for-human"},
+		Actor:  "label-author",
+	})
+	assert.ErrorIs(t, err, db.ErrLabelInvalid)
+	assert.Empty(t, events)
+	assert.Equal(t, []string{"ready-for-human"}, labelNames(), "invalid add must roll back earlier changes")
+	assert.Equal(t, eventsBeforeInvalid, eventCount())
+
+	_, _, err = store.ChangeLabelsAndEvents(ctx, issueID+1_000_000, params)
+	assert.ErrorIs(t, err, db.ErrNotFound)
+	return nil
+}
+
 func checkLinksAndRelationshipProjections(t *testing.T, store db.Storage) error {
 	t.Helper()
-	ctx := context.Background()
+	ctx := t.Context()
 	primary, err := createIssueFixture(ctx, store, "relationship-project", "open child", "link-author", nil)
 	if err != nil {
 		return err
@@ -802,7 +934,7 @@ func checkLinksAndRelationshipProjections(t *testing.T, store db.Storage) error 
 
 func checkReadyQueuesAndDiscovery(t *testing.T, store db.Storage) error {
 	t.Helper()
-	ctx := context.Background()
+	ctx := t.Context()
 	alice := "alice"
 	primary, err := createIssueFixture(
 		ctx, store, "discovery-project", "login crash", "discovery-author", &alice,
@@ -1161,6 +1293,38 @@ func checkReadyQueuesAndDiscovery(t *testing.T, store db.Storage) error {
 	}
 	require.Len(t, commentMatches, 1)
 	assert.Equal(t, []string{"comments"}, commentMatches[0].MatchedIn)
+	_, _, err = store.CreateComment(ctx, db.CreateCommentParams{
+		IssueID: primary.Issue.ID, Author: "discovery-author", Body: "safari timeout",
+	})
+	if err != nil {
+		return fmt.Errorf("create second searchable comment: %w", err)
+	}
+	splitMatches, err := store.SearchFTS(ctx, db.SearchFTSParams{
+		ProjectID: primary.Project.ID, Query: "login watermelon safari", Limit: 20,
+	})
+	if err != nil {
+		return fmt.Errorf("search across comment documents: %w", err)
+	}
+	require.Len(t, splitMatches, 1)
+	assert.Equal(t, primary.Issue.ID, splitMatches[0].Issue.ID)
+	assert.Equal(t, []string{"title", "comments"}, splitMatches[0].MatchedIn)
+	var distinctTerms []string
+	for n := range 500 {
+		distinctTerms = append(distinctTerms, fmt.Sprintf("searchterm%d", n))
+	}
+	distinctQuery := strings.Join(distinctTerms, " ")
+	distinctIssue, err := createFixtureIssue(ctx, store, primary.Project.ID, distinctQuery, "discovery-author", nil)
+	if err != nil {
+		return err
+	}
+	t.Run("long distinct terms", func(t *testing.T) {
+		hits, err := store.SearchFTS(ctx, db.SearchFTSParams{ProjectID: primary.Project.ID, Query: distinctQuery})
+		require.NoError(t, err)
+		require.Equal(t, []int64{distinctIssue.ID}, searchCandidateIDs(hits))
+		hits, err = store.SearchFTS(ctx, db.SearchFTSParams{ProjectID: primary.Project.ID, Query: distinctQuery + " absenttoken"})
+		require.NoError(t, err)
+		require.Empty(t, hits)
+	})
 	anyMatches, err := store.SearchFTSAny(ctx, db.SearchFTSParams{
 		ProjectID: primary.Project.ID, Query: "login absenttoken", Limit: 20,
 	})
@@ -1169,6 +1333,39 @@ func checkReadyQueuesAndDiscovery(t *testing.T, store db.Storage) error {
 	}
 	assert.Contains(t, searchCandidateIDs(anyMatches), primary.Issue.ID)
 	assert.Contains(t, searchCandidateIDs(anyMatches), blocked.ID)
+
+	noiseProject, err := store.CreateProject(ctx, "comment-noise-project")
+	if err != nil {
+		return fmt.Errorf("create comment noise project: %w", err)
+	}
+	original, _, err := store.CreateIssue(ctx, db.CreateIssueParams{
+		ProjectID: noiseProject.ID, Title: "login", Body: "crash", Author: "tester",
+	})
+	if err != nil {
+		return fmt.Errorf("create original issue: %w", err)
+	}
+	issue, _, err := store.CreateIssue(ctx, db.CreateIssueParams{
+		ProjectID: noiseProject.ID, Title: "unrelated task", Author: "tester",
+	})
+	if err != nil {
+		return fmt.Errorf("create comment noise issue: %w", err)
+	}
+	_, _, err = store.CreateComment(ctx, db.CreateCommentParams{
+		IssueID: issue.ID, Body: "login crash", Author: "tester",
+	})
+	if err != nil {
+		return fmt.Errorf("create matching noise comment: %w", err)
+	}
+	noiseMatches, err := store.SearchFTSAny(ctx, db.SearchFTSParams{
+		ProjectID: noiseProject.ID, Query: "login crash", Limit: 20,
+	})
+	if err != nil {
+		return fmt.Errorf("search amid comment noise: %w", err)
+	}
+	require.Len(t, noiseMatches, 1)
+	assert.Equal(t, original.ID, noiseMatches[0].Issue.ID)
+	assert.Equal(t, []string{"title", "body"}, noiseMatches[0].MatchedIn)
+
 	sparse, err := createFixtureIssue(ctx, store, primary.Project.ID, "ranktoken once", "discovery-author", nil)
 	if err != nil {
 		return err
@@ -1350,6 +1547,48 @@ func checkReadyQueuesAndDiscovery(t *testing.T, store db.Storage) error {
 	for _, content := range append(firstPage, secondPage...) {
 		assert.NotEqual(t, deleted.ID, content.ID)
 		assert.NotEmpty(t, content.ProjectUID)
+	}
+	return nil
+}
+
+func checkSearchTokenizerWords(t *testing.T, store db.Storage, backend Backend) error {
+	ctx := t.Context()
+	project, err := store.CreateProject(ctx, "example-project")
+	require.NoError(t, err)
+	tagged, _, err := store.CreateIssue(ctx, db.CreateIssueParams{ProjectID: project.ID, Title: "login 🧪", Author: "tester"})
+	require.NoError(t, err)
+	plain, _, err := store.CreateIssue(ctx, db.CreateIssueParams{ProjectID: project.ID, Title: "login", Author: "tester"})
+	require.NoError(t, err)
+	var emojiIDs []int64
+	mixedIDs := []int64{tagged.ID, plain.ID}
+	if backend.SearchIndexesEmoji {
+		emojiIDs = []int64{tagged.ID}
+		mixedIDs = emojiIDs
+	}
+	for name, search := range map[string]func(context.Context, db.SearchFTSParams) ([]db.SearchCandidate, error){
+		"all": store.SearchFTS, "any": store.SearchFTSAny,
+	} {
+		t.Run(name, func(t *testing.T) {
+			for _, tc := range []struct {
+				query    string
+				all, any []int64
+			}{
+				{"🧪", emojiIDs, emojiIDs},
+				{"!!!", nil, nil},
+				{"login !!!", []int64{tagged.ID, plain.ID}, []int64{tagged.ID, plain.ID}},
+				{"login 🧪 !!!", mixedIDs, []int64{tagged.ID, plain.ID}},
+			} {
+				t.Run(tc.query, func(t *testing.T) {
+					want := tc.all
+					if name == "any" {
+						want = tc.any
+					}
+					hits, err := search(ctx, db.SearchFTSParams{ProjectID: project.ID, Query: tc.query})
+					require.NoError(t, err)
+					assert.ElementsMatch(t, want, searchCandidateIDs(hits))
+				})
+			}
+		})
 	}
 	return nil
 }

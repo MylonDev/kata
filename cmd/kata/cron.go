@@ -16,7 +16,7 @@ import (
 	"go.kenn.io/kata/pkg/client/generated"
 )
 
-// Native cron commands are finite API clients. The daemon schedules recurring
+// Cron commands are finite API clients. The daemon schedules recurring
 // issue jobs; external adapters schedule execution and launch processes.
 func newCronCmd() *cobra.Command {
 	command := &cobra.Command{
@@ -31,19 +31,23 @@ Results are JSON.
 A job is configured work: its trigger, action, and execution settings.
 A workflow is reusable command or prompt steps with dependencies.
 A run is one execution and its reported status and results.
-The request-file formats are in the Native cron reference (docs/reference/cron.md).`,
+For request bodies, see kata cron job create --help or kata cron workflow create --help.
+The full contract is in the Cron reference (docs/reference/cron.md).`,
 		Example: `  kata cron capabilities --json
   kata cron job create --file job.json --json
   kata cron job list --json
   kata cron run observe <run-uid> --json-input observation.json --json`,
 	}
 	for _, resource := range []string{"job", "workflow"} {
-		group := &cobra.Command{Use: resource, Short: "manage native " + resource + " definitions"}
-		if resource == "job" {
+		group := &cobra.Command{Use: resource, Short: "manage shared " + resource + " definitions"}
+		switch resource {
+		case "job":
 			group.Short = "manage recurring issue and adapter job definitions"
 			group.Long = "Manage shared jobs. Enabled notify jobs with a per-run parent issue are delivered by the owning daemon; other jobs require an external adapter."
+		case "workflow":
+			group.Long = "Manage reusable command or prompt steps. For issue stages with human approval, see docs/workflows/gated-workflows.md."
 		}
-		for _, action := range []string{"list", "show", "create", "update", "delete", "restore"} {
+		for _, action := range []string{"list", "show", "create", "update", "edit", "delete", "restore"} {
 			group.AddCommand(newCronOperationCmd(resource, action))
 		}
 		command.AddCommand(group)
@@ -66,17 +70,23 @@ type cronCLIOptions struct {
 	includeDeleted                   bool
 	limit                            int64
 	beforeUID, jobUID                string
+	author                           *cronAuthorOptions
 }
 
-func (o cronCLIOptions) mutation() bool   { return o.action != "list" && o.action != "show" }
+func (o cronCLIOptions) mutation() bool {
+	return o.action != "list" && o.action != "show" && o.action != "edit"
+}
 func (o cronCLIOptions) definition() bool { return o.resource == "job" || o.resource == "workflow" }
 func newCronOperationCmd(resource, action string) *cobra.Command {
 	options := cronCLIOptions{resource: resource, action: action, limit: 100}
 	takesUID := (resource == "job" || resource == "workflow" || resource == "run") && action != "list" && action != "create"
-	command := &cobra.Command{Use: action, Short: action + " native " + resource, Args: cobra.NoArgs}
+	command := &cobra.Command{Use: action, Short: action + " " + resource, Args: cobra.NoArgs}
 	command.Long, command.Example = cronOperationHelp(resource, action)
 	if resource == "job" {
 		command.Long += "\nEnabled recurring issue jobs create independent children and inbox requests on the owning hub. Other jobs use external adapters."
+		if options.mutation() || action == "edit" {
+			command.Long += "\nDirect spokes forward native recurring job writes synchronously when push is enabled. Otherwise, run the same command against the project's owning hub with --daemon <hub-name>."
+		}
 	}
 	if takesUID {
 		command.Use += " <uid>"
@@ -108,6 +118,10 @@ func newCronOperationCmd(resource, action string) *cobra.Command {
 	if action == "list" && options.definition() {
 		command.Flags().BoolVar(&options.includeDeleted, "include-deleted", false, "include tombstoned definitions")
 	}
+	if resource == "job" && action == "create" {
+		options.author = &cronAuthorOptions{}
+		options.author.register(command)
+	}
 	if resource == "run" && action == "list" {
 		command.Flags().Int64Var(&options.limit, "limit", 100, "maximum results in one page (1-100)")
 		command.Flags().StringVar(&options.beforeUID, "before-uid", "", "run UID cursor from next_before_uid")
@@ -122,11 +136,11 @@ func cronOperationHelp(resource, action string) (string, string) {
 	switch resource + " " + action {
 	case "capabilities show":
 		return `Show whether the daemon supports shared cron and recurring child issues for
-this project (cron_v1 and cron_notify_children_v1). Reads only; creates no cron state.`, "  kata cron capabilities --json"
+this project (cron_v1 covers all cron features). Reads only; creates no cron state.`, "  kata cron capabilities --json"
 	case "run list":
 		return `List the project's recorded runs, newest first. --job-uid lists one job's runs.
 For the next page, pass the response's next_before_uid as --before-uid.`,
-			"  " + cmd + " --limit 20 --json\n  " + cmd + " --job-uid <job-uid> --before-uid <run-uid> --json"
+			"  " + cmd + " --json\n  " + cmd + " --job-uid <job-uid> --before-uid <run-uid> --json"
 	case "run show":
 		return "Show one recorded run.", "  " + cmd + " <run-uid> --json"
 	case "run observe":
@@ -149,20 +163,46 @@ update, delete, and restore require as --expected-event-uid.`, "  " + cmd + " <"
 		long := "Create a " + resource + ` definition from a JSON request file (--file, or -
 for stdin) holding a name and a definition. Pass --uid to choose its ULID;
 otherwise one is generated and printed to stderr. Reuse that --uid when
-retrying: a repeated create never becomes an update.`
+retrying after an uncertain response. First inspect kata cron ` + resource + ` show
+with that UID: an already-created definition conflicts on create and never
+becomes an update.`
 		if resource == "job" {
+			long += `
+Alternatively, author a common per-run job with typed flags. Explicit --name,
+--title, --enabled (or --enabled=false), --catchup, and --overlap are required.
+Choose exactly one of --cron, --every, or --once. --cron requires --timezone.
+Choose exactly one: --notify with --parent and --recipient for native recurring children,
+or --prompt with --adapter for an external adapter. Native jobs require
+--overlap=allow and a cron or interval trigger; --once is adapter-only.
+Typed authoring flags cannot be combined with --file. --uid works with either
+route; --parent works with file input or typed native jobs.
+Other actions, issue policies and advanced fields remain available through --file.`
 			long += "\nCreating or enabling a native recurring issue job activates daemon delivery. Kata never launches a process."
 			long += "\nUse --parent <ref> to set definition.issue.parent_uid from an issue ref."
 		}
-		return long, "  " + cmd + " --uid <" + resource + "-uid> --file " + resource + ".json --json"
+		return long + "\n\n" + cronRequestHelp(resource), cronRequestExamples(resource, action)
+	case "edit":
+		return "Edit an existing " + resource + ` in VISUAL, EDITOR, or vi (in that order).
+Both stdin and stdout must be terminals. The buffer holds name and definition;
+only its leading // header is ignored. Empty or unchanged bodies save nothing.
+Validation errors reopen the draft. An unchanged invalid retry stops.
+Saves use the definition_event_uid captured when the editor opened. A conflict
+shows the other changes: delete the CONFLICT line to save over that revision.
+Each further conflict requires acknowledgment. Failures print a retained draft
+path and its expected-event-uid for manual recovery with update --file.
+A new edit reads a new base; it does not resume a retained draft.`, "  " + cmd + " <" + resource + "-uid>"
 	case "update":
 		long := "Replace a " + resource + ` definition from a JSON request file. Pass the current
 definition_event_uid from kata cron ` + resource + ` show as --expected-event-uid
-(or as expected_event_uid in the file); a stale value fails with a conflict.`
+(or as expected_event_uid in the file). If both are supplied they must match;
+a stale value fails with a conflict. Re-read show before retrying an edit.
+Send the complete name and definition, not a patch. The examples below use
+the flag, so their JSON bodies also work for create.
+For interactive changes, use kata cron ` + resource + ` edit.`
 		if resource == "job" {
 			long += "\nUse --parent <ref> to set definition.issue.parent_uid; an existing native parent binding cannot change."
 		}
-		return long, "  " + cmd + " <" + resource + "-uid> --expected-event-uid <event-uid> --file " + resource + ".json --json"
+		return long + "\n\n" + cronRequestHelp(resource), cronRequestExamples(resource, action)
 	case "delete":
 		long := "Delete a " + resource + ` definition. Requires the current --expected-event-uid.
 The definition stays readable and kata cron ` + resource + ` restore brings it back.`
@@ -188,6 +228,9 @@ func normalizedCronCLIUID(value string) (string, error) {
 	return value, nil
 }
 func (o *cronCLIOptions) execute(cmd *cobra.Command) error {
+	if o.action == "edit" && !cronEditTerminal(cmd) {
+		return cronCLIValidation("edit needs a terminal; use kata cron " + o.resource + " show and update --file")
+	}
 	if cmd.Flags().Changed("parent") && strings.TrimSpace(o.parent) == "" {
 		return cronCLIValidation("--parent must not be empty")
 	}
@@ -237,9 +280,33 @@ func (o *cronCLIOptions) execute(cmd *cobra.Command) error {
 	if err != nil {
 		return err
 	}
-	client, err := kataclient.NewWithHTTPClient(daemon.baseURL, daemon.client)
+	if o.author.used(cmd) {
+		var candidate api.PutCronJobBody
+		if err := json.Unmarshal(body, &candidate); err != nil {
+			return err
+		}
+		// Native validation needs the actual UID from the shared parent resolver.
+		// File input keeps its established server-side validation behavior.
+		if err := candidate.Definition.Native().Validate(); err != nil {
+			return cronCLIValidation(err.Error())
+		}
+	}
+	mutationClient := daemon.client
+	if o.mutation() {
+		// A forwarded job write can spend the daemon's full 15-second
+		// preflight-and-write budget. The default CLI request budget would cancel
+		// a healthy forwarded mutation and turn its outcome uncertain.
+		mutationClient, err = longRunningClientForResolved(cmd.Context(), daemon.resolved)
+		if err != nil {
+			return err
+		}
+	}
+	client, err := kataclient.NewWithHTTPClient(daemon.baseURL, mutationClient)
 	if err != nil {
 		return err
+	}
+	if o.action == "edit" {
+		return o.edit(cmd.Context(), cmd, daemon, client, project.ID)
 	}
 	raw, err := o.call(daemon, client, project.ID, body)
 	if err != nil {
@@ -361,9 +428,20 @@ func (o *cronCLIOptions) requestBody(cmd *cobra.Command) ([]byte, error) {
 	return json.Marshal(fields)
 }
 
-// readRequest returns the bounded request file. Definition delete and restore
-// may omit it and send an empty object; every other mutation requires it.
+// readRequest selects bounded file input or a typed definition.
+// Definition delete and restore may omit input and send an empty object.
 func (o *cronCLIOptions) readRequest(cmd *cobra.Command) ([]byte, error) {
+	if o.author.used(cmd) {
+		if cmd.Flags().Changed("file") {
+			return nil, cronCLIValidation("--file and typed authoring flags are mutually exclusive")
+		}
+		candidate, err := o.author.build(cmd, o.parent)
+		if err != nil {
+			return nil, err
+		}
+		// Validate enforces the definition size after parent resolution.
+		return json.Marshal(candidate)
+	}
 	if o.file == "" {
 		if o.definition() && o.action != "create" && o.action != "update" {
 			return []byte(`{}`), nil

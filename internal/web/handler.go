@@ -16,7 +16,9 @@ import (
 
 const (
 	defaultRoute = "/kata"
-	webCSP       = "default-src 'self'; base-uri 'none'; object-src 'none'; frame-ancestors 'none'; form-action 'self'; script-src 'self'; style-src 'self'; style-src-attr 'unsafe-inline'; img-src 'self' data:; font-src 'self'; connect-src 'self'"
+	// Shiki's regex engine compiles WebAssembly. This permission keeps
+	// JavaScript eval and inline scripts blocked.
+	webCSP = "default-src 'self'; base-uri 'none'; object-src 'none'; frame-ancestors 'none'; form-action 'self'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self'; style-src-attr 'unsafe-inline'; img-src 'self' data: blob:; media-src 'self' blob:; font-src 'self'; connect-src 'self'"
 )
 
 var fixedContentTypes = map[string]string{
@@ -46,6 +48,14 @@ type handler struct {
 
 // NewHandler constructs the hardened static and navigation-fallback handler.
 func NewHandler(files fs.FS) (http.Handler, error) {
+	h, err := newHandler(files)
+	if err != nil {
+		return nil, err
+	}
+	return h, nil
+}
+
+func newHandler(files fs.FS) (*handler, error) {
 	index, err := fs.ReadFile(files, "index.html")
 	if err != nil {
 		return nil, fmt.Errorf("read embedded web index: %w", err)

@@ -27,6 +27,8 @@ const (
 	viewDaemons
 	viewFederation
 	viewCredentials
+	viewAttention
+	viewCron
 )
 
 // Model is the top-level Bubble Tea model. Sub-views are embedded by
@@ -46,6 +48,9 @@ const (
 // toastNow is a clock injection point: production uses time.Now, tests
 // replace it to drive deterministic toast expiry.
 type Model struct {
+	telemetry           *telemetryGate
+	searchQuery         string
+	searchCounted       string
 	telemetryScreen     string
 	telemetryConnGen    uint64
 	telemetryDay        string
@@ -57,6 +62,7 @@ type Model struct {
 	width               int
 	height              int
 	keymap              keymap
+	cron                cronState
 	list                listModel
 	inboxReturn         *inboxReturnState
 	inboxAttempt        uint64
@@ -67,6 +73,7 @@ type Model struct {
 	sseStatus           sseConnState
 	pendingRefetch      bool
 	connGen             uint64
+	dateFilterCheckGen  uint64
 	daemonSwitchAttempt uint64
 	sseRestart          func(daemonConnection, uint64, chan tea.Msg) tea.Cmd
 	// projectsStale flags that the projects table needs a refetch. Set by
@@ -157,6 +164,7 @@ type Model struct {
 	// federationState in federation_view.go.
 	federation  federationState
 	credentials credentialAuditState
+	attention   attentionState
 	// layout is the EFFECTIVE rendered layout — what the View functions
 	// actually draw. Re-evaluated on every WindowSizeMsg via
 	// resolveLayout, which consults preferredLayout + layoutLocked +
@@ -203,6 +211,9 @@ type Model struct {
 	undoHistory              undoHistory
 	undoInFlight             bool
 	undoCloseEntryID         uint64
+	reopenPrompt             *reopenPrompt
+	reopenLookupPending      bool
+	move                     moveState
 	mutationEpoch            uint64
 }
 
@@ -223,6 +234,7 @@ func initialModel(opts Options) Model {
 	uidFormat := parseUIDDisplayFormat(opts.DisplayUIDFormat)
 	return Model{
 		opts:                  opts,
+		telemetry:             newTelemetryGate(),
 		view:                  viewList,
 		keymap:                newKeymap(),
 		list:                  lm,
@@ -272,7 +284,7 @@ func (m Model) Init() tea.Cmd {
 	// through the event loop — the v2 replacement for the v1-era
 	// blocking OSC probe at boot. Update restyles when the
 	// tea.BackgroundColorMsg answer lands.
-	cmds := []tea.Cmd{m.waitForSSE()}
+	cmds := []tea.Cmd{m.waitForSSE(), dayTick()}
 	if m.api != nil {
 		// Init runs once per launch; daemon switches and reconnects never reach it.
 		cmds = append(cmds, m.fetchAuthCapabilities(), m.reportAppOpened())
@@ -398,8 +410,17 @@ func initialFilter(_ Options) ListFilter {
 // comments tab — but the list sub-model is untouched on pop, preserving
 // the user's cursor and filter state across the round trip.
 func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
+	previousReads := m.detail.reads
+	previousConn, previousScope := m.connGen, m.scopeGen
 	next, cmd := m.update(msg)
 	m = next.(Model)
+	query := strings.TrimSpace(m.list.filter.Search)
+	if query != m.searchQuery {
+		m.searchQuery = ""
+	}
+	if query != m.searchCounted {
+		m.searchCounted = ""
+	}
 	if m.pendingDetailFollow && m.input.kind == inputNone && m.layout == splitlayout.Split {
 		m.pendingDetailFollow = false
 		if len(m.detail.navStack) == 0 {
@@ -411,12 +432,28 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	case tea.KeyPressMsg, tea.FocusMsg:
 		visit = true
 	}
+	if previousReads != nil && (previousReads != m.detail.reads || previousConn != m.connGen || previousScope != m.scopeGen) {
+		previousReads.stop()
+	}
+	cmd = combineCmds(cmd, m.finishDetailRefresh())
+	var cronCmd tea.Cmd
+	m, cronCmd = m.cronSync()
+	cmd = combineCmds(cmd, cronCmd)
 	screenCmd := m.screenViewCommand(visit)
 	return m, tea.Batch(cmd, screenCmd)
 }
 
 func (m Model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
+	if checked, ok := msg.(dateFilterCheckedMsg); ok {
+		if m.isCurrentDateFilterCheck(checked) && checked.err != nil {
+			m.list.status = checked.err.Error()
+		}
+		return m, nil
+	}
 	m = m.syncSearchDetailSnapshot(msg)
+	if mut, ok := msg.(mutationDoneMsg); ok {
+		m = m.syncAttentionReturnMutation(mut)
+	}
 	if next, cmd, ok := m.routeTopLevel(msg); ok {
 		return next, cmd
 	}
@@ -449,12 +486,22 @@ func (m Model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		if m.staleConnMsg(mut.connGen) {
 			return m, nil
 		}
-		snapshotCmd := m.searchSnapshotMutationRefetch(mut)
-		next, cmd := m.routeMutation(mut)
-		return next, combineCmds(cmd, snapshotCmd)
+		if mut.origin == "move" {
+			return m.handleMoveDone(mut)
+		}
+		return m.routeMutation(mut)
 	}
 	if done, ok := msg.(undoDoneMsg); ok {
 		return m.handleUndoDone(done)
+	}
+	if backlog, ok := msg.(reopenBacklogMsg); ok {
+		return m.handleReopenBacklog(backlog)
+	}
+	if projects, ok := msg.(moveProjectsMsg); ok {
+		return m.handleMoveProjects(projects), nil
+	}
+	if preview, ok := msg.(movePreviewMsg); ok {
+		return m.handleMovePreview(preview), nil
 	}
 	// Editor returns from a centered form's ctrl+e handoff land here
 	// before dispatchToView so the writeback can hit m.input. formGen=0
@@ -535,6 +582,12 @@ func (m Model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		next := m.handleFederationLoaded(fl)
 		return next, nil
 	}
+	if fs, ok := msg.(federationSpokesLoadedMsg); ok {
+		return m.handleFederationSpokesLoaded(fs), nil
+	}
+	if fn, ok := msg.(federationSpokeNamedMsg); ok {
+		return m.handleFederationSpokeNamed(fn), nil
+	}
 	if fhp, ok := msg.(federationHubProjectsLoadedMsg); ok {
 		next := m.handleFederationHubProjectsLoaded(fhp)
 		return next, nil
@@ -569,6 +622,12 @@ func (m Model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 		return m, nil
 	}
+	if cleared, ok := msg.(attentionClearedMsg); ok {
+		return m.handleAttentionCleared(cleared)
+	}
+	if loaded, ok := msg.(attentionLoadedMsg); ok {
+		return m.handleAttentionLoaded(loaded)
+	}
 	if loaded, ok := msg.(credentialsLoadedMsg); ok {
 		return m.handleCredentialsLoaded(loaded)
 	}
@@ -576,6 +635,11 @@ func (m Model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return m.handleCredentialsRefreshTick(tick)
 	}
 	next, cmd := m.dispatchToView(msg)
+	switch msg.(type) {
+	case initialFetchMsg, refetchedMsg:
+		settled, report := next.(Model).settleSearch()
+		next, cmd = settled, combineCmds(cmd, report)
+	}
 	if postFetchCmd == nil {
 		return next, cmd
 	}
@@ -592,7 +656,7 @@ func (m Model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 func (m Model) reconcileSplitDetailAfterRefetch(
 	prevPID int64, prevUID string, prevHas bool,
 ) (Model, tea.Cmd) {
-	if m.layout != splitlayout.Split || len(m.detail.navStack) > 0 ||
+	if m.attention.returnToAttention || m.layout != splitlayout.Split || len(m.detail.navStack) > 0 ||
 		(m.input.kind == inputSearchBar && m.input.searchFocus != searchFocusResults) {
 		return m, nil
 	}
@@ -622,6 +686,10 @@ func (m Model) maybeBootstrapSplitDetail() (Model, tea.Cmd) {
 		return m, nil
 	}
 	if m.detail.issue != nil {
+		if m.detail.reads != nil && m.detail.reads.canceled {
+			cmd := m.detail.refetch(m.api)
+			return m, cmd
+		}
 		return m, nil
 	}
 	return m.scheduleDetailFollow()
@@ -727,7 +795,7 @@ func mutAffectsLabelCounts(mut mutationDoneMsg) bool {
 		return false
 	}
 	switch mut.kind {
-	case "label.add", "label.remove", "create":
+	case "label.add", "label.remove", "create", "delete":
 		return true
 	}
 	return false
@@ -751,23 +819,27 @@ func batchLabelRefresh(
 		return next, prior
 	}
 	pid := projectIDFromMutation(nm, mut)
-	if pid == 0 {
-		return next, prior
+	nm, refresh := nm.refreshCachedLabels(pid)
+	return nm, combineCmds(prior, refresh)
+}
+
+// refreshCachedLabels fetches the label aggregate of each project that already
+// has a cache entry. A project the user never opened the suggestion menu for
+// has none, and a fetch for it would be a wasted roundtrip.
+func (m Model) refreshCachedLabels(pids ...int64) (Model, tea.Cmd) {
+	var cmd tea.Cmd
+	if m.projectLabels == nil {
+		return m, nil
 	}
-	if nm.projectLabels == nil {
-		return next, prior
+	for _, pid := range pids {
+		if _, exists := m.projectLabels.byProject[pid]; pid == 0 || !exists {
+			continue
+		}
+		var refresh tea.Cmd
+		m, refresh = m.dispatchLabelFetch(pid)
+		cmd = combineCmds(cmd, refresh)
 	}
-	if _, exists := nm.projectLabels.byProject[pid]; !exists {
-		return next, prior
-	}
-	nm, refresh := nm.dispatchLabelFetch(pid)
-	if refresh == nil {
-		return nm, prior
-	}
-	if prior == nil {
-		return nm, refresh
-	}
-	return nm, tea.Batch(prior, refresh)
+	return m, cmd
 }
 
 // projectIDFromMutation picks the project id the mutation acted on.
@@ -794,6 +866,17 @@ func projectIDFromMutation(m Model, mut mutationDoneMsg) int64 {
 // open/key. ok=true means the message was handled here.
 func (m Model) routeTopLevel(msg tea.Msg) (tea.Model, tea.Cmd, bool) {
 	switch msg := msg.(type) {
+	case cronLoadedMsg:
+		return m.cronLoaded(msg), nil, true
+	case workflowOpenedMsg:
+		next, cmd := m.workflowOpened(msg)
+		return next, cmd, true
+	case cronEditOpenedMsg:
+		next, cmd := m.cronEditOpened(msg)
+		return next, cmd, true
+	case cronSavedMsg:
+		next, cmd := m.cronSaved(msg)
+		return next, cmd, true
 	case tea.BackgroundColorMsg:
 		// The terminal answered Init's in-loop background query. Only
 		// colorAuto consults the answer — explicit KATA_COLOR_MODE
@@ -803,6 +886,21 @@ func (m Model) routeTopLevel(msg tea.Msg) (tea.Model, tea.Cmd, bool) {
 		}
 		return m, nil, true
 	case tea.PasteMsg:
+		if m.view == viewFederation && m.federation.mode == federationModeSpokeName && m.modal == modalNone {
+			if !m.federation.spokes.saving {
+				m.federation.spokes.name, _ = m.federation.spokes.name.Update(msg)
+			}
+			return m, nil, true
+		}
+		if m.view == viewCron && m.cron.filtering && m.modal == modalNone {
+			return m.cronFilter(m.cron.lists[m.cron.tab].query + msg.Content), nil, true
+		}
+		if m.view == viewCron && m.cron.form != nil {
+			if m.modal == modalNone {
+				m.cron.form.paste(msg)
+			}
+			return m, nil, true
+		}
 		// Bubble Tea v2 delivers bracketed pastes as their own message
 		// type. Forward to the active input's bubbles model so a paste
 		// lands atomically (newlines included) instead of as
@@ -815,6 +913,9 @@ func (m Model) routeTopLevel(msg tea.Msg) (tea.Model, tea.Cmd, bool) {
 				return m, nil, true
 			}
 			m.input.err = ""
+		}
+		if m.modal == modalMoveIssue {
+			return m.pasteIntoMoveFilter(msg), nil, true
 		}
 		if m.modal == modalNone && m.input.kind != inputNone {
 			m.input, _ = m.input.delegateToField(msg)
@@ -854,10 +955,18 @@ func (m Model) routeTopLevel(msg tea.Msg) (tea.Model, tea.Cmd, bool) {
 			return next, cmd, true
 		}
 		if next, cmd, ok := m.routeGlobalKey(msg); ok {
+			// Global navigation leaves cron with Kata as its return target.
+			if m.view == viewCron && next.view != viewCron {
+				next.prevView = m.prevView
+			}
 			return next, cmd, true
 		}
-		if m.keymap.Undo.matches(msg) && (m.view == viewList || m.view == viewDetail) {
+		if m.keymap.Undo.matches(msg) && m.undoOffered() {
 			next, cmd := m.startUndo()
+			return next, cmd, true
+		}
+		if m.view == viewCron {
+			next, cmd := m.routeCronKey(msg)
 			return next, cmd, true
 		}
 		if m.view == viewProjects {
@@ -872,21 +981,35 @@ func (m Model) routeTopLevel(msg tea.Msg) (tea.Model, tea.Cmd, bool) {
 			next, cmd := m.routeFederationViewKey(msg)
 			return next, cmd, true
 		}
+		if m.view == viewAttention {
+			next, cmd := m.routeAttentionViewKey(msg)
+			return next, cmd, true
+		}
 		if m.view == viewCredentials {
 			next, cmd := m.routeCredentialsViewKey(msg)
 			return next, cmd, true
 		}
-		if withinSubtree, mutation := m.mutationForKey(msg); mutation && !m.mutationAllowed(withinSubtree) {
-			if m.authCapabilitiesRequired && !m.authCapabilitiesReady {
-				m.toast = &toast{
-					text:  "Checking daemon permissions; retry your action when connected",
-					level: toastInfo, expiresAt: m.toastNow().Add(3 * time.Second),
-				}
-				return m, tea.Batch(m.fetchAuthCapabilities(), toastExpireCmd(3*time.Second)), true
+		if withinSubtree, mutation := m.mutationForKey(msg); mutation {
+			if next, cmd, blocked := m.blockMutation(withinSubtree); blocked {
+				return next, cmd, true
 			}
-			return m, nil, true
 		}
 		if next, cmd, ok := m.routeCloseKey(msg); ok {
+			return next, cmd, true
+		}
+		if next, cmd, ok := m.routeDatesKey(msg); ok {
+			return next, cmd, true
+		}
+		if next, cmd, ok := m.routeDeleteKey(msg); ok {
+			return next, cmd, true
+		}
+		if next, cmd, ok := m.routeMoveKey(msg); ok {
+			return next, cmd, true
+		}
+		if next, cmd, ok := m.routeRecurrenceKey(msg); ok {
+			return next, cmd, true
+		}
+		if next, cmd, ok := m.routeReopenKey(msg); ok {
 			return next, cmd, true
 		}
 		// Detail-view `e` and `c` open M4 centered forms instead of
@@ -914,11 +1037,30 @@ func (m Model) routeTopLevel(msg tea.Msg) (tea.Model, tea.Cmd, bool) {
 		if m.staleConnMsg(msg.connGen) {
 			return m, nil, true
 		}
-		m.view = viewList
-		m.focus = focusList
-		return m, nil, true
+		next, cmd := m.leaveDetail()
+		return next, cmd, true
 	}
 	return m, nil, false
+}
+
+func (m Model) leaveDetail() (Model, tea.Cmd) {
+	if m.layout != splitlayout.Split {
+		m.detail.cancelReads()
+	}
+	if m.attention.returnToAttention {
+		return m.returnFromAttentionDetail()
+	}
+	m.view = viewList
+	m.focus = focusList
+	return m, nil
+}
+
+func (m Model) undoOffered() bool {
+	if m.view == viewAttention {
+		last := len(m.undoHistory.entries) - 1
+		return last >= 0 && m.undoHistory.entries[last].kind == "delete"
+	}
+	return m.view == viewList || m.view == viewDetail
 }
 
 // inboxEntryKeptKey reports whether a keypress while an I-key entry
@@ -946,14 +1088,36 @@ func (m Model) inboxEntryKeptKey(msg tea.KeyPressMsg) bool {
 	return false
 }
 
+// blockMutation reports whether a mutation must wait, and retries permission
+// discovery when that is what it waits on.
+func (m Model) blockMutation(withinSubtree bool) (Model, tea.Cmd, bool) {
+	if m.mutationAllowed(withinSubtree) {
+		return m, nil, false
+	}
+	if m.authCapabilitiesRequired && !m.authCapabilitiesReady {
+		m.toast = &toast{
+			text:  "Checking daemon permissions; retry your action when connected",
+			level: toastInfo, expiresAt: m.toastNow().Add(3 * time.Second),
+		}
+		return m, tea.Batch(m.fetchAuthCapabilities(), toastExpireCmd(3*time.Second)), true
+	}
+	return m, nil, true
+}
+
 func (m Model) mutationForKey(msg tea.KeyPressMsg) (withinSubtree, mutation bool) {
 	switch {
 	case m.keymap.NewIssue.matches(msg):
 		return false, true
-	case m.keymap.Close.matches(msg), m.keymap.Reopen.matches(msg):
+	case m.keymap.Delete.matches(msg), m.keymap.MoveIssue.matches(msg):
+		// Issue-scoped credentials cannot delete or move, whatever else they
+		// may edit.
+		return false, true
+	case m.keymap.Close.matches(msg), m.keymap.CloseWithEvidence.matches(msg), m.keymap.Reopen.matches(msg), m.keymap.SetDates.matches(msg):
 		return true, true
 	case !m.detailIsActive():
 		return false, false
+	case m.keymap.SetRecurrence.matches(msg):
+		return true, true
 	case m.keymap.SetParent.matches(msg):
 		return false, true
 	default:
@@ -981,6 +1145,18 @@ func (m Model) applyDetailViewportCache(dm detailModel) detailModel {
 
 func (m Model) applyListViewportCache() Model {
 	m.list.pageRows = m.listRenderedDataRows()
+	if m.input.kind == inputSearchBar {
+		width := m.width
+		if m.layout == splitlayout.Split {
+			width = m.splitGeometry().ListInnerW
+		}
+		field := &m.input.fields[0]
+		pos := field.input.Position()
+		// Reserve the slash and end cursor, then refresh the visible window.
+		field.input.SetWidth(titleBarInnerWidth(width) - 2)
+		field.input.CursorEnd()
+		field.input.SetCursor(pos)
+	}
 	return m
 }
 
@@ -990,7 +1166,10 @@ func (m Model) listRenderedDataRows() int {
 	}
 	if m.layout == splitlayout.Split {
 		innerH := max(m.splitGeometry().ListInnerH, 2)
-		return max(1, innerH-1)
+		return max(1, innerH-2)
+	}
+	if m.height < listMinHeight {
+		return max(0, m.height-3)
 	}
 	footerLines := helpLines(listHelpRows(m.list, m.chrome()), m.width)
 	bodyRows := max(m.height-2-1-footerLines, listBodyFloor)
@@ -1052,6 +1231,7 @@ func (m Model) openInputFromMsg(msg openInputMsg) (Model, tea.Cmd) {
 		s := newSearchBar(m.list.filter)
 		s.preListSelection = snapshotListSelection(m.list)
 		m.input = s
+		m = m.applyListViewportCache()
 		m = m.captureSearchSplitDetail()
 	case kind == inputNewIssueForm:
 		m.nextFormGen++
@@ -1126,6 +1306,8 @@ func (m Model) openBodyEditForm() Model {
 		projectID:    m.detail.scopePID,
 		issueShortID: m.detail.issue.ShortID,
 		detailGen:    m.detail.gen,
+
+		contentRevision: m.detail.issue.ContentRevision,
 	}
 	m.nextFormGen++
 	form := newBodyEditForm(target, m.detail.issue.Body)
@@ -1238,8 +1420,9 @@ func (m Model) routeSearchInputKey(msg tea.KeyPressMsg) (Model, tea.Cmd, bool) {
 		switch msg.String() {
 		case "enter":
 			m.list = m.list.syncSelection(m.list.visibleRows())
-			m.input.searchFocus = searchFocusResults
-			next, cmd := m.followSearchResultIfNeeded(nil)
+			m.input.searchFocus, m.input.searchSubmitted = searchFocusResults, true
+			next, cmd := m.submitSearch()
+			next, cmd = next.followSearchResultIfNeeded(cmd)
 			return next, cmd, true
 		case "up", "down":
 			m.input.searchFocus = searchFocusResults
@@ -1255,10 +1438,10 @@ func (m Model) routeSearchInputKey(msg tea.KeyPressMsg) (Model, tea.Cmd, bool) {
 		next, cmd := m.dispatchListKey(msg)
 		return next, cmd, true
 	case "esc", "/":
-		m.input.searchFocus = searchFocusQuery
+		m.input.searchFocus, m.input.searchSubmitted = searchFocusQuery, false
 		return m, nil, true
 	case "enter":
-		next, cmd := m.commitInput()
+		next, cmd := m.commitSearchResults()
 		return next, cmd, true
 	default:
 		return m, nil, true
@@ -1288,11 +1471,10 @@ func (m Model) restoreSearchDetailIfNeeded(
 		if detailModelMatches(snapshot, iss.UID, pid) {
 			liveMatches := detailModelMatches(&m.detail, iss.UID, pid)
 			if liveMatches {
-				// Preserve the newer live generation so its outstanding responses
-				// and fetched content remain eligible, while restoring the pre-search
-				// presentation/navigation state and any mutation outcome that advanced
-				// only on the saved generation. A fresh live-generation refetch
-				// converges component data without allowing older requests to win.
+				// Preserve the newer live generation and its fetched content while
+				// restoring the pre-search presentation/navigation state and any
+				// mutation outcome that advanced only on the saved generation. The
+				// refetch replaces outstanding live reads, so older requests cannot win.
 				saved := cloneDetailModel(*snapshot)
 				m.detail.detailFocus = saved.detailFocus
 				m.detail.activeTab = saved.activeTab
@@ -1319,7 +1501,7 @@ func (m Model) restoreSearchDetailIfNeeded(
 	// pending tick directly, then reinstate its inherited detail model or clear
 	// a pane that the search itself created.
 	m.nextDetailFollowGen++
-	if snapshot == nil {
+	if !m.canRestoreSearchDetail(snapshot) {
 		m.detail = m.applyDetailViewportCache(newDetailModel())
 		return m, prior
 	}
@@ -1327,7 +1509,22 @@ func (m Model) restoreSearchDetailIfNeeded(
 	return m, combineCmds(prior, m.refetchRestoredDetail())
 }
 
-func (m Model) refetchRestoredDetail() tea.Cmd {
+func (m Model) canRestoreSearchDetail(snapshot *detailModel) bool {
+	return snapshot != nil && (m.list.filter.Date == "" || snapshot.issue == nil || matchesDate(m.list.cachedIssue(*snapshot.issue), m.list.filter))
+}
+
+// cachedIssue returns the list's current row for iss, or iss when the list
+// no longer holds it, so date checks see a refetch that moved the issue.
+func (lm listModel) cachedIssue(iss Issue) Issue {
+	for _, cached := range lm.issues {
+		if cached.UID == iss.UID {
+			return cached
+		}
+	}
+	return iss
+}
+
+func (m *Model) refetchRestoredDetail() tea.Cmd {
 	if m.api == nil {
 		return nil
 	}
@@ -1353,12 +1550,11 @@ func (m Model) captureSearchSplitDetail() Model {
 	return m
 }
 
-// syncSearchDetailSnapshot mirrors every generation-matched async detail
-// result into the saved pre-search model. Fetch results flow through
-// detailModel.applyFetched, while mutation completions share the state-only
-// portion of detailModel.applyMutation. This keeps fetched content plus
-// mutation status/errors converged without dispatching a duplicate refetch,
-// while preserving the snapshot's tab, cursor, scroll, and navigation state.
+// syncSearchDetailSnapshot mirrors current live read results and independent
+// generation-matched mutation outcomes into the saved pre-search model. Fetch
+// results flow through detailModel.applyFetched, while mutation completions
+// share the state-only portion of detailModel.applyMutation. The snapshot keeps
+// its tab, cursor, scroll, and navigation state; restoring it refetches.
 func (m Model) syncSearchDetailSnapshot(msg tea.Msg) Model {
 	if !m.input.kind.isCommandBar() || m.input.preSplitDetail == nil {
 		return m
@@ -1378,6 +1574,11 @@ func (m Model) syncSearchDetailSnapshot(msg tea.Msg) Model {
 	if !isDetailFetchMsg(msg) {
 		return m
 	}
+	// Synthetic zero-sequence messages remain available to focused model
+	// tests; actual reads must belong to the active dispatch before mirroring.
+	if _, seq, _ := detailReadResult(msg); seq != 0 && !m.detail.readResultCurrent(msg) {
+		return m
+	}
 	updated, applied := m.input.preSplitDetail.applyFetchedIfFresh(msg)
 	if !applied {
 		return m
@@ -1385,21 +1586,6 @@ func (m Model) syncSearchDetailSnapshot(msg tea.Msg) Model {
 	snapshot := cloneDetailModel(updated)
 	m.input.preSplitDetail = &snapshot
 	return m
-}
-
-// searchSnapshotMutationRefetch returns the normal post-mutation detail
-// refresh when a successful completion belongs to the saved pre-search detail
-// but can no longer reach the retargeted live pane. syncSearchDetailSnapshot
-// has already applied the mutation status to that saved model; this preserves
-// the issue and activity refresh that detailModel.applyMutation would have
-// dispatched if its generation still matched live detail.
-func (m Model) searchSnapshotMutationRefetch(mut mutationDoneMsg) tea.Cmd {
-	if m.api == nil || mut.err != nil || mut.origin != "detail" ||
-		m.input.preSplitDetail == nil || mut.gen != m.input.preSplitDetail.gen ||
-		mut.gen == m.detail.gen {
-		return nil
-	}
-	return m.input.preSplitDetail.refetch(m.api)
 }
 
 func combineCmds(first, second tea.Cmd) tea.Cmd {
@@ -1430,6 +1616,9 @@ func (m Model) markSearchSplitDetailOwned() Model {
 }
 
 func (m Model) followHighlightedIssueIfNeeded(prior tea.Cmd) (Model, tea.Cmd) {
+	if m.attention.returnToAttention {
+		return m, prior
+	}
 	iss, ok := pickHighlightedIssue(m.list)
 	if !ok {
 		return m, prior
@@ -1606,6 +1795,15 @@ func (m Model) detailPaneVisible() bool {
 	return m.detailIsActive()
 }
 
+// detailRefreshEligible reports whether an open detail should receive
+// background freshness reads. Stacked Help retains the detail it covers, and
+// split layout keeps its detail current regardless of focus or overlay.
+func (m Model) detailRefreshEligible() bool {
+	return m.view == viewDetail ||
+		(m.view == viewHelp && m.prevView == viewDetail) ||
+		m.layout == splitlayout.Split
+}
+
 // listIsActive is the focusList counterpart of detailIsActive. In
 // stacked layout it's m.view == viewList; in split layout it's
 // m.focus == focusList.
@@ -1688,10 +1886,22 @@ func (m Model) routeFormMutation(mut mutationDoneMsg) (tea.Model, tea.Cmd) {
 	if mut.formGen != m.input.formGen {
 		return m, nil
 	}
+	if m.input.kind == inputDatesForm && isRevisionConflict(mut.err) && mut.resp != nil && mut.resp.Issue != nil {
+		return m.reloadDatesForm(*mut.resp.Issue), nil
+	}
 	if mut.err != nil {
 		m.input.saving = false
 		m.input.err = mut.kind + " failed: " + mut.err.Error()
-		return m, nil
+		if m.input.kind == inputBodyEditForm && isRevisionConflict(mut.err) {
+			m.input.err = bodyEditConflictMessage
+		}
+		if m.input.kind == inputRecurrenceForm {
+			m.input.err = fmt.Sprintf(successTemplates[mut.kind].failure, mut.err.Error())
+			if isRevisionConflict(mut.err) {
+				return m, tea.Batch(m.reportShownError(mut.kind), m.scheduleDetailRefresh())
+			}
+		}
+		return m, m.reportShownError(mut.kind)
 	}
 	if m.input.kind == inputNewIssueForm {
 		m.input = inputState{}
@@ -1717,12 +1927,20 @@ func (m Model) routeFormMutation(mut mutationDoneMsg) (tea.Model, tea.Cmd) {
 	}
 	target := m.input.target
 	formKind := m.input.kind
+	if formKind == inputDeleteForm {
+		next, cmd := m.finishDelete(target)
+		if mutAffectsLabelCounts(mut) {
+			refreshed, cmd := batchLabelRefresh(next, cmd, mut)
+			return refreshed, withConnGen(cmd, m.connGen)
+		}
+		return next, cmd
+	}
 	m.input = inputState{}
 	// Hand off to the existing per-view mutation routing so the
 	// detail's body / comments list updates. Re-classify as if it
 	// came from detail (gen=current detail gen) so existing
 	// applyMutation logic kicks in.
-	if formKind == inputCloseForm {
+	if formKind == inputCloseForm || formKind == inputDatesForm || formKind == inputRecurrenceForm {
 		mut.origin = target.origin
 		mut.gen = target.detailGen
 	} else {
@@ -1746,6 +1964,15 @@ func (m Model) routeFormMutation(mut mutationDoneMsg) (tea.Model, tea.Cmd) {
 // status line. The textarea is NOT repopulated — preserves what the
 // user typed before the editor opened.
 func (m Model) routeEditorReturn(msg editorReturnedMsg) (Model, tea.Cmd) {
+	if f := m.cron.form; f != nil && msg.formGen != 0 && msg.formGen == f.formGen {
+		if msg.err != nil {
+			f.general = "editor: " + msg.err.Error()
+		} else {
+			f.val[f.focus] = msg.content
+			f.validate()
+		}
+		return m, nil
+	}
 	if msg.formGen == 0 {
 		return m, nil
 	}
@@ -1841,7 +2068,7 @@ func (m Model) commitInput() (Model, tea.Cmd) {
 	return m, nil
 }
 
-// commitFilterForm reads the four filter axes off the form and
+// commitFilterForm reads the five filter axes off the form and
 // applies them to lm.filter as a single atomic update. Cursor and
 // selectedUID are reset so the next render lands on a fresh row
 // (the prior selection may no longer match the new filter, and a
@@ -1854,12 +2081,24 @@ func (m Model) commitInput() (Model, tea.Cmd) {
 // the filter" intent overrides the implicit "follow the same issue
 // across refetches" intent.
 func (m Model) commitFilterForm(form inputState) (Model, tea.Cmd) {
+	if form.fieldValue(fieldStatus) == "closed" && form.fieldValue(fieldDate) != "any" {
+		form.err = "Today and Scheduled show open issues only"
+		m.input = form
+		return m, nil
+	}
+	prevPID, prevUID, prevHas := highlightedIdentity(m.list)
+	previousSearch := m.list.filter.Search
 	m.list.filter = ListFilter{
 		Status: form.fieldValue(fieldStatus),
 		Owner:  strings.TrimSpace(form.fieldValue(fieldOwner)),
 		Search: strings.TrimSpace(form.fieldValue(fieldSearch)),
 		Labels: normalizeLabels(form.fieldValue(fieldLabels)),
+		Date:   form.fieldValue(fieldDate),
 	}
+	if m.list.filter.Date == "any" {
+		m.list.filter.Date = ""
+	}
+	m.list.filter = m.list.filter.stampDay()
 	// "all" is the surface label for "no Status filter"; the wire
 	// expects an empty string.
 	if m.list.filter.Status == "all" {
@@ -1869,7 +2108,47 @@ func (m Model) commitFilterForm(form inputState) (Model, tea.Cmd) {
 	m.list.selectedUID = ""
 	m.list.status = ""
 	m.input = inputState{}
-	return m, nil
+	m, cmd := m.reconcileSplitDetailAfterRefetch(prevPID, prevUID, prevHas)
+	cmd = combineCmds(cmd, m.checkDateFilter())
+	if m.list.filter.Search != previousSearch {
+		var searchCmd tea.Cmd
+		m, searchCmd = m.submitSearch()
+		cmd = combineCmds(cmd, searchCmd)
+	}
+	return m, cmd
+}
+
+type dateFilterCheckedMsg struct {
+	connGen  uint64
+	checkGen uint64
+	mode     string
+	err      error
+}
+
+func (m Model) isCurrentDateFilterCheck(result dateFilterCheckedMsg) bool {
+	return !m.staleConnMsg(result.connGen) && m.dateFilterCheckGen == result.checkGen && m.list.filter.Date == result.mode
+}
+
+type dateFilterAPI interface {
+	CheckDateFilter(context.Context) error
+}
+
+func (m *Model) checkDateFilter() tea.Cmd {
+	m.dateFilterCheckGen++
+	api, ok := m.api.(dateFilterAPI)
+	if !ok || m.list.filter.Date == "" {
+		return nil
+	}
+	return dateFilterCheckCommand(api, dateFilterCheckedMsg{connGen: m.connGen, checkGen: m.dateFilterCheckGen, mode: m.list.filter.Date})
+}
+
+func dateFilterCheckCommand(api dateFilterAPI, result dateFilterCheckedMsg) tea.Cmd {
+	return func() tea.Msg {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		result.err = api.CheckDateFilter(ctx)
+		return result
+	}
 }
 
 // commitFormInput handles canonical ctrl+o and compatible ctrl+s on a
@@ -1888,11 +2167,20 @@ func (m Model) commitFormInput(kind inputKind) (Model, tea.Cmd) {
 	if kind == inputNewIssueForm {
 		return m.commitNewIssueForm()
 	}
+	if kind == inputDatesForm {
+		return m.commitDatesForm()
+	}
+	if kind == inputDeleteForm {
+		return m.commitDeleteForm()
+	}
+	if kind == inputRecurrenceForm {
+		return m.commitRecurrenceForm()
+	}
 	if kind == inputCloseForm {
 		in, err := closeInputFromForm(m.input, m.list.actor)
 		if err != nil {
 			m.input.err = err.Error()
-			return m, nil
+			return m, m.reportShownError("close")
 		}
 		if m.undoCloseEntryID != 0 {
 			return m.dispatchUndoEvidenceClose(in)
@@ -1911,7 +2199,7 @@ func (m Model) commitFormInput(kind inputKind) (Model, tea.Cmd) {
 			m.input.target.forceReply = false
 		}
 		if (m.input.target.replyKind == "confirm" || m.input.target.replyKind == "refute") && utf8.RuneCountInString(strings.Join(strings.Fields(rawBuf), " ")) < 40 {
-			m.input.err = "confirm/refute need at least 40 evidence characters"
+			m.input.err = "Confirm and refute replies need at least 40 characters of evidence"
 			return m, nil
 		}
 		if m.input.target.idempotencyKey == "" || rawBuf != m.input.target.submittedBody || m.input.target.replyKind != m.input.target.submittedKind {
@@ -1965,12 +2253,12 @@ func (m Model) commitNewIssueForm() (Model, tea.Cmd) {
 	title := m.input.fieldValue(fieldTitle)
 	if strings.TrimSpace(title) == "" {
 		m.input.err = "title is required"
-		return m, nil
+		return m, m.reportShownError("create")
 	}
 	body, err := newIssueBodyFromForm(m.input.fields, m.list.actor)
 	if err != nil {
 		m.input.err = err.Error()
-		return m, nil
+		return m, m.reportShownError("create")
 	}
 	m.input.saving = true
 	m.input.err = ""
@@ -2103,16 +2391,21 @@ func dispatchFormAddComment(
 	}
 }
 
+// bodyEditConflictMessage is what the body editor shows when the daemon
+// refuses a save because the title or body changed after the editor opened.
+// The typed text stays in the form so it can be copied out.
+const bodyEditConflictMessage = "The title or body changed since you opened the editor; nothing was saved. Copy your text, press esc, and reopen to see the current body."
+
 // dispatchFormEditBody is the form-side EditBody dispatch. Same
 // shape as dispatchFormAddComment.
 func dispatchFormEditBody(
 	api detailAPI, target formTarget, body, actor string, formGen int64,
 ) tea.Cmd {
-	pid, ref := target.projectID, target.issueShortID
+	pid, ref, expected := target.projectID, target.issueShortID, target.contentRevision
 	return func() tea.Msg {
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
-		resp, err := api.EditBody(ctx, pid, ref, body, actor)
+		resp, err := api.EditBody(ctx, pid, ref, body, actor, &expected)
 		return mutationDoneMsg{
 			origin: "form", kind: "form.body.edit", formGen: formGen,
 			resp: resp, err: err,
@@ -2120,32 +2413,26 @@ func dispatchFormEditBody(
 	}
 }
 
-// cancelInput restores any pre-open filter snapshot (bars + filter
-// modal) and closes the input — undoing every live keystroke the
-// user typed. Panel-local prompts and centered forms (other than the
-// filter modal) have no live mirror, so cancel is just close.
-//
-// The filter form's commit ALSO writes lm.filter, so a cancel that
-// arrives BEFORE the commit only needs to clear the open form (no
-// snapshot restore is needed because the filter never moved). The
-// preFilter restore here is a no-op in that case but kept symmetric
-// with the bar path so any future "live preview" mode plugs in
-// without changing this code.
+// cancelInput restores the search bar's pre-open filter and selection
+// and closes the input — undoing every live keystroke the user typed.
+// Panel-local prompts and centered forms, the filter modal included, have
+// no live mirror: the filter form writes lm.filter only on commit, so
+// cancelling it just closes it.
 func (m Model) cancelInput() (Model, tea.Cmd) {
 	searchCanceled := m.input.kind.isCommandBar()
 	restoreSplitDetail := searchCanceled && m.input.restoreSplitDetail
 	preSplitDetail := m.input.preSplitDetail
 	if searchCanceled {
-		m.list.filter = m.input.preFilter
+		// Keep the day applyFetched pinned since the bar opened.
+		pre := m.input.preFilter
+		pre.Day = m.list.filter.Day
+		m.list.filter = pre
 		snapshot := m.input.preListSelection
 		m.list.cursor = snapshot.cursor
 		m.list.windowStart = snapshot.windowStart
 		m.list.selectedUID = snapshot.selectedUID
 		m.list.selectedProjectID = snapshot.selectedProjectID
 		m.list = m.list.restoreCursorToSelection()
-	} else if m.input.kind == inputFilterForm {
-		m.list.filter = m.input.preFilter
-		m.list = m.list.clampCursorToFilter()
 	}
 	m.input = inputState{}
 	m.undoCloseEntryID = 0
@@ -2170,7 +2457,7 @@ func snapshotListSelection(lm listModel) listSelectionSnapshot {
 
 func (m Model) requestInputCancel() (Model, tea.Cmd) {
 	if m.input.saving &&
-		(m.input.kind == inputCommentForm || m.input.kind == inputNewIssueForm) {
+		(m.input.kind == inputCommentForm || m.input.kind == inputNewIssueForm || m.input.kind == inputDeleteForm) {
 		return m, nil
 	}
 	switch {
@@ -2200,30 +2487,38 @@ func (m Model) routeGlobalKey(msg tea.KeyPressMsg) (Model, tea.Cmd, bool) {
 	if !m.canQuit() {
 		return m, nil, false
 	}
+	if m.keymap.Tabs.matches(msg) && !m.list.pendingPriority && (m.view == viewList || m.view == viewDetail || m.view == viewCron && !m.cron.help) {
+		return m.switchCronTab(msg.String()), nil, true
+	}
 	// ctrl+c bypasses the confirm modal — fast quit for power users.
 	if msg.String() == "ctrl+c" {
+		m.detail.cancelReads()
 		return m, tea.Quit, true
 	}
 	if m.keymap.Quit.matches(msg) {
 		if m.opts.SkipQuitConfirm {
+			m.detail.cancelReads()
 			return m, tea.Quit, true
 		}
 		m.modal = modalQuitConfirm
 		return m, nil, true
 	}
 	if m.keymap.Daemons.matches(msg) {
+		m, attentionCmd := m.prepareAttentionGlobalExit()
 		m = m.prepareCredentialsGlobalExit()
 		next, cmd := m.transitionToDaemons()
-		return next, cmd, true
+		return next, combineCmds(attentionCmd, cmd), true
 	}
 	if m.keymap.Federation.matches(msg) {
+		m, attentionCmd := m.prepareAttentionGlobalExit()
 		m = m.prepareCredentialsGlobalExit()
 		next, cmd := m.transitionToFederation()
-		return next, cmd, true
+		return next, combineCmds(attentionCmd, cmd), true
 	}
 	if m.keymap.Credentials.matches(msg) {
+		m, attentionCmd := m.prepareAttentionGlobalExit()
 		next, cmd := m.transitionToCredentials()
-		return next, cmd, true
+		return next, combineCmds(attentionCmd, cmd), true
 	}
 	if m.view == viewEmpty {
 		if msg.String() == "esc" && m.prevView == viewDaemons {
@@ -2232,20 +2527,30 @@ func (m Model) routeGlobalKey(msg tea.KeyPressMsg) (Model, tea.Cmd, bool) {
 		}
 		return m, nil, true
 	}
+	if m.keymap.Attention.matches(msg) && m.view != viewEmpty && m.view != viewHelp {
+		if m.view == viewAttention {
+			next, cmd := m.prepareAttentionGlobalExit()
+			return next, cmd, true
+		}
+		next, cmd := m.transitionToAttention()
+		return next, cmd, true
+	}
 	if m.keymap.Help.matches(msg) {
 		m = m.prepareCredentialsGlobalExit()
 		next, helpCmd := m.toggleHelp()
 		return next, helpCmd, true
 	}
 	if m.keymap.Inbox.matches(msg) {
+		m, attentionCmd := m.prepareAttentionGlobalExit()
 		m = m.prepareCredentialsGlobalExit()
 		next, cmd := m.toggleInbox()
-		return next, cmd, true
+		return next, combineCmds(attentionCmd, cmd), true
 	}
 	if m.keymap.Projects.matches(msg) {
+		m, attentionCmd := m.prepareAttentionGlobalExit()
 		m = m.prepareCredentialsGlobalExit()
 		next, cmd := m.transitionToProjects()
-		return next, cmd, true
+		return next, combineCmds(attentionCmd, cmd), true
 	}
 	if m.keymap.ToggleLayout.matches(msg) {
 		next, cmd := m.toggleLayout()
@@ -2292,16 +2597,26 @@ func (m Model) routeGlobalKey(msg tea.KeyPressMsg) (Model, tea.Cmd, bool) {
 // In stacked layout the function is a no-op (the layout has only
 // one pane; tab/esc retain their per-view meanings).
 func (m Model) routeLayoutFocusKey(msg tea.KeyPressMsg) (Model, tea.Cmd, bool) {
-	if m.layout != splitlayout.Split {
+	if m.layout != splitlayout.Split || (m.view != viewList && m.view != viewDetail) {
 		return m, nil, false
 	}
 	if m.focus == focusList && msg.String() == "tab" && m.detail.issue != nil {
 		m.focus = focusDetail
 		return m, nil, true
 	}
+	if m.focus == focusDetail && msg.String() == "tab" && m.attention.returnToAttention {
+		m, cmd := m.prepareAttentionListNavigation()
+		m.focus = focusList
+		m.view = viewList
+		return m, cmd, true
+	}
 	if m.focus == focusDetail && msg.String() == "esc" {
 		if len(m.detail.navStack) > 0 {
 			return m, nil, false
+		}
+		if m.attention.returnToAttention {
+			next, cmd := m.returnFromAttentionDetail()
+			return next, cmd, true
 		}
 		m.focus = focusList
 		m.view = viewList
@@ -2315,6 +2630,10 @@ func (m Model) routeLayoutFocusKey(msg tea.KeyPressMsg) (Model, tea.Cmd, bool) {
 // whatever view the user came from. prevView is preserved so the round
 // trip is reversible — q from viewHelp still quits per routeGlobalKey.
 func (m Model) toggleHelp() (Model, tea.Cmd) {
+	if m.view == viewCron {
+		m.cron.help = !m.cron.help
+		return m, nil
+	}
 	if m.view == viewHelp {
 		m.view = m.prevView
 		return m, nil
@@ -2354,14 +2673,42 @@ func (m Model) routeSSE(msg tea.Msg) (tea.Model, tea.Cmd, bool) {
 	case refetchTickMsg:
 		next, cmd := m.handleRefetchTick()
 		return next, cmd, true
+	case dayTickMsg:
+		var cmd tea.Cmd
+		if m.list.filter.Date != "" && m.list.filter.Day != renderNow().Format(time.DateOnly) {
+			m, cmd = m.refreshListDay(nil)
+		}
+		return m, combineCmds(cmd, dayTick()), true
 	case toastExpiredMsg:
 		next, cmd := m.handleToastExpired()
+		return next, cmd, true
+	case detailRefreshTickMsg:
+		next, cmd := m.handleDetailRefreshTick(msg)
 		return next, cmd, true
 	case detailFollowTickMsg:
 		next, cmd := m.handleDetailFollowTick(msg)
 		return next, cmd, true
 	}
 	return m, nil, false
+}
+
+// refreshListDay applies edit to the list, re-filters relative dates, and
+// keeps selection and split detail on the issue that was highlighted before.
+func (m Model) refreshListDay(edit func(listModel) listModel) (Model, tea.Cmd) {
+	prevPID, prevUID, prevHas := highlightedIdentity(m.list)
+	m = m.editListDay(edit)
+	return m.reconcileSplitDetailAfterRefetch(prevPID, prevUID, prevHas)
+}
+
+// editListDay applies edit to the list and re-filters relative dates, leaving
+// the split detail pane to the caller.
+func (m Model) editListDay(edit func(listModel) listModel) Model {
+	m.list = m.list.syncSelection(m.list.visibleRows())
+	if edit != nil {
+		m.list = edit(m.list)
+	}
+	m.list = m.list.refreshDay()
+	return m
 }
 
 func (m Model) staleConnMsg(gen uint64) bool {
@@ -2497,6 +2844,9 @@ func cacheKeysEqual(a, b cacheKey) bool {
 func (m Model) handleEventReceived(msg eventReceivedMsg) (tea.Model, tea.Cmd) {
 	cmds := []tea.Cmd{m.waitForSSE()}
 	if m.eventAffectsView(msg) {
+		if strings.HasPrefix(msg.eventType, "cron.") || msg.eventType == "project.merged" || msg.eventType == "project.removed" || msg.eventType == "project.restored" || m.cronParentEvent(msg) {
+			m.cron.events++
+		}
 		m.cache.markStale()
 		if !m.pendingRefetch {
 			m.pendingRefetch = true
@@ -2561,8 +2911,8 @@ func (m Model) eventAffectsView(msg eventReceivedMsg) bool {
 // All four run because the event-kind alone isn't enough to know which
 // tab needs refreshing — for example, issue.commented refreshes
 // comments but issue.linked refreshes links, and issue.relabeled
-// touches the body header. Refetching all four is cheap (the daemon
-// has these in cache) and keeps every tab fresh without a kind switch.
+// touches the body header. Coalescing all four keeps every tab fresh
+// without overlapping batches or restarting useful in-flight reads.
 //
 // The match normally requires projectID and the watched issue's UID to
 // align with the event's subject — UID is canonical and the
@@ -2580,15 +2930,8 @@ func (m Model) eventAffectsView(msg eventReceivedMsg) bool {
 // prior projection dropped that endpoint. Project lifecycle events match the
 // endpoint's displayed project ID when available. Each fetch is tagged with
 // the current detail-open gen so applyFetched drops it if the user navigates.
-func (m Model) maybeRefetchOpenDetail(msg eventReceivedMsg) tea.Cmd {
+func (m *Model) maybeRefetchOpenDetail(msg eventReceivedMsg) tea.Cmd {
 	if m.api == nil {
-		return nil
-	}
-	// Detail is open if either the stacked view shows detail OR the
-	// split layout has a detail issue loaded (regardless of focus —
-	// the pane is visible either way and any SSE invalidation should
-	// keep it fresh).
-	if m.view != viewDetail && m.layout != splitlayout.Split {
 		return nil
 	}
 	if m.detail.issue == nil {
@@ -2599,20 +2942,16 @@ func (m Model) maybeRefetchOpenDetail(msg eventReceivedMsg) tea.Cmd {
 	if msg.projectID != m.detail.scopePID && !commentMatch && !relationLifecycleMatch {
 		return nil
 	}
-	projectCommentArrival := msg.eventType == "issue.snapshot" || (m.issueScoped && msg.eventType == "issue.commented")
-	pid := m.detail.scopePID
+	projectCommentArrival := msg.eventType == "issue.snapshot" || msg.eventType == "issue.restated" || (m.issueScoped && msg.eventType == "issue.commented")
+	// Refresh events for this recurrence, retrying when its read failed.
+	recurrenceChange := m.detail.issue.RecurrenceID != nil && strings.HasPrefix(msg.eventType, "recurrence.") &&
+		(m.detail.recurrenceErr != nil || (m.detail.recurrence != nil && msg.recurrenceUID == m.detail.recurrence.UID))
 	ref := m.detail.issue.ShortID
 	uid := m.detail.issue.UID
-	if !msg.matchesIssue(ref, uid) && !commentMatch && !relationLifecycleMatch && !projectCommentArrival {
+	if !msg.matchesIssue(ref, uid) && !commentMatch && !relationLifecycleMatch && !projectCommentArrival && !recurrenceChange {
 		return nil
 	}
-	gen := m.detail.gen
-	return tea.Batch(
-		fetchIssue(m.api, pid, ref, gen),
-		fetchComments(m.api, pid, ref, gen),
-		fetchEvents(m.api, pid, ref, gen),
-		fetchLinks(m.api, pid, ref, gen),
-	)
+	return m.scheduleDetailRefresh()
 }
 
 // matchesIssue reports whether the event names the watched issue.
@@ -2652,32 +2991,41 @@ func (msg eventReceivedMsg) matchesIssue(ref, uid string) bool {
 
 func (msg eventReceivedMsg) matchesCommentInDetail(comments []CommentEntry) bool {
 	switch msg.eventType {
-	case "issue.commented", "issue.comment_edited", "issue.snapshot":
+	case "issue.commented", "issue.comment_edited", "issue.created", "issue.snapshot", "issue.restated":
 	default:
 		return false
 	}
-	matches := func(uid string) bool {
-		return uid != "" && (uid == msg.commentUID || slices.Contains(msg.snapshotCommentUIDs, uid))
-	}
 	for _, comment := range comments {
-		if matches(comment.UID) {
+		if msg.matchesCommentUID(comment.UID) {
 			return true
 		}
-		if comment.Reply != nil && matches(comment.Reply.UID) {
+		if comment.Reply != nil && msg.matchesCommentUID(comment.Reply.UID) {
 			return true
 		}
 		for _, backlink := range comment.Backlinks {
-			if matches(backlink.UID) {
+			if msg.matchesCommentUID(backlink.UID) {
 				return true
 			}
+		}
+		if slices.Contains(msg.replyToUIDs, comment.UID) {
+			return true
 		}
 	}
 	return false
 }
 
+func (msg eventReceivedMsg) matchesCommentUID(uid string) bool {
+	if uid == "" || uid == msg.commentUID {
+		return uid != ""
+	}
+	return slices.Contains(msg.commentUIDs, uid)
+}
+
 func (msg eventReceivedMsg) matchesRelationLifecycleInDetail(comments []CommentEntry, detailProjectID int64) bool {
 	switch msg.eventType {
-	case "issue.restored", "project.restored":
+	case "issue.restored", "issue.restated", "project.restored":
+		// A whole copy can delete or restore its issue without carrying the
+		// comment this detail refers to.
 		// The restore may make an endpoint visible again after a prior detail
 		// refresh removed its backlink or stripped IssueUID from a removed
 		// reply projection, so no current endpoint can identify what was restored.
@@ -2783,9 +3131,7 @@ func (msg eventReceivedMsg) parentLinkEndpointUIDs() (fromUID, toUID string, ok 
 }
 
 // handleRefetchTick fires after the debounce window. Clears the
-// pending flag and dispatches a refetch when the cache is stale; if a
-// race cleared the stale flag (e.g., a manual filter change refetched
-// already), the tick is a no-op so we don't spin a redundant request.
+// pending flag and refetches when the cache is stale.
 func (m Model) handleRefetchTick() (tea.Model, tea.Cmd) {
 	m.pendingRefetch = false
 	if !m.cache.isStale() {
@@ -2805,6 +3151,7 @@ func (m Model) handleRefetchTick() (tea.Model, tea.Cmd) {
 // makes the SSE id: line on this frame the authoritative resume
 // cursor, so resetRequiredMsg deliberately carries no payload.
 func (m Model) handleResetRequired(_ resetRequiredMsg) (tea.Model, tea.Cmd) {
+	m.cron.events++
 	m.cache.drop()
 	m.pendingRefetch = false
 	m.projectsStale = false
@@ -2835,30 +3182,21 @@ func (m Model) handleResetRequired(_ resetRequiredMsg) (tea.Model, tea.Cmd) {
 	return m, tea.Batch(cmds...)
 }
 
-// refetchOpenDetail batches the four detail fetches when the user is
-// looking at a detail pane. Used by reset_required and any other path
-// that needs to repopulate the open issue without an issue-targeted
-// SSE event to drive maybeRefetchOpenDetail.
+// refetchOpenDetail batches the four detail fetches for an eligible pane.
+// Used by reset_required and paths that need to repopulate the open issue
+// without an issue-targeted SSE event to drive maybeRefetchOpenDetail.
 //
 // In M6 split layout the detail pane is always visible when an
 // issue is loaded (regardless of focus), so the same fetch fires
 // to keep it fresh even while focus is on the list.
-func (m Model) refetchOpenDetail() tea.Cmd {
+func (m *Model) refetchOpenDetail() tea.Cmd {
 	if m.api == nil || m.detail.issue == nil {
 		return nil
 	}
-	if m.view != viewDetail && m.layout != splitlayout.Split {
+	if !m.detailRefreshEligible() {
 		return nil
 	}
-	pid := m.detail.scopePID
-	ref := m.detail.issue.ShortID
-	gen := m.detail.gen
-	return tea.Batch(
-		fetchIssue(m.api, pid, ref, gen),
-		fetchComments(m.api, pid, ref, gen),
-		fetchEvents(m.api, pid, ref, gen),
-		fetchLinks(m.api, pid, ref, gen),
-	)
+	return m.detail.refetch(m.api)
 }
 
 // handleToastExpired clears m.toast iff the active toast is past its
@@ -2888,18 +3226,29 @@ const toastResyncedTTL = 2 * time.Second
 // resynced toast because the user has to act on the hint, not just notice.
 const toastNoBindingTTL = 3 * time.Second
 
+// tickAfter builds every timer command in this package. Production uses
+// tea.Tick. Tests that run commands inline replace it so a timer does not
+// hold the test for its real duration.
+var tickAfter = tea.Tick
+
+// dayTick checks the wall clock within a minute of resuming from suspend.
+// A fixed interval also avoids constructing midnight inside a DST gap.
+func dayTick() tea.Cmd {
+	return tickAfter(time.Minute, func(time.Time) tea.Msg { return dayTickMsg{} })
+}
+
 // debouncedRefetch returns a tea.Cmd that emits refetchTickMsg after d.
 // The TEA loop receives the message, checks the cache, and dispatches
 // the actual list refetch via lm.refetchCmd.
 func debouncedRefetch(d time.Duration) tea.Cmd {
-	return tea.Tick(d, func(time.Time) tea.Msg { return refetchTickMsg{} })
+	return tickAfter(d, func(time.Time) tea.Msg { return refetchTickMsg{} })
 }
 
 // toastExpireCmd schedules a toastExpiredMsg at d. The Update branch
 // double-checks the wall clock before clearing the toast so a fresher
 // toast cannot be cut short by an earlier timer.
 func toastExpireCmd(d time.Duration) tea.Cmd {
-	return tea.Tick(d, func(time.Time) tea.Msg { return toastExpiredMsg{} })
+	return tickAfter(d, func(time.Time) tea.Msg { return toastExpiredMsg{} })
 }
 
 // canQuit reports whether a global keystroke (q, ?, R) should be
@@ -2907,6 +3256,12 @@ func toastExpireCmd(d time.Duration) tea.Cmd {
 // /forms) or a confirm modal (quit or draft discard) is open. Both
 // gates redirect global keys into the field instead of firing.
 func (m Model) canQuit() bool {
+	if m.view == viewFederation && m.federation.mode == federationModeSpokeName {
+		return false
+	}
+	if m.view == viewCron && (m.cron.filtering || m.cron.form != nil) {
+		return false
+	}
 	if m.modal != modalNone {
 		return false
 	}
@@ -2927,16 +3282,36 @@ func (m Model) canQuit() bool {
 // (roborev #111 finding 1).
 func (m Model) routeModalKey(msg tea.KeyPressMsg) (Model, tea.Cmd) {
 	if msg.String() == "ctrl+c" {
+		m.detail.cancelReads()
 		return m, tea.Quit
 	}
 	switch m.modal {
 	case modalQuitConfirm:
 		switch msg.String() {
 		case "y", "Y":
+			m.detail.cancelReads()
 			return m, tea.Quit
 		case "n", "N", "esc":
 			m.modal = modalNone
 			return m, nil
+		}
+	case modalDiscardCronJob:
+		switch msg.String() {
+		case "y", "Y":
+			m.modal, m.cron.form = modalNone, nil
+			return m, nil
+		case "n", "N", "esc":
+			m.modal = modalNone
+			return m, nil
+		}
+	case modalMoveIssue:
+		return m.routeMoveModalKey(msg)
+	case modalReopenBacklog:
+		switch msg.String() {
+		case "y", "Y":
+			return m.confirmReopenBacklog()
+		case "n", "N", "esc":
+			return m.cancelReopenBacklog(), nil
 		}
 	case modalDiscardComment, modalDiscardNewIssue:
 		switch msg.String() {
@@ -2974,10 +3349,12 @@ func (m Model) handleOpenDetail(msg openDetailMsg) (tea.Model, tea.Cmd) {
 	if m.api == nil {
 		return m, nil
 	}
-	return m, m.fetchOpenDetail()
+	cmd := m.fetchOpenDetail()
+	return m, cmd
 }
 
 func (m Model) seedOpenDetail(iss Issue) Model {
+	m.detail.cancelReads()
 	pid := detailProjectID(iss, m.scope)
 	m.nextGen++
 	// Reset on open is the spec — no per-issue scroll memory.
@@ -3006,19 +3383,11 @@ func (m Model) seedOpenDetail(iss Issue) Model {
 	return m
 }
 
-func (m Model) fetchOpenDetail() tea.Cmd {
+func (m *Model) fetchOpenDetail() tea.Cmd {
 	if m.api == nil || m.detail.issue == nil {
 		return nil
 	}
-	iss := *m.detail.issue
-	pid := m.detail.scopePID
-	gen := m.detail.gen
-	return tea.Batch(
-		fetchIssue(m.api, pid, iss.ShortID, gen),
-		fetchComments(m.api, pid, iss.ShortID, gen),
-		fetchEvents(m.api, pid, iss.ShortID, gen),
-		fetchLinks(m.api, pid, iss.ShortID, gen),
-	)
+	return m.detail.refetch(m.api)
 }
 
 // handleJumpDetail performs an Enter-jump from the detail view to a
@@ -3063,7 +3432,8 @@ func (m Model) handleJumpDetail(msg jumpDetailMsg) (tea.Model, tea.Cmd) {
 		// or 404s. No-op the jump instead of navigating to the wrong issue.
 		return m, nil
 	}
-	prior := m.detail
+	m.detail.cancelReads()
+	prior := cloneDetailModel(m.detail)
 	prior.navStack = nil
 	m.nextGen++
 	gen := m.nextGen
@@ -3088,13 +3458,8 @@ func (m Model) handleJumpDetail(msg jumpDetailMsg) (tea.Model, tea.Cmd) {
 		linksLoading:       true,
 	}
 	m.detail = m.applyDetailViewportCache(next)
-	cmds := []tea.Cmd{
-		fetchIssue(m.api, pid, msg.ref, gen),
-		fetchComments(m.api, pid, msg.ref, gen),
-		fetchEvents(m.api, pid, msg.ref, gen),
-		fetchLinks(m.api, pid, msg.ref, gen),
-	}
-	return m, tea.Batch(cmds...)
+	cmd := m.detail.fetchDetail(m.api, msg.ref)
+	return m, cmd
 }
 
 // jumpProjectID resolves the project_id the jump's fetches should run
@@ -3148,6 +3513,7 @@ func (m Model) dispatchToView(msg tea.Msg) (tea.Model, tea.Cmd) {
 	if isDetailFetchMsg(msg) {
 		var cmd tea.Cmd
 		m.detail, cmd = m.detail.Update(msg, m.keymap, m.api)
+		m = m.syncAttentionReturnDetail(msg)
 		return m, withConnGen(cmd, m.connGen)
 	}
 	if _, isKey := msg.(tea.KeyPressMsg); isKey && m.view != viewList && m.view != viewDetail {
@@ -3279,8 +3645,14 @@ func isDetailFetchMsg(msg tea.Msg) bool {
 // observe the detail pane following the cursor without standing up
 // an http server.
 func (m Model) scheduleDetailFollow() (Model, tea.Cmd) {
+	if m.attention.returnToAttention {
+		return m, nil
+	}
+	m.detail.cancelReads()
 	iss, ok := pickHighlightedIssue(m.list)
 	if !ok {
+		m.nextDetailFollowGen++
+		m.detail = m.applyDetailViewportCache(newDetailModel())
 		return m, nil
 	}
 	pid := detailProjectID(iss, m.scope)
@@ -3305,7 +3677,7 @@ func (m Model) scheduleDetailFollow() (Model, tea.Cmd) {
 	m = m.markSearchSplitDetailOwned()
 	m.nextDetailFollowGen++
 	tickGen := m.nextDetailFollowGen
-	return m, tea.Tick(detailFollowDebounce, func(time.Time) tea.Msg {
+	return m, tickAfter(detailFollowDebounce, func(time.Time) tea.Msg {
 		return detailFollowTickMsg{gen: tickGen}
 	})
 }
@@ -3323,21 +3695,14 @@ const detailFollowDebounce = 75 * time.Millisecond
 // cursor change can drop this one's response too via applyFetched's
 // gen check.
 func (m Model) handleDetailFollowTick(msg detailFollowTickMsg) (Model, tea.Cmd) {
-	if msg.gen != m.nextDetailFollowGen {
+	if m.attention.returnToAttention || msg.gen != m.nextDetailFollowGen {
 		return m, nil
 	}
 	if m.api == nil || m.detail.issue == nil {
 		return m, nil
 	}
-	pid := m.detail.scopePID
-	ref := m.detail.issue.ShortID
-	gen := m.detail.gen
-	return m, tea.Batch(
-		fetchIssue(m.api, pid, ref, gen),
-		fetchComments(m.api, pid, ref, gen),
-		fetchEvents(m.api, pid, ref, gen),
-		fetchLinks(m.api, pid, ref, gen),
-	)
+	cmd := m.detail.refetch(m.api)
+	return m, cmd
 }
 
 // View wraps viewContent in the declarative tea.View that Bubble Tea
@@ -3381,7 +3746,7 @@ func (m Model) viewContent() string {
 	// after a resize below threshold (roborev #250). Without this the
 	// modal would silently disappear and the user would be stuck —
 	// pressing q again would only re-trigger the (invisible) modal.
-	if m.width > 0 && m.width < 80 {
+	if m.width > 0 && m.width < tooNarrowWidth {
 		// Auxiliary inventory views render their own narrow-friendly body; every other
 		// view falls back to the "too narrow" hint. Either way an active
 		// modal/form must layer on top — without that, a quit-confirm
@@ -3421,11 +3786,20 @@ func (m Model) viewContent() string {
 
 func (m Model) overlayInputAndModal(body string) string {
 	if m.input.kind.isCenteredForm() {
-		form := renderCenteredForm(m.input, m.width, m.height)
+		var now time.Time
+		if m.input.kind == inputDatesForm || m.input.kind == inputRecurrenceForm {
+			now = m.toastNow()
+		}
+		form := renderCenteredForm(m.input, m.width, m.height, now)
 		body = overlayModal(body, form, m.width, m.height)
 	}
-	if m.modal != modalNone {
-		body = overlayModal(body, renderConfirmModal(m.modal), m.width, m.height)
+	if m.modal == modalReopenBacklog {
+		return m.overlayReopenBacklog(body)
+	}
+	if m.modal == modalMoveIssue {
+		body = overlayModal(body, renderMoveModal(m.move, m.width, m.height), m.width, m.height)
+	} else if m.modal != modalNone {
+		body = overlayModal(body, renderConfirmModal(m.modal, m.reopenPrompt), m.width, m.height)
 	}
 	return body
 }
@@ -3518,8 +3892,16 @@ func (m Model) cacheEntryForPrompt(s inputState) labelCacheEntry {
 // take the full screen regardless of layout.
 func (m Model) viewBody() string {
 	switch m.view {
+	case viewCron:
+		if m.cron.help {
+			return cronHelp(m)
+		}
+		if m.cron.form != nil {
+			return renderCronForm(m)
+		}
+		return renderCron(m)
 	case viewHelp:
-		return renderHelp(m.keymap, m.width, m.list.filter)
+		return renderHelp(m.helpKeymap(), m.width, m.list.filter)
 	case viewEmpty:
 		return renderEmpty(m.width, m.height)
 	case viewProjects:
@@ -3528,6 +3910,8 @@ func (m Model) viewBody() string {
 		return renderDaemons(m)
 	case viewFederation:
 		return renderFederation(m)
+	case viewAttention:
+		return renderAttention(m)
 	case viewCredentials:
 		return renderCredentials(m)
 	}
@@ -3560,6 +3944,9 @@ func (m Model) chrome() viewChrome {
 		daemon:        activeDaemonDisplay(m.activeDaemon),
 		modal:         m.modal,
 		undoAvailable: len(m.undoHistory.entries) > 0,
+		deleteHidden:  m.deleteHidden(),
+		moveHidden:    m.moveHidden(),
+		moveStep:      m.move.step(),
 	}
 }
 
@@ -3572,4 +3959,39 @@ func activeDaemonDisplay(target daemonTarget) string {
 
 type typedCommentAPI interface {
 	AddCommentReply(context.Context, int64, string, string, string, string, string, bool, string) (*MutationResp, error)
+}
+
+// commitSearchResults counts a search first submitted from the results list.
+func (m Model) commitSearchResults() (Model, tea.Cmd) {
+	var counted tea.Cmd
+	if !m.input.searchSubmitted {
+		m, counted = m.submitSearch()
+	}
+	next, cmd := m.commitInput()
+	return next, combineCmds(counted, cmd)
+}
+
+func (m Model) submitSearch() (Model, tea.Cmd) {
+	query := strings.TrimSpace(m.list.filter.Search)
+	if query == "" || query == m.searchCounted {
+		return m, nil
+	}
+	m.searchQuery = query
+	return m.settleSearch()
+}
+
+func (m Model) settleSearch() (Model, tea.Cmd) {
+	if m.searchQuery == "" || m.list.loading || m.list.err != nil {
+		return m, nil
+	}
+	query := strings.TrimSpace(m.list.filter.Search)
+	if query != m.searchQuery {
+		return m, nil
+	}
+	m.searchQuery = ""
+	if len(m.list.visibleRows()) != 0 {
+		return m, nil
+	}
+	m.searchCounted = query
+	return m, m.reportOutcome("search_empty", "")
 }

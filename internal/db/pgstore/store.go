@@ -31,15 +31,22 @@ import (
 // derived from it.
 type Store struct {
 	*sql.DB
-	dsn                          string
-	schema                       string
-	schemaOwner                  string
-	instanceUID                  string
-	readOnly                     bool
-	installedFreshSchema         bool
-	servingConn                  *sql.Conn
-	federationLease              *federationRunnerLeaseState
-	federationLockDB             *sql.DB
+	dsn                  string
+	schema               string
+	schemaOwner          string
+	instanceUID          string
+	readOnly             bool
+	installedFreshSchema bool
+	servingConn          *sql.Conn
+	federationLease      *federationRunnerLeaseState
+	federationLockSlots  chan struct{}
+	federationLockDB     *sql.DB
+	pollWakeDB           *sql.DB
+	// pollWakeCtx ends the wake listeners when Close cancels it; the store
+	// owns its lifetime. The wake bridge reads pollWakeDB from its own
+	// goroutines, so Close keeps the field in place.
+	pollWakeCtx                  context.Context
+	stopPollWake                 context.CancelFunc
 	idempotencyDB                *sql.DB
 	exportQ                      exportQueryer
 	rotationStage                func(context.Context) error
@@ -74,10 +81,16 @@ func (s *Store) Close() error {
 		federationLockErr = s.federationLockDB.Close()
 		s.federationLockDB = nil
 	}
+	var pollWakeErr error
+	if s.pollWakeDB != nil && !s.pollWakeClosed() {
+		s.stopPollWake()
+		pollWakeErr = s.pollWakeDB.Close()
+	}
 	return errors.Join(
 		leaseErr,
 		idempotencyErr,
 		federationLockErr,
+		pollWakeErr,
 		s.DB.Close(),
 	)
 }
@@ -258,13 +271,22 @@ func (s *Store) cacheInstanceUIDIfPresent(ctx context.Context) error {
 	return nil
 }
 
-// ClaimScreenView atomically claims one screen's day across all clients sharing this database.
+// ClaimScreenView atomically claims one screen's day across clients sharing this database.
 func (s *Store) ClaimScreenView(ctx context.Context, screen, day string) (bool, error) {
+	return s.claimTelemetry(ctx, "screen_viewed:"+screen, s.instanceUID+":"+day)
+}
+
+// ReleaseScreenView preserves newer claims when an earlier enqueue fails.
+func (s *Store) ReleaseScreenView(ctx context.Context, screen, day string) error {
+	return s.releaseTelemetry(ctx, "screen_viewed:"+screen, s.instanceUID+":"+day)
+}
+
+func (s *Store) claimTelemetry(ctx context.Context, key, value string) (bool, error) {
 	var claimed bool
 	err := s.RetryTransient(ctx, func() error {
 		result, err := s.ExecContext(ctx, `INSERT INTO meta(key,value) VALUES($1, $2)
    ON CONFLICT(key) DO UPDATE SET value=excluded.value WHERE meta.value <> excluded.value`,
-			"screen_viewed:"+screen, s.instanceUID+":"+day)
+			key, value)
 		if err != nil {
 			return err
 		}
@@ -275,11 +297,10 @@ func (s *Store) ClaimScreenView(ctx context.Context, screen, day string) (bool, 
 	return claimed, err
 }
 
-// ReleaseScreenView preserves newer claims when an earlier enqueue fails.
-func (s *Store) ReleaseScreenView(ctx context.Context, screen, day string) error {
+func (s *Store) releaseTelemetry(ctx context.Context, key, value string) error {
 	return s.RetryTransient(ctx, func() error {
 		_, err := s.ExecContext(ctx, `DELETE FROM meta WHERE key=$1 AND value=$2`,
-			"screen_viewed:"+screen, s.instanceUID+":"+day)
+			key, value)
 		return err
 	})
 }

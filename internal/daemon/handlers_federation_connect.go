@@ -8,7 +8,6 @@ import (
 	"fmt"
 	"io"
 	"net/http"
-	"os"
 	"path/filepath"
 	"strings"
 	"time"
@@ -18,7 +17,7 @@ import (
 	"go.kenn.io/kata/internal/api"
 	"go.kenn.io/kata/internal/config"
 	"go.kenn.io/kata/internal/db"
-	"go.kenn.io/kata/internal/federationsigning"
+	"go.kenn.io/kata/internal/federationsigning/signingpolicy"
 	"go.kenn.io/kata/internal/httpurl"
 	"go.kenn.io/kata/internal/uid"
 	"go.kenn.io/kata/pkg/client/generated"
@@ -48,9 +47,15 @@ func registerFederationBridgeConnect(humaAPI huma.API, cfg ServerConfig) {
 		if err != nil || baseErr != nil || base != hubURL || catalog.Local {
 			return nil, api.NewError(400, "validation", "hub_catalog must select a remote root HTTP(S) origin", "", nil)
 		}
-		token := strings.TrimSpace(catalog.Token)
-		if catalog.TokenEnv != "" {
-			token = strings.TrimSpace(os.Getenv(catalog.TokenEnv))
+		token, err := catalog.ClientToken()
+		if err != nil {
+			message := "selected hub user credential is unavailable"
+			// Source names a daemon-host file or variable; only the reason is
+			// safe to return to the client.
+			if source, ok := errors.AsType[*config.CredentialSourceError](err); ok {
+				message += ": " + source.Reason
+			}
+			return nil, api.NewError(400, "hub_credential_required", message, "", nil)
 		}
 		if token == "" {
 			return nil, api.NewError(400, "hub_credential_required", "selected hub has no user credential", "", nil)
@@ -97,7 +102,11 @@ func registerFederationBridgeConnect(humaAPI huma.API, cfg ServerConfig) {
 		if err := decodeFederationBridgeResponse(resolvedRaw, callErr, &resolved); err != nil {
 			return nil, err
 		}
-		metadataResponse, callErr := bridge.GetProjectFederationWithResponse(ctx, &generated.GetProjectFederationRequestOptions{PathParams: &generated.GetProjectFederationPath{ProjectID: resolved.Project.ID}})
+		relayProtocolVersion := int64(db.RelayProtocolVersion)
+		metadataResponse, callErr := bridge.GetProjectFederationWithResponse(ctx, &generated.GetProjectFederationRequestOptions{
+			PathParams: &generated.GetProjectFederationPath{ProjectID: resolved.Project.ID},
+			Query:      &generated.GetProjectFederationQuery{RelayProtocolVersion: &relayProtocolVersion},
+		})
 		var metadataRaw []byte
 		if metadataResponse != nil {
 			metadataRaw = metadataResponse.Body
@@ -109,14 +118,20 @@ func registerFederationBridgeConnect(humaAPI huma.API, cfg ServerConfig) {
 		if metadata.ProjectID != resolved.Project.ID || metadata.ProjectUID != resolved.Project.UID || !uid.Valid(metadata.ProjectUID) || metadata.ReplayHorizonEventID <= 0 {
 			return nil, api.NewError(409, "hub_project_conflict", "hub returned inconsistent project metadata", "", nil)
 		}
-		if err := federationBridgeProjectCollision(ctx, cfg.DB, metadata.ProjectUID, in.Body.ProjectName); err != nil {
+		localProject, err := federationBridgeProjectCollision(ctx, cfg.DB, metadata.ProjectUID, in.Body.ProjectName)
+		if err != nil {
 			return nil, err
+		}
+		if localProject.ID != 0 {
+			if err := cfg.DB.CheckRelayProjectLinks(ctx, localProject.ID); err != nil {
+				return nil, relayProjectLinksCheckError(err)
+			}
 		}
 		signing, err := federationBridgeSigningSource(ctx, cfg, in, hubURL, metadata.ProjectUID, peer.FederationSigningRequired)
 		if err != nil {
 			return nil, err
 		}
-		body := api.FederationBridgeBody{HubCatalog: catalog.Name, HubURL: hubURL, HubInstanceUID: peer.InstanceUID, HubProjectUID: metadata.ProjectUID, HubProjectID: metadata.ProjectID, ProjectName: in.Body.ProjectName, LocalAccount: actor, UpstreamAccount: peer.Auth.Actor, Direction: "bidirectional", Status: "ready"}
+		body := api.FederationBridgeBody{HubCatalog: catalog.Name, HubURL: hubURL, HubInstanceUID: peer.InstanceUID, HubProjectUID: metadata.ProjectUID, HubProjectID: metadata.ProjectID, ProjectName: in.Body.ProjectName, LocalAccount: actor, UpstreamAccount: peer.Auth.Actor, Direction: "bidirectional", Status: "ready", HubLinksChecked: metadata.RelayLinksChecked}
 		if in.Body.Preflight {
 			return &api.ConnectFederationBridgeResponse{Body: body}, nil
 		}
@@ -158,6 +173,7 @@ func registerFederationBridgeConnect(humaAPI huma.API, cfg ServerConfig) {
 			Credential: credential, ExpectedCredential: &expectedCredential, PushEnabled: true,
 			Relay: grant.Relay, RelayLocalActor: actor, RelayServeDownstream: in.Body.ServeDownstream,
 			ProjectEventSink: func(event db.Event) { deliverProjectMutation(cfg, &event) },
+			ProjectResetSink: cfg.Publish().Reset,
 		})
 		if err != nil {
 			return nil, federationReplicaAPIError(err)
@@ -203,22 +219,25 @@ func beginFederationBridgeEnrollment(
 	}, nil
 }
 
-func federationBridgeProjectCollision(ctx context.Context, store db.Storage, projectUID, name string) error {
+func federationBridgeProjectCollision(ctx context.Context, store db.Storage, projectUID, name string) (db.Project, error) {
 	project, err := store.ProjectByNameIncludingArchived(ctx, name)
 	if err == nil && project.UID != projectUID {
-		return api.NewError(409, "project_name_collision", "local project name belongs to another project", "choose a different local project name", nil)
+		return db.Project{}, api.NewError(409, "project_name_collision", "local project name belongs to another project", "choose a different local project name", nil)
 	}
 	if err != nil && !errors.Is(err, db.ErrNotFound) {
-		return internalAPIError(err)
+		return db.Project{}, internalAPIError(err)
 	}
 	project, err = store.ProjectByUID(ctx, projectUID)
 	if err == nil && (project.Name != name || project.DeletedAt != nil) {
-		return api.NewError(409, "project_identity_collision", "shared project already exists under another name or is archived", "resolve the existing local project before connecting", nil)
+		return db.Project{}, api.NewError(409, "project_identity_collision", "shared project already exists under another name or is archived", "resolve the existing local project before connecting", nil)
 	}
 	if err != nil && !errors.Is(err, db.ErrNotFound) {
-		return internalAPIError(err)
+		return db.Project{}, internalAPIError(err)
 	}
-	return nil
+	if errors.Is(err, db.ErrNotFound) {
+		return db.Project{}, nil
+	}
+	return project, nil
 }
 
 func federationBridgePendingCredentialCollision(
@@ -243,7 +262,7 @@ func federationBridgePendingCredentialCollision(
 	return nil
 }
 
-func reserveFederationBridgeCredential(ctx context.Context, store db.Storage, credentials config.FederationCredentialStore, body api.FederationBridgeBody, allowInsecure bool, signing *federationsigning.Source) (config.FederationCredential, error) {
+func reserveFederationBridgeCredential(ctx context.Context, store db.Storage, credentials config.FederationCredentialStore, body api.FederationBridgeBody, allowInsecure bool, signing *signingpolicy.Source) (config.FederationCredential, error) {
 	if credentials == nil {
 		return config.FederationCredential{}, api.NewError(503, "federation_credentials_unavailable", "federation credential storage is unavailable", "", nil)
 	}
@@ -253,7 +272,7 @@ func reserveFederationBridgeCredential(ctx context.Context, store db.Storage, cr
 	if federationReplicaTransitions.state(key) == federationReplicaLeavePending {
 		return config.FederationCredential{}, federationReplicaAPIError(federationReplicaTransitions.leaveBlockedError(key))
 	}
-	if err := federationBridgeProjectCollision(ctx, store, body.HubProjectUID, body.ProjectName); err != nil {
+	if _, err := federationBridgeProjectCollision(ctx, store, body.HubProjectUID, body.ProjectName); err != nil {
 		return config.FederationCredential{}, err
 	}
 	if err := federationBridgePendingCredentialCollision(
@@ -266,7 +285,7 @@ func reserveFederationBridgeCredential(ctx context.Context, store db.Storage, cr
 		return config.FederationCredential{}, internalAPIError(err)
 	}
 	if found {
-		if current.LeavePending || current.Provider != nil || current.HubURL != body.HubURL || current.HubProjectID != body.HubProjectID || current.Actor != body.UpstreamAccount || current.HubCatalog != body.HubCatalog || current.SpokeProjectName != body.ProjectName || current.RequestedActor != body.LocalAccount || current.AllowInsecure != allowInsecure || current.Capabilities != "claim,pull,push" || current.Token == "" {
+		if current.LeavePending || current.NativeLeave != nil || current.Provider != nil || current.HubURL != body.HubURL || current.HubProjectID != body.HubProjectID || current.Actor != body.UpstreamAccount || current.HubCatalog != body.HubCatalog || current.SpokeProjectName != body.ProjectName || current.RequestedActor != body.LocalAccount || current.AllowInsecure != allowInsecure || current.Capabilities != "claim,pull,push" || current.Token == "" {
 			return config.FederationCredential{}, api.NewError(409, "federation_credential_conflict", "existing project credential differs from the selected bridge", "resolve the existing binding before connecting", nil)
 		}
 		if current.Signing != nil || signing == nil {
@@ -300,8 +319,8 @@ func reserveFederationBridgeCredential(ctx context.Context, store db.Storage, cr
 // already retained for the hub project. The hub registers that key by the
 // bridge's enrollment ID. A hub that requires signing refuses a bridge without
 // a source before any credential is saved.
-func federationBridgeSigningSource(ctx context.Context, cfg ServerConfig, in *api.ConnectFederationBridgeRequest, hubURL, hubProjectUID string, hubRequiresSigning bool) (*federationsigning.Source, error) {
-	var requested *federationsigning.Source
+func federationBridgeSigningSource(ctx context.Context, cfg ServerConfig, in *api.ConnectFederationBridgeRequest, hubURL, hubProjectUID string, hubRequiresSigning bool) (*signingpolicy.Source, error) {
+	var requested *signingpolicy.Source
 	if in.Body.SigningKeyID != "" || in.Body.SigningKeyFile != "" || in.Body.SigningKeyEnv != "" {
 		if err := requireSigningSourceAuthority(ctx); err != nil {
 			return nil, err
@@ -309,13 +328,13 @@ func federationBridgeSigningSource(ctx context.Context, cfg ServerConfig, in *ap
 		if in.Body.SigningKeyFile != "" && !filepath.IsAbs(in.Body.SigningKeyFile) {
 			return nil, api.NewError(http.StatusBadRequest, "validation", "signing_key_file must be an absolute path on the daemon", "", nil)
 		}
-		source := federationsigning.Source{KeyID: in.Body.SigningKeyID, KeyFile: in.Body.SigningKeyFile, KeyEnv: in.Body.SigningKeyEnv, HubURL: hubURL}
-		if err := federationsigning.ValidatePolicy(hubURL, []federationsigning.Key{{Source: source, EnrollmentID: 1}}); err != nil {
+		source := signingpolicy.Source{KeyID: in.Body.SigningKeyID, KeyFile: in.Body.SigningKeyFile, KeyEnv: in.Body.SigningKeyEnv, HubURL: hubURL}
+		if err := signingpolicy.ValidatePolicy(hubURL, []signingpolicy.Key{{Source: source, EnrollmentID: 1}}); err != nil {
 			return nil, api.NewError(http.StatusBadRequest, "validation", "invalid or unavailable federation signing source on the daemon", "signing needs an HTTPS hub and a readable secret of at least 64 bytes in the daemon's environment or an owner-only file", nil)
 		}
 		requested = &source
 	}
-	var retained *federationsigning.Source
+	var retained *signingpolicy.Source
 	if credentials := cfg.federationCredentialStore(); credentials != nil {
 		current, found, err := credentials.FederationCredential(ctx, hubProjectUID)
 		if err != nil {
@@ -358,6 +377,17 @@ func (d federationBridgeDoer) Do(ctx context.Context, request *http.Request) (*h
 	originalBody := response.Body
 	defer func() { _ = originalBody.Close() }()
 	if response.StatusCode < 200 || response.StatusCode >= 300 {
+		if response.StatusCode == http.StatusConflict {
+			raw, readErr := io.ReadAll(io.LimitReader(response.Body, (1<<20)+1))
+			var envelope api.ErrorEnvelope
+			if readErr == nil && len(raw) <= 1<<20 && json.Unmarshal(raw, &envelope) == nil && envelope.Error.Code == "relay_cross_project_links" {
+				// Map only this public conflict to its known, endpoint-free message and
+				// remedy. Never forward arbitrary upstream diagnostic text or data.
+				failure := api.NewRelayCrossProjectLinksError("hub")
+				failure.Data = map[string]any{"hub_status": response.StatusCode}
+				return nil, failure
+			}
+		}
 		return nil, federationBridgeHubRejection(response.StatusCode)
 	}
 	raw, err := io.ReadAll(io.LimitReader(response.Body, (1<<20)+1))
@@ -372,11 +402,12 @@ func (d federationBridgeDoer) Do(ctx context.Context, request *http.Request) (*h
 // then the hub refused what the daemon sent. Returning the hub's own 3xx or
 // 4xx would make a hub 401, 403 or 404 look like a local authorization or
 // lookup failure, so those become 502 with the hub status in data. A hub 5xx
-// stays a retryable server status.
+// stays a retryable server status. The known relay link conflict is handled
+// separately with a safe public message and remains a 409.
 func federationBridgeHubRejection(status int) *api.APIError {
 	data := map[string]any{"hub_status": status}
 	switch {
-	case status == http.StatusUnauthorized || status == http.StatusForbidden:
+	case status == http.StatusUnauthorized || status == http.StatusForbidden || status == http.StatusPreconditionRequired:
 		return api.NewError(http.StatusBadGateway, "hub_credential_rejected", "selected hub rejected the presented credential", "check the hub account, its project access and the hub's signing policy", data)
 	case status < 500:
 		status = http.StatusBadGateway

@@ -5,15 +5,13 @@ import (
 	"errors"
 	"fmt"
 	"os"
-	"strings"
+	"path/filepath"
 
 	"github.com/doordash-oss/oapi-codegen-dd/v3/pkg/runtime"
 	"github.com/oklog/ulid/v2"
 
 	"go.kenn.io/kata/internal/config"
-	"go.kenn.io/kata/internal/db"
-	"go.kenn.io/kata/internal/db/pgstore"
-	"go.kenn.io/kata/internal/db/storeopen"
+	"go.kenn.io/kata/internal/daemonruntime"
 	"go.kenn.io/kata/pkg/client/generated"
 	"go.kenn.io/kit/safefileio"
 )
@@ -24,48 +22,24 @@ type LocalProfileStorageIdentity struct {
 	SchemaVersion int
 }
 
-// OpenLocalProfileReadOnly opens an existing selected target without preparation.
-func OpenLocalProfileReadOnly(ctx context.Context, profile config.LocalProfileConfig) (db.Storage, error) {
-	if !strings.HasPrefix(profile.DSN, "postgres://") && !strings.HasPrefix(profile.DSN, "postgresql://") {
-		return storeopen.OpenReadOnly(ctx, profile.DSN)
-	}
-	pg := profile.Config.Storage.Postgres
-	// OpenWithConfig plus ReadOnly preserves the selected schema and cannot
-	// bootstrap it. OpenReadOnly's default PostgreSQL dispatch uses current-home
-	// configuration, so it is deliberately not used for a selected PG profile.
-	return storeopen.OpenWithConfig(ctx, profile.DSN, storeopen.Config{Postgres: pgstore.ConfigFromValues(pg.Schema, pg.Mode, pg.SchemaOwner, pg.AllowInsecure)}, db.ReadOnly())
-}
-
 // InspectLocalProfileStorage reads existing metadata without bootstrap,
 // migration, or cutover. Callers must check the schema before starting a daemon.
 func InspectLocalProfileStorage(ctx context.Context, profile config.LocalProfileConfig) (LocalProfileStorageIdentity, error) {
-	timeout, _ := ParseHTTPTimeout(os.Getenv(HTTPTimeoutEnvVar), DefaultHTTPTimeout)
-	ctx, cancel := context.WithTimeout(ctx, timeout)
-	defer cancel()
-	if strings.HasPrefix(profile.DSN, "postgres://") || strings.HasPrefix(profile.DSN, "postgresql://") {
-		pg := profile.Config.Storage.Postgres
-		uid, version, err := pgstore.InspectMetadataWithConfig(ctx, profile.DSN, pgstore.ConfigFromValues(pg.Schema, pg.Mode, pg.SchemaOwner, pg.AllowInsecure))
-		if err != nil {
-			return LocalProfileStorageIdentity{}, fmt.Errorf("%w: %w", ErrProfileStorageUnavailable, err)
-		}
-		identity := LocalProfileStorageIdentity{InstanceUID: uid, SchemaVersion: version}
-		if uid != profile.InstanceUID {
-			return identity, &LocalProfileIdentityError{Expected: profile.InstanceUID, Observed: uid}
-		}
-		return identity, nil
-	}
-	store, err := OpenLocalProfileReadOnly(ctx, profile)
+	inspector, err := installedStorageInspector()
 	if err != nil {
 		return LocalProfileStorageIdentity{}, fmt.Errorf("%w: %w", ErrProfileStorageUnavailable, err)
 	}
-	defer func() { _ = store.Close() }()
-	if err = store.RefreshInstanceUID(ctx); err != nil {
-		return LocalProfileStorageIdentity{}, fmt.Errorf("%w: read instance identity: %w", ErrProfileStorageUnavailable, err)
-	}
-	identity := LocalProfileStorageIdentity{InstanceUID: store.InstanceUID()}
-	identity.SchemaVersion, err = store.SchemaVersion(ctx)
+	return inspectLocalProfileStorage(ctx, inspector, profile)
+}
+
+func inspectLocalProfileStorage(ctx context.Context, inspector StorageInspector, profile config.LocalProfileConfig) (LocalProfileStorageIdentity, error) {
+	timeout, _ := ParseHTTPTimeout(os.Getenv(HTTPTimeoutEnvVar), DefaultHTTPTimeout)
+	ctx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+	uid, version, err := inspector.ReadProfileIdentity(ctx, profile)
+	identity := LocalProfileStorageIdentity{InstanceUID: uid, SchemaVersion: version}
 	if err != nil {
-		return identity, fmt.Errorf("%w: read schema version: %w", ErrProfileStorageUnavailable, err)
+		return identity, fmt.Errorf("%w: %w", ErrProfileStorageUnavailable, err)
 	}
 	if identity.InstanceUID != profile.InstanceUID {
 		return identity, &LocalProfileIdentityError{Expected: profile.InstanceUID, Observed: identity.InstanceUID}
@@ -103,15 +77,7 @@ func (e *LocalProfileDirError) Error() string { return e.Err.Error() }
 func (e *LocalProfileDirError) Unwrap() error { return e.Err }
 
 func discoverLocalProfile(ctx context.Context, selection DaemonSelection) (ResolvedDaemon, bool, error) {
-	return discoverLocalProfileUsing(ctx, selection, liveDaemons)
-}
-
-func discoverLocalProfileUsing(ctx context.Context, selection DaemonSelection, scan liveDaemonScanner) (ResolvedDaemon, bool, error) {
-	return discoverLocalProfileWithVerifier(ctx, selection, scan, verifyLocalProfileInstance)
-}
-
-func discoverLocalProfileUsingWithoutIdentityProbe(ctx context.Context, selection DaemonSelection, scan liveDaemonScanner) (ResolvedDaemon, bool, error) {
-	return discoverLocalProfileWithVerifier(ctx, selection, scan, nil)
+	return discoverLocalProfileWithVerifier(ctx, selection, liveDaemons, verifyLocalProfileInstance)
 }
 
 func discoverLocalProfileWithVerifier(
@@ -132,6 +98,11 @@ func discoverLocalProfileWithVerifier(
 	var unreachable error
 	for candidate, err := range scan(ctx, resolved.LocalProfile.DataDir) {
 		if err != nil {
+			if e, ok := errors.AsType[*LocalDaemonUnreachableError](err); ok {
+				e.Profile = resolved.Name
+				e.ProfileAutostart = selection.Profile.Config.AutostartEnabled()
+				e.ManagedExternally = !e.ProfileAutostart
+			}
 			if errors.Is(err, ErrLocalDaemonUnreachable) {
 				unreachable = err
 				continue
@@ -140,6 +111,7 @@ func discoverLocalProfileWithVerifier(
 		}
 		resolved = resolved.WithRunning(runningDaemonForLive(candidate))
 		resolved.UnixSocket = candidate.UnixSocket
+		resolved.runtime = &candidate.Record
 		if verify != nil {
 			if err := verify(ctx, resolved); err != nil {
 				return resolved, false, err
@@ -184,23 +156,31 @@ func verifyLocalProfileInstance(ctx context.Context, resolved ResolvedDaemon) er
 
 func ensureLocalProfile(ctx context.Context, selection DaemonSelection) (ResolvedDaemon, error) {
 	profile := *selection.Profile
-	identity, err := InspectLocalProfileStorage(ctx, profile)
+	if !profile.Config.AutostartEnabled() {
+		return waitForSupervisedProfile(ctx, selection.Resolved, profile)
+	}
+	inspector, err := installedStorageInspector()
+	if err != nil {
+		return selection.Resolved, fmt.Errorf("%w: %w", ErrProfileStorageUnavailable, err)
+	}
+	identity, err := inspectLocalProfileStorage(ctx, inspector, profile)
 	if err != nil {
 		return selection.Resolved, err
 	}
 	// A process is never stopped or started against unsupported storage. This
 	// check precedes version replacement, including a newer live daemon.
-	if identity.SchemaVersion != db.CurrentSchemaVersion() {
+	if identity.SchemaVersion != inspector.CurrentSchemaVersion() {
 		return selection.Resolved, ErrProfileSchemaMismatch
 	}
 	resolved := selection.Resolved
 	if err := safefileio.ValidatePrivateDir(resolved.LocalProfile.DataDir); err != nil && !errors.Is(err, os.ErrNotExist) {
 		return resolved, err
 	}
-	found, err := discoverForEnsure(ctx, resolved.LocalProfile.DataDir)
+	found, release, err := discoverForStart(ctx, resolved.LocalProfile.DataDir)
 	if err != nil {
 		return resolved, err
 	}
+	defer release()
 	if found.Outcome != daemonScanNone {
 		resolved = resolved.WithRunning(runningDaemonForLive(found.Daemon))
 		resolved.UnixSocket = found.Daemon.UnixSocket
@@ -210,6 +190,21 @@ func ensureLocalProfile(ctx context.Context, selection DaemonSelection) (Resolve
 		if found.Outcome == daemonScanCompatible {
 			return resolved, nil
 		}
+		if err := refuseDaemonDowngrade(found.Daemon.Info); err != nil {
+			return resolved, err
+		}
+		if canRestartLocalDaemon(found.Daemon.Record) {
+			ns, err := daemonruntime.NewNamespaceForHome(profile.Home, profile.StorageID)
+			if err != nil {
+				return resolved, err
+			}
+			running, err := restartLocalDaemon(ctx, ns, found.Daemon.Record)
+			if err != nil {
+				return resolved, err
+			}
+			resolved = resolved.WithRunning(running)
+			return resolved, verifyLocalProfileInstance(ctx, resolved)
+		}
 		if err := stopRunningDaemonsForEnsure(ctx, resolved.LocalProfile.DataDir, profile.StorageID); err != nil {
 			return resolved, err
 		}
@@ -218,7 +213,8 @@ func ensureLocalProfile(ctx context.Context, selection DaemonSelection) (Resolve
 	if err != nil {
 		return resolved, err
 	}
-	running, err := autoStartWithEnvironment(ctx, resolved.LocalProfile.DataDir, env)
+	ownerLocks := daemonruntime.StoreOwnerLockPaths(resolved.LocalProfile.DataDir, profile.DSN)
+	running, err := autoStartWithEnvironment(ctx, resolved.LocalProfile.DataDir, ownerLocks, env)
 	if err != nil {
 		return resolved, err
 	}
@@ -243,7 +239,13 @@ func EnsureLocalProfileSelection(ctx context.Context, selection DaemonSelection)
 	if selection.Profile == nil || selection.Resolved.LocalProfile == nil {
 		return selection.Resolved, errors.New("selection is not a registered local profile")
 	}
-	return ensureLocalProfile(ctx, selection)
+	resolved, err := ensureLocalProfile(ctx, selection)
+	if e, ok := errors.AsType[*LocalDaemonUnreachableError](err); ok {
+		e.Profile = resolved.Name
+		e.ProfileAutostart = selection.Profile.Config.AutostartEnabled()
+		e.ManagedExternally = !e.ProfileAutostart
+	}
+	return resolved, err
 }
 
 // EnsureSameLocalProfile refreshes the original profile snapshot without reading
@@ -253,4 +255,34 @@ func EnsureSameLocalProfile(ctx context.Context, resolved ResolvedDaemon) (Resol
 		return resolved, errors.New("local profile snapshot is unavailable")
 	}
 	return EnsureLocalProfileSelection(ctx, DaemonSelection{Resolved: resolved, Profile: resolved.profileConfig})
+}
+
+func waitForSupervisedProfile(ctx context.Context, resolved ResolvedDaemon, profile config.LocalProfileConfig) (ResolvedDaemon, error) {
+	dir := resolved.LocalProfile.DataDir
+	scan := func(ctx context.Context) (ensureDiscovery, error) {
+		if _, err := os.Stat(dir); errors.Is(err, os.ErrNotExist) {
+			return ensureDiscovery{}, nil
+		} else if err != nil {
+			return ensureDiscovery{}, err
+		}
+		if err := safefileio.ValidatePrivateDir(dir); err != nil {
+			return ensureDiscovery{}, &LocalProfileDirError{Err: err}
+		}
+		found, err := discoverForEnsure(ctx, dir)
+		if err != nil || found.Outcome == daemonScanNone {
+			return found, err
+		}
+		resolved = resolved.WithRunning(runningDaemonForLive(found.Daemon))
+		resolved.UnixSocket = found.Daemon.UnixSocket
+		if err := verifyLocalProfileInstance(ctx, resolved); err != nil {
+			return ensureDiscovery{}, err
+		}
+		return found, nil
+	}
+	_, err := waitForSupervisedDaemon(ctx, filepath.Join(profile.Home, "config.toml"), profileCutoverLocked(profile), scan)
+	return resolved, err
+}
+
+func profileCutoverLocked(profile config.LocalProfileConfig) func(context.Context) bool {
+	return func(context.Context) bool { return SQLiteCutoverLockedForDSN(profile.DSN) }
 }

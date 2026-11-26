@@ -68,7 +68,7 @@ type fakeTelemetryReporter struct {
 
 func (*fakeTelemetryReporter) EventAllowed(event string) bool {
 	event = strings.TrimSpace(event)
-	return event == "app_opened" || event == "session_ended" || event == "screen_viewed" || event == "issue_created" || event == "issue_closed"
+	return event == "error_shown" || event == "app_opened" || event == "session_ended" || event == "screen_viewed" || event == "issue_created" || event == "issue_closed" || event == "setup_finished" || event == "sync_failed"
 }
 func (*fakeTelemetryReporter) Enabled() bool { return true }
 func (f *fakeTelemetryReporter) Capture(event string, properties map[string]any) error {
@@ -197,6 +197,45 @@ func TestCaptureTelemetryEventQueuesThroughEnabledReporter(t *testing.T) {
 		require.Equal(t, http.StatusAccepted, response.Code, response.Body.String())
 	}
 	assert.Equal(t, []capturedTelemetryEvent{{event: "session_ended", properties: map[string]any{"surface": "web", "duration_bucket": "1_to_5m"}}, {event: "session_ended", properties: map[string]any{"surface": "web", "duration_bucket": "1_to_5m"}}}, reporter.captured[1:])
+	for _, tc := range []struct {
+		name, body, property string
+		status               int
+	}{
+		{"empty search", `{"event":"search_empty","properties":{"surface":"web"}}`, "", 202},
+		{"shown error", `{"event":"error_shown","properties":{"surface":"web","kind":"issue_created"}}`, "", 202},
+		{"search missing surface", `{"event":"search_empty"}`, "surface", 400},
+		{"search invalid surface", `{"event":"search_empty","properties":{"surface":"unknown"}}`, "surface", 400},
+		{"error missing surface", `{"event":"error_shown","properties":{"kind":"issue_closed"}}`, "surface", 400},
+		{"error invalid surface", `{"event":"error_shown","properties":{"surface":"unknown","kind":"issue_closed"}}`, "surface", 400},
+		{"error missing kind", `{"event":"error_shown","properties":{"surface":"web"}}`, "kind", 400},
+		{"app missing surface", `{"event":"app_opened"}`, "", 202},
+		{"screen missing name", `{"event":"screen_viewed"}`, "", 202},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			allowed, err := telemetry.NewReporter(telemetry.Options{})
+			require.NoError(t, err)
+			server := newTelemetryTestServer(t, outcomePropertyReporter{allowed}, Principal{Kind: PrincipalWebLocal})
+			response := server.post(t.Context(), t, tc.body)
+			assert.Equal(t, tc.status, response.Code, response.Body.String())
+			if tc.property != "" {
+				assert.Equal(t, "invalid_telemetry_property", decodeErrorCode(t, response))
+				var envelope struct {
+					Error struct{ Message string } `json:"error"`
+				}
+				require.NoError(t, json.Unmarshal(response.Body.Bytes(), &envelope))
+				assert.Contains(t, envelope.Error.Message, tc.property)
+			}
+		})
+	}
+}
+
+// Enable admission while using the real property filters without external delivery.
+type outcomePropertyReporter struct{ *telemetry.Reporter }
+
+func (outcomePropertyReporter) Enabled() bool { return true }
+func (r outcomePropertyReporter) Capture(event string, properties map[string]any) error {
+	_, err := r.SanitizeProperties(event, properties)
+	return err
 }
 
 // A TUI posts with a bearer token and no browser markers; both listener kinds must accept it.
@@ -302,7 +341,7 @@ func TestAppOpenedGate(t *testing.T) {
 		select {
 		case <-done:
 			t.Fatal("a caller returned while the first capture was still pending")
-		case <-time.After(50 * time.Millisecond): //nolint:kennlint // absence window; release holds the first capture, so the second caller must not return
+		case <-time.After(50 * time.Millisecond): //nolint:kennlint // deadlinetest: absence window; release holds the first capture, so the second caller must not return
 		}
 		close(release)
 		<-done
@@ -343,13 +382,13 @@ func TestCaptureScreenViewsAcrossSurfacesAndRejectedEnqueue(t *testing.T) {
 	body := `{"event":"screen_viewed","properties":{"screen":"issues","surface":"web","title":"private"}}`
 	failed := server.post(t.Context(), t, body)
 	require.Equal(t, http.StatusInternalServerError, failed.Code, failed.Body.String())
-	for _, body := range []string{body, `{"event":"screen_viewed","properties":{"screen":"issues","surface":"tui"}}`, `{"event":"screen_viewed","properties":{"screen":"help","surface":"tui"}}`} {
+	for _, body := range []string{body, `{"event":"screen_viewed","properties":{"screen":"issues","surface":"tui"}}`, `{"event":"screen_viewed","properties":{"screen":"inbox","surface":"tui"}}`} {
 		response := server.post(t.Context(), t, body)
 		require.Equal(t, http.StatusAccepted, response.Code, response.Body.String())
 	}
 	require.Len(t, reporter.captured, 2)
 	assert.Subset(t, reporter.captured[0].properties, map[string]any{"screen": "issues", "surface": "web"})
-	assert.Subset(t, reporter.captured[1].properties, map[string]any{"screen": "help", "surface": "tui"})
+	assert.Subset(t, reporter.captured[1].properties, map[string]any{"screen": "inbox", "surface": "tui"})
 	for _, capture := range reporter.captured {
 		assert.NotContains(t, capture.properties, "title")
 	}

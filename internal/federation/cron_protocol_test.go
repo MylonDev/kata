@@ -104,7 +104,7 @@ func TestCronFederationFeatureGate(t *testing.T) {
 			nativeJob(t, store, project)
 			before, err := store.MaxEventID(t.Context())
 			require.NoError(t, err)
-			for _, features := range []string{"", "unknown_v1"} {
+			for _, features := range []string{"", "unknown_v1", "cron_notify_children_v1"} {
 				for _, route := range []string{"/metadata", "/events?after_id=0"} {
 					resp, data := nativeRequest(t, path+route, grant.Token, features, http.MethodGet, nil)
 					require.Equal(t, 409, resp.StatusCode, string(data))
@@ -199,19 +199,23 @@ func TestCronReturnedPageRequiresFeaturesEvenWithoutLatch(t *testing.T) {
 }
 
 func TestCronClientRejectsUnknownRequirementsBeforeReset(t *testing.T) {
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		require.Equal(t, db.SupportedEventFeatures, r.Header.Get("X-Kata-Event-Features"))
-		w.Header().Set("Content-Type", "application/json")
-		w.Header().Set("X-Kata-Required-Event-Features", "future_v2")
-		_, _ = w.Write([]byte(`{"reset_required":true,"reset_after_id":90,"next_after_id":90,"events":[]}`))
-	}))
-	defer server.Close()
-	client, err := federation.NewClient(t.Context(), server.URL, "token", clientpkg.Opts{})
-	require.NoError(t, err)
-	body, err := client.PollProjectEvents(t.Context(), 1, 0, 100)
-	require.Error(t, err)
-	require.False(t, body.ResetRequired)
-	require.Zero(t, body.NextAfterID)
+	for _, required := range []string{"future_v2", "cron_notify_children_v1"} {
+		t.Run(required, func(t *testing.T) {
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				require.Equal(t, db.SupportedEventFeatures, r.Header.Get(db.EventFeaturesHeader))
+				w.Header().Set("Content-Type", "application/json")
+				w.Header().Set("X-Kata-Required-Event-Features", required)
+				_, _ = w.Write([]byte(`{"reset_required":true,"reset_after_id":90,"next_after_id":90,"events":[]}`))
+			}))
+			t.Cleanup(server.Close)
+			client, err := federation.NewClient(t.Context(), server.URL, "token", clientpkg.Opts{})
+			require.NoError(t, err)
+			body, err := client.PollProjectEvents(t.Context(), 1, 0, 100)
+			require.ErrorIs(t, err, db.ErrUnsupportedEventFeatures)
+			require.False(t, body.ResetRequired)
+			require.Zero(t, body.NextAfterID)
+		})
+	}
 }
 
 func TestCronClientDoesNotAssumeFutureEventsAreLegacy(t *testing.T) {
@@ -339,7 +343,7 @@ func TestCronFederationBackendPairs(t *testing.T) {
 					require.NoError(t, err)
 					result, err := hub.ObserveCronRun(ctx, db.ObserveCronRun{ProjectID: project.ID, UID: runUID, JobUID: &job.UID, DefinitionEventUID: &job.DefinitionEventUID, WorkflowUID: &workflow.UID, WorkflowDefinitionEventUID: &workflow.DefinitionEventUID, OccurrenceKey: &occurrence, Actor: "worker", Status: "succeeded", Summary: cron.Summary{Version: 1, Message: "Reviewed", InputTokens: 123}})
 					require.NoError(t, err)
-					expectedRuns = append(expectedRuns, result.Run)
+					expectedRuns = append(expectedRuns, result.Run.CronRun)
 				}
 				binding, err := hub.EnableProjectFederation(ctx, project.ID, "worker")
 				require.NoError(t, err)
@@ -399,5 +403,45 @@ func TestCronFederationBackendPairs(t *testing.T) {
 
 			})
 		}
+	}
+}
+
+// Every required format must survive preflight, regardless of event order.
+func TestPublicationRequiresEventFeatures(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		events []api.FederationIngestEventEnvelope
+	}{
+		{"move first", []api.FederationIngestEventEnvelope{
+			{EventID: 1, Type: "issue.moved", Payload: jsontext.Value(`{}`)},
+			{EventID: 2, Type: "cron.job.created", Payload: jsontext.Value(`{}`)},
+		}},
+		{"cron first", []api.FederationIngestEventEnvelope{
+			{EventID: 1, Type: "cron.job.created", Payload: jsontext.Value(`{}`)},
+			{EventID: 2, Type: "issue.moved", Payload: jsontext.Value(`{}`)},
+		}},
+		{"zoned date", []api.FederationIngestEventEnvelope{
+			{EventID: 1, Type: "issue.metadata_updated", Payload: jsontext.Value(`{"diff":{"scheduled_on":{"to":"2026-01-15[Europe/Paris]"}}}`)},
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			posts := 0
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Type", "application/json")
+				w.Header().Set(db.EventFeaturesHeader, db.CronEventFeature)
+				if r.Method == http.MethodPost {
+					posts++
+					_, _ = w.Write([]byte(`{"accepted":2,"push_cursor_event_id":2}`))
+					return
+				}
+				_, _ = w.Write([]byte(`{"project_id":1,"project_uid":"01ARZ3NDEKTSV4RRFFQ69G5FAA","replay_horizon_event_id":1,"baseline_through_event_id":1}`))
+			}))
+			t.Cleanup(server.Close)
+			client, err := federation.NewClient(t.Context(), server.URL, "token", clientpkg.Opts{})
+			require.NoError(t, err)
+			_, err = client.IngestProjectEvents(t.Context(), 1, tc.events)
+			require.ErrorIs(t, err, db.ErrUnsupportedEventFeatures)
+			require.Zero(t, posts)
+		})
 	}
 }

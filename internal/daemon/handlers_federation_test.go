@@ -90,7 +90,7 @@ func (r *recordingEnrollmentHostAccess) Authorize(
 
 func TestFederationEnableAndMetadata(t *testing.T) {
 	env := testenv.New(t)
-	ctx := context.Background()
+	ctx := t.Context()
 	project, err := env.DB.CreateProject(ctx, "hub")
 	require.NoError(t, err)
 	_, _, err = env.DB.CreateIssue(ctx, db.CreateIssueParams{
@@ -129,7 +129,7 @@ func TestFederationEnableAndMetadata(t *testing.T) {
 
 func TestFederationEnableAllowsGitHubSyncedProject(t *testing.T) {
 	env := testenv.New(t)
-	ctx := context.Background()
+	ctx := t.Context()
 	project, err := env.DB.CreateProject(ctx, "hub-project")
 	require.NoError(t, err)
 	_, err = env.DB.UpsertIssueSyncBinding(ctx, db.UpsertIssueSyncBindingParams{
@@ -155,23 +155,112 @@ func TestFederationEnableAllowsGitHubSyncedProject(t *testing.T) {
 }
 
 func TestFederationEnableIdentityModeBootstrapTokenCannotWrite(t *testing.T) {
+	for _, state := range []string{"absent", "disabled", "spoke"} {
+		t.Run(state, func(t *testing.T) {
+			env := testenv.New(t, testenv.WithAuthToken("bootstrap-token"), testenv.WithRequireTokenIdentity())
+			ctx := t.Context()
+			project, err := env.DB.CreateProject(ctx, "hub-project")
+			require.NoError(t, err)
+			if state == "disabled" {
+				binding, err := env.DB.EnableProjectFederation(ctx, project.ID, "member")
+				require.NoError(t, err)
+				binding.Enabled = false
+				_, err = env.DB.UpsertFederationBinding(ctx, binding)
+				require.NoError(t, err)
+			}
+			if state == "spoke" {
+				hub, err := env.DB.CreateProject(ctx, "other-hub-project")
+				require.NoError(t, err)
+				_, err = env.DB.EnableProjectFederation(ctx, hub.ID, "member")
+				require.NoError(t, err)
+				_, err = env.DB.UpsertFederationBinding(ctx, db.FederationBinding{
+					ProjectID: project.ID, Role: db.FederationRoleSpoke, HubURL: "https://hub.example", HubProjectID: hub.ID, HubProjectUID: hub.UID, Enabled: true,
+				})
+				require.NoError(t, err)
+			}
+			before, err := env.DB.MaxEventID(ctx)
+			require.NoError(t, err)
+			bindingBefore, bindingErr := env.DB.FederationBindingByProject(ctx, project.ID)
+			if state == "absent" {
+				require.ErrorIs(t, bindingErr, db.ErrNotFound)
+			} else {
+				require.NoError(t, bindingErr)
+			}
+			resp, raw := envDoRaw(t, env, http.MethodPost,
+				projectPath(project.ID)+"/federation/enable",
+				map[string]any{"actor": "spoofed"}, bearer("bootstrap-token"))
+			if state == "absent" {
+				assertAPIError(t, resp.StatusCode, raw, http.StatusForbidden, "bootstrap_token_write_forbidden")
+				assert.Contains(t, string(raw), "kata federation enable")
+				assert.Contains(t, string(raw), "account token")
+			} else {
+				// An account-token enable cannot turn a disabled hub or a spoke
+				// binding into an enabled hub, so do not suggest one.
+				assertAPIError(t, resp.StatusCode, raw, http.StatusConflict, "federation_not_enabled")
+				assert.NotContains(t, string(raw), "kata federation enable")
+			}
+			after, err := env.DB.MaxEventID(ctx)
+			require.NoError(t, err)
+			assert.Equal(t, before, after)
+			bindingAfter, err := env.DB.FederationBindingByProject(ctx, project.ID)
+			if state == "absent" {
+				require.ErrorIs(t, err, db.ErrNotFound)
+			} else {
+				require.NoError(t, err)
+				assert.Equal(t, bindingBefore, bindingAfter)
+			}
+			grants, err := env.DB.ListFederationEnrollments(ctx)
+			require.NoError(t, err)
+			assert.Empty(t, grants)
+		})
+	}
+}
+
+func TestFederationEnableIdentityModeBootstrapPreservesProjectNotFound(t *testing.T) {
+	for _, enabled := range []bool{false, true} {
+		t.Run(fmt.Sprintf("enabled=%t", enabled), func(t *testing.T) {
+			env := testenv.New(t, testenv.WithAuthToken("bootstrap-token"), testenv.WithRequireTokenIdentity())
+			project, err := env.DB.CreateProject(t.Context(), "hub-project")
+			require.NoError(t, err)
+			if enabled {
+				_, err = env.DB.EnableProjectFederation(t.Context(), project.ID, "member")
+				require.NoError(t, err)
+			}
+			_, _, err = env.DB.RemoveProject(t.Context(), db.RemoveProjectParams{ProjectID: project.ID, Actor: "member"})
+			require.NoError(t, err)
+
+			resp, raw := envDoRaw(t, env, http.MethodPost, projectPath(project.ID)+"/federation/enable",
+				map[string]any{"actor": "member"}, bearer("bootstrap-token"))
+			assertAPIError(t, resp.StatusCode, raw, http.StatusNotFound, "project_not_found")
+		})
+	}
+}
+
+func TestFederationEnableIdentityModeBootstrapReadsEnabledHub(t *testing.T) {
 	env := testenv.New(t, testenv.WithAuthToken("bootstrap-token"), testenv.WithRequireTokenIdentity())
-	ctx := context.Background()
-	project, err := env.DB.CreateProject(ctx, "hub")
+	project, err := env.DB.CreateProject(t.Context(), "hub-project")
+	require.NoError(t, err)
+	_, err = env.DB.EnableProjectFederation(t.Context(), project.ID, "member")
+	require.NoError(t, err)
+	before, err := env.DB.MaxEventID(t.Context())
 	require.NoError(t, err)
 
-	resp, raw := envDoRaw(t, env, http.MethodPost,
-		projectPath(project.ID)+"/federation/enable",
-		map[string]any{"actor": "spoofed"},
-		bearer("bootstrap-token"))
-
-	assertAPIError(t, resp.StatusCode, raw, http.StatusForbidden, "bootstrap_token_write_forbidden")
-	assertFederationEventCount(t, env.DB, "project.federation_enabled", 0)
+	resp, raw := envDoRaw(t, env, http.MethodPost, projectPath(project.ID)+"/federation/enable",
+		map[string]any{"actor": "member"}, bearer("bootstrap-token"))
+	require.Equal(t, http.StatusOK, resp.StatusCode, string(raw))
+	var metadata api.ProjectFederationBody
+	require.NoError(t, json.Unmarshal(raw, &metadata))
+	assert.Equal(t, project.ID, metadata.ProjectID)
+	assert.Equal(t, project.UID, metadata.ProjectUID)
+	assert.Equal(t, project.Name, metadata.ProjectName)
+	after, err := env.DB.MaxEventID(t.Context())
+	require.NoError(t, err)
+	assert.Equal(t, before, after)
 }
 
 func TestFederationEnableIdentityModeUsesDBTokenActor(t *testing.T) {
 	env := testenv.New(t, testenv.WithAuthToken("bootstrap-token"), testenv.WithRequireTokenIdentity())
-	ctx := context.Background()
+	ctx := t.Context()
 	project, err := env.DB.CreateProject(ctx, "hub")
 	require.NoError(t, err)
 	_, _, err = env.DB.CreateAPIToken(ctx, db.CreateAPITokenParams{
@@ -188,7 +277,7 @@ func TestFederationEnableIdentityModeUsesDBTokenActor(t *testing.T) {
 
 	require.Equal(t, http.StatusOK, resp.StatusCode, "response: %s", raw)
 	var actor string
-	require.NoError(t, env.DB.QueryRow(`
+	require.NoError(t, env.DB.QueryRowContext(t.Context(), `
 		SELECT actor
 		  FROM events
 		 WHERE project_id = ? AND type = 'project.federation_enabled'`,
@@ -198,7 +287,7 @@ func TestFederationEnableIdentityModeUsesDBTokenActor(t *testing.T) {
 
 func TestFederationMetadataRecoversBaselineAfterPurgeReset(t *testing.T) {
 	env := testenv.New(t)
-	ctx := context.Background()
+	ctx := t.Context()
 	project, err := env.DB.CreateProject(ctx, "hub")
 	require.NoError(t, err)
 	issue, _, err := env.DB.CreateIssue(ctx, db.CreateIssueParams{
@@ -253,7 +342,7 @@ func TestFederationReplicaCreatesProjectAndBinding(t *testing.T) {
 	assert.Equal(t, int64(8), out.Binding.PullCursorEventID)
 	assert.Equal(t, "manual-agent", out.Binding.Actor)
 
-	binding, err := env.DB.FederationBindingByProject(context.Background(), out.Project.ID)
+	binding, err := env.DB.FederationBindingByProject(t.Context(), out.Project.ID)
 	require.NoError(t, err)
 	assert.Equal(t, "manual-agent", binding.Actor)
 
@@ -314,7 +403,7 @@ func TestCreateFederationReplicaAcceptsCanonicalEquivalentHubEndpoint(t *testing
 
 func TestFederationRebindHandlerUsesNamedServerCatalog(t *testing.T) {
 	d := openTestDB(t)
-	ctx := context.Background()
+	ctx := t.Context()
 	project, err := d.db.CreateProjectWithUID(ctx, "spoke-project", replicaHubProjectUID)
 	require.NoError(t, err)
 	_, err = d.db.UpsertFederationBinding(ctx, db.FederationBinding{
@@ -407,7 +496,7 @@ func TestFederationRebindHandlerRejectsUnknownOrDuplicateCatalog(t *testing.T) {
 
 func TestFederationRebindHandlerRejectsHubBinding(t *testing.T) {
 	d := openTestDB(t)
-	ctx := context.Background()
+	ctx := t.Context()
 	project, err := d.db.CreateProject(ctx, "hub-project")
 	require.NoError(t, err)
 	_, err = d.db.UpsertFederationBinding(ctx, db.FederationBinding{
@@ -461,7 +550,7 @@ func TestCreateFederationReplicaRejectsCredentialConflictWithoutOverwrite(t *tes
 
 func TestFederationReplicaRejectsIssueSyncedLocalProject(t *testing.T) {
 	env := testenv.New(t)
-	ctx := context.Background()
+	ctx := t.Context()
 	project, err := env.DB.CreateProject(ctx, "spoke-project")
 	require.NoError(t, err)
 	_, err = env.DB.UpsertIssueSyncBinding(ctx, db.UpsertIssueSyncBindingParams{
@@ -499,7 +588,7 @@ func TestFederationReplicaRejectsExternalRootLocalProject(t *testing.T) {
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			env := testenv.New(t)
-			ctx := context.Background()
+			ctx := t.Context()
 			project, err := env.DB.CreateProject(ctx, "spoke-project")
 			require.NoError(t, err)
 			issue, _, err := env.DB.CreateIssue(ctx, db.CreateIssueParams{
@@ -563,10 +652,10 @@ func TestFederationReplicaSetupIsIdempotentAndUsesJSONTags(t *testing.T) {
 	assert.NotContains(t, string(raw), `"Role"`)
 	assert.NotContains(t, string(raw), `"HubProjectID"`)
 
-	projects, err := env.DB.ListProjects(context.Background())
+	projects, err := env.DB.ListProjects(t.Context())
 	require.NoError(t, err)
 	assert.Len(t, projects, 1)
-	binding, err := env.DB.FederationBindingByProject(context.Background(), first.Project.ID)
+	binding, err := env.DB.FederationBindingByProject(t.Context(), first.Project.ID)
 	require.NoError(t, err)
 	assert.Equal(t, int64(8), binding.PullCursorEventID)
 }
@@ -585,7 +674,7 @@ func TestFederationReplicaSetupRejoinWithNewReplayHorizonPreservesExistingBindin
 	var first api.CreateFederationReplicaResponseBody
 	resp := envDoJSON(t, env, http.MethodPost, "/api/v1/federation/replicas", body, &first)
 	require.Equal(t, http.StatusOK, resp.StatusCode)
-	require.NoError(t, env.DB.AdvanceFederationPullCursor(context.Background(), first.Project.ID, 11))
+	require.NoError(t, env.DB.AdvanceFederationPullCursor(t.Context(), first.Project.ID, 11))
 
 	body["replay_horizon_event_id"] = int64(12)
 	body["token"] = "second-token"
@@ -644,7 +733,7 @@ func TestFederationReplicaSetupPushEnabledWritesCredentialAndEnablesPush(t *test
 	require.Equal(t, http.StatusOK, resp.StatusCode)
 	assert.True(t, out.Binding.PushEnabled)
 
-	binding, err := env.DB.FederationBindingByProject(context.Background(), out.Project.ID)
+	binding, err := env.DB.FederationBindingByProject(t.Context(), out.Project.ID)
 	require.NoError(t, err)
 	assert.True(t, binding.PushEnabled)
 	assert.Zero(t, binding.PushCursorEventID)
@@ -674,7 +763,7 @@ func TestFederationReplicaSetupRejectsPushEnabledWithoutPushCapability(t *testin
 
 func TestFederationReplicaSetupAdoptsExistingProject(t *testing.T) {
 	env := testenv.New(t)
-	ctx := context.Background()
+	ctx := t.Context()
 	project, err := env.DB.CreateProjectWithUID(ctx, "spoke", "01HZNQ7VFPK1XGD8R5MABCD4EA")
 	require.NoError(t, err)
 	_, _, err = env.DB.CreateIssue(ctx, db.CreateIssueParams{
@@ -732,7 +821,7 @@ func TestFederationReplicaSetupMapsAtomicRekeyConflictTo409WithoutMutation(t *te
 		cfg.FederationCredentials = credentials
 		cfg.FederationWake = func() { wakes++ }
 	})
-	ctx := context.Background()
+	ctx := t.Context()
 	project, err := env.DB.CreateProjectWithUID(ctx, "spoke-project", replicaLocalProjectUID)
 	require.NoError(t, err)
 	source := config.FederationCredential{
@@ -776,7 +865,7 @@ func TestFederationReplicaSetupMapsAtomicRekeyConflictTo409WithoutMutation(t *te
 
 func TestFederationReplicaSetupAdoptExistingBindsUnboundProjectWithHubUID(t *testing.T) {
 	env := testenv.New(t)
-	ctx := context.Background()
+	ctx := t.Context()
 	project, err := env.DB.CreateProjectWithUID(ctx, "spoke", "01HZNQ7VFPK1XGD8R5MABCD4EX")
 	require.NoError(t, err)
 	_, _, err = env.DB.CreateIssue(ctx, db.CreateIssueParams{
@@ -836,7 +925,7 @@ func TestFederationReplicaSetupRejectsInvalidHubProjectUID(t *testing.T) {
 
 func TestFederationReplicaSetupAdoptExistingRejectsArchivedProjectWithHubUID(t *testing.T) {
 	env := testenv.New(t)
-	ctx := context.Background()
+	ctx := t.Context()
 	project, err := env.DB.CreateProjectWithUID(ctx, "spoke", "01HZNQ7VFPK1XGD8R5MABCD4EX")
 	require.NoError(t, err)
 	_, _, err = env.DB.RemoveProject(ctx, db.RemoveProjectParams{ProjectID: project.ID, Actor: "tester"})
@@ -861,7 +950,7 @@ func TestFederationReplicaSetupAdoptExistingRejectsArchivedProjectWithHubUID(t *
 
 func TestFederationReplicaSetupAdoptExistingRejectsHubUIDBoundToDifferentProject(t *testing.T) {
 	env := testenv.New(t)
-	ctx := context.Background()
+	ctx := t.Context()
 	bound, err := env.DB.CreateProjectWithUID(ctx, "already-bound", "01HZNQ7VFPK1XGD8R5MABCD4EX")
 	require.NoError(t, err)
 	_, err = env.DB.UpsertFederationBinding(ctx, db.FederationBinding{
@@ -915,7 +1004,7 @@ func TestFederationReplicaSetupAdoptExistingRequiresPullAndPushCapabilities(t *t
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			env := testenv.New(t)
-			ctx := context.Background()
+			ctx := t.Context()
 			_, err := env.DB.CreateProjectWithUID(ctx, "spoke", "01HZNQ7VFPK1XGD8R5MABCD4EA")
 			require.NoError(t, err)
 
@@ -956,7 +1045,7 @@ func TestFederationReplicaSetupAdoptExistingRejectsMissingLocalProject(t *testin
 
 	assert.Equal(t, http.StatusNotFound, resp.StatusCode, string(raw))
 	assert.Contains(t, string(raw), "federation_project_not_found")
-	projects, err := env.DB.ListProjects(context.Background())
+	projects, err := env.DB.ListProjects(t.Context())
 	require.NoError(t, err)
 	assert.Empty(t, projects)
 }
@@ -1006,9 +1095,9 @@ func TestFederationReplicaSetupPushRetryPreservesHigherCursors(t *testing.T) {
 	var first api.CreateFederationReplicaResponseBody
 	resp := envDoJSON(t, env, http.MethodPost, "/api/v1/federation/replicas", body, &first)
 	require.Equal(t, http.StatusOK, resp.StatusCode)
-	require.NoError(t, env.DB.AdvanceFederationPullCursor(context.Background(), first.Project.ID, 99))
-	require.NoError(t, env.DB.AdvanceFederationPushCursor(context.Background(), first.Project.ID, 0))
-	res, err := env.DB.ExecContext(context.Background(), `
+	require.NoError(t, env.DB.AdvanceFederationPullCursor(t.Context(), first.Project.ID, 99))
+	require.NoError(t, env.DB.AdvanceFederationPushCursor(t.Context(), first.Project.ID, 0))
+	res, err := env.DB.ExecContext(t.Context(), `
 		INSERT INTO events(
 			uid, origin_instance_uid, project_id, project_name,
 			type, actor, payload, hlc_physical_ms, hlc_counter, content_hash, created_at
@@ -1059,7 +1148,7 @@ func TestFederationReplicaSetupPushDisabledRemainsReadOnly(t *testing.T) {
 
 func TestFederationReplicaSetupCanRepairLegacyBlankActorBinding(t *testing.T) {
 	env := testenv.New(t)
-	ctx := context.Background()
+	ctx := t.Context()
 	project, err := env.DB.CreateProjectWithUID(ctx, "hub", "01HZNQ7VFPK1XGD8R5MABCD4EX")
 	require.NoError(t, err)
 	_, err = env.DB.UpsertFederationBinding(ctx, db.FederationBinding{
@@ -1113,7 +1202,7 @@ func TestFederationReplicaSetupCanUpgradePhase1BindingToPush(t *testing.T) {
 	resp := envDoJSON(t, env, http.MethodPost, "/api/v1/federation/replicas", body, &first)
 	require.Equal(t, http.StatusOK, resp.StatusCode)
 	assert.False(t, first.Binding.PushEnabled)
-	res, err := env.DB.ExecContext(context.Background(), `
+	res, err := env.DB.ExecContext(t.Context(), `
 		INSERT INTO events(
 			uid, origin_instance_uid, project_id, project_name,
 			type, actor, payload, hlc_physical_ms, hlc_counter, content_hash, created_at
@@ -1145,7 +1234,7 @@ func TestFederationReplicaSetupCanUpgradePhase1BindingToPush(t *testing.T) {
 // a partially-failed join (project created, binding upsert never ran).
 func TestFederationReplicaSetupRebindsUnboundUIDHolder(t *testing.T) {
 	env := testenv.New(t)
-	ctx := context.Background()
+	ctx := t.Context()
 	holder, err := env.DB.CreateProjectWithUID(ctx, "hub", "01HZNQ7VFPK1XGD8R5MABCD4EX")
 	require.NoError(t, err)
 
@@ -1185,7 +1274,7 @@ func TestFederationReplicaSetupValidatesProjectName(t *testing.T) {
 
 func TestFederationReplicaSetupRejectsNameCollisionWithDifferentUID(t *testing.T) {
 	env := testenv.New(t)
-	ctx := context.Background()
+	ctx := t.Context()
 	_, err := env.DB.CreateProject(ctx, "spoke")
 	require.NoError(t, err)
 
@@ -1205,7 +1294,7 @@ func TestFederationReplicaSetupRejectsNameCollisionWithDifferentUID(t *testing.T
 
 func TestFederatedSpokeMutationReturnsReadOnlyError(t *testing.T) {
 	env := testenv.New(t)
-	ctx := context.Background()
+	ctx := t.Context()
 	project, err := env.DB.CreateProject(ctx, "spoke")
 	require.NoError(t, err)
 	_, err = env.DB.UpsertFederationBinding(ctx, db.FederationBinding{
@@ -1256,7 +1345,7 @@ func TestFederationAuthConfiguredBearerStillProtectsCRUDAndEnrollmentSetup(t *te
 
 func TestFederationStatusNoBindingsIsEmpty(t *testing.T) {
 	env := testenv.New(t)
-	ctx := context.Background()
+	ctx := t.Context()
 	project, err := env.DB.CreateProject(ctx, "local")
 	require.NoError(t, err)
 
@@ -1271,7 +1360,7 @@ func TestFederationStatusNoBindingsIsEmpty(t *testing.T) {
 
 func TestFederationStatusSpokeIncludesCursorsQueuesAndLastSync(t *testing.T) {
 	env := testenv.New(t)
-	ctx := context.Background()
+	ctx := t.Context()
 	project, err := env.DB.CreateProject(ctx, "spoke")
 	require.NoError(t, err)
 	_, err = env.DB.UpsertFederationBinding(ctx, db.FederationBinding{
@@ -1361,7 +1450,7 @@ func TestFederationStatusSpokeIncludesCursorsQueuesAndLastSync(t *testing.T) {
 
 func TestFederationStatusSpokeIncludesBindingAndCredentialMetadata(t *testing.T) {
 	env := testenv.New(t)
-	ctx := context.Background()
+	ctx := t.Context()
 	project, err := env.DB.CreateProject(ctx, "spoke")
 	require.NoError(t, err)
 	_, err = env.DB.UpsertFederationBinding(ctx, db.FederationBinding{
@@ -1404,7 +1493,7 @@ func TestFederationStatusSpokeIncludesBindingAndCredentialMetadata(t *testing.T)
 
 func TestFederationStatusCredentialMissingDoesNotLookSecure(t *testing.T) {
 	env := testenv.New(t)
-	ctx := context.Background()
+	ctx := t.Context()
 	project, err := env.DB.CreateProject(ctx, "spoke")
 	require.NoError(t, err)
 	_, err = env.DB.UpsertFederationBinding(ctx, db.FederationBinding{
@@ -1430,7 +1519,7 @@ func TestFederationStatusCredentialMissingDoesNotLookSecure(t *testing.T) {
 
 func TestFederationStatusCredentialUnreadableDoesNotExposeDefaults(t *testing.T) {
 	env := testenv.New(t)
-	ctx := context.Background()
+	ctx := t.Context()
 	project, err := env.DB.CreateProject(ctx, "spoke")
 	require.NoError(t, err)
 	_, err = env.DB.UpsertFederationBinding(ctx, db.FederationBinding{
@@ -1462,7 +1551,7 @@ func TestFederationStatusCredentialUnreadableDoesNotExposeDefaults(t *testing.T)
 
 func TestFederationStatusIncludesActiveQuarantine(t *testing.T) {
 	env := testenv.New(t)
-	ctx := context.Background()
+	ctx := t.Context()
 	project, err := env.DB.CreateProject(ctx, "spoke")
 	require.NoError(t, err)
 	_, err = env.DB.UpsertFederationBinding(ctx, db.FederationBinding{
@@ -1510,7 +1599,7 @@ func TestFederationStatusIncludesActiveQuarantine(t *testing.T) {
 
 func TestFederationQuarantineSkipRequiresConfirmAndAdvancesCursor(t *testing.T) {
 	env := testenv.New(t)
-	ctx := context.Background()
+	ctx := t.Context()
 	project, q := createPushQuarantineFixture(t, env)
 	path := fmt.Sprintf("/api/v1/projects/%d/federation/quarantine/%d/skip", project.ID, q.ID)
 
@@ -1536,7 +1625,7 @@ func TestFederationQuarantineSkipRequiresConfirmAndAdvancesCursor(t *testing.T) 
 
 func TestFederationQuarantineRetryRequiresConfirmAndLeavesCursor(t *testing.T) {
 	env := testenv.New(t)
-	ctx := context.Background()
+	ctx := t.Context()
 	project, q := createPushQuarantineFixture(t, env)
 	path := fmt.Sprintf("/api/v1/projects/%d/federation/quarantine/%d/retry", project.ID, q.ID)
 
@@ -1568,7 +1657,7 @@ func TestFederationQuarantineRetryRequiresConfirmAndLeavesCursor(t *testing.T) {
 	_, err = env.DB.ActiveFederationQuarantine(ctx, project.ID, db.FederationQuarantineDirectionPush)
 	assert.ErrorIs(t, err, db.ErrNotFound)
 	var skipReason string
-	require.NoError(t, env.DB.QueryRow(`
+	require.NoError(t, env.DB.QueryRowContext(t.Context(), `
 		SELECT skip_reason
 		  FROM federation_quarantine
 		 WHERE id = ?`,
@@ -1578,7 +1667,7 @@ func TestFederationQuarantineRetryRequiresConfirmAndLeavesCursor(t *testing.T) {
 
 func TestFederationQuarantineRetryRejectsPullQuarantine(t *testing.T) {
 	env := testenv.New(t)
-	ctx := context.Background()
+	ctx := t.Context()
 	project, err := env.DB.CreateProject(ctx, "spoke")
 	require.NoError(t, err)
 	_, err = env.DB.UpsertFederationBinding(ctx, db.FederationBinding{
@@ -1620,7 +1709,7 @@ func TestFederationQuarantineRetryRejectsPullQuarantine(t *testing.T) {
 
 func TestFederationQuarantineSkipIdentityModeBootstrapTokenCannotWrite(t *testing.T) {
 	env := testenv.New(t, testenv.WithAuthToken("bootstrap-token"), testenv.WithRequireTokenIdentity())
-	ctx := context.Background()
+	ctx := t.Context()
 	project, q := createPushQuarantineFixture(t, env)
 	path := fmt.Sprintf("/api/v1/projects/%d/federation/quarantine/%d/skip", project.ID, q.ID)
 
@@ -1640,7 +1729,7 @@ func TestFederationQuarantineSkipIdentityModeBootstrapTokenCannotWrite(t *testin
 
 func TestFederationQuarantineSkipIdentityModeUsesDBTokenActor(t *testing.T) {
 	env := testenv.New(t, testenv.WithAuthToken("bootstrap-token"), testenv.WithRequireTokenIdentity())
-	ctx := context.Background()
+	ctx := t.Context()
 	project, q := createPushQuarantineFixture(t, env)
 	_, _, err := env.DB.CreateAPIToken(ctx, db.CreateAPITokenParams{
 		PlaintextToken: "alice-token",
@@ -1660,7 +1749,7 @@ func TestFederationQuarantineSkipIdentityModeUsesDBTokenActor(t *testing.T) {
 
 	require.Equal(t, http.StatusOK, resp.StatusCode, "response: %s", raw)
 	var skippedBy string
-	require.NoError(t, env.DB.QueryRow(`
+	require.NoError(t, env.DB.QueryRowContext(t.Context(), `
 		SELECT skipped_by
 		  FROM federation_quarantine
 		 WHERE id = ?`,
@@ -1670,7 +1759,7 @@ func TestFederationQuarantineSkipIdentityModeUsesDBTokenActor(t *testing.T) {
 
 func TestFederationQuarantineSkipRejectsWrongProjectWithoutMutation(t *testing.T) {
 	env := testenv.New(t)
-	ctx := context.Background()
+	ctx := t.Context()
 	project, err := env.DB.CreateProject(ctx, "spoke")
 	require.NoError(t, err)
 	other, err := env.DB.CreateProject(ctx, "other")
@@ -1717,7 +1806,7 @@ func TestFederationQuarantineSkipRejectsWrongProjectWithoutMutation(t *testing.T
 
 func TestFederationStatusHubIncludesEnrollmentsClaimsAndViolations(t *testing.T) {
 	env := testenv.New(t)
-	ctx := context.Background()
+	ctx := t.Context()
 	project := createFederatedHubProject(t, env, "hub")
 	issue, _, err := env.DB.CreateIssue(ctx, db.CreateIssueParams{
 		ProjectID: project.ID,
@@ -1766,7 +1855,7 @@ func TestFederationStatusHubIncludesEnrollmentsClaimsAndViolations(t *testing.T)
 
 func TestFederationStatusGlobalSkipsArchivedFederatedProjects(t *testing.T) {
 	env := testenv.New(t)
-	ctx := context.Background()
+	ctx := t.Context()
 	active := createFederatedHubProject(t, env, "active-hub")
 	archived := createFederatedHubProject(t, env, "archived-hub")
 	_, _, err := env.DB.RemoveProject(ctx, db.RemoveProjectParams{
@@ -1785,7 +1874,7 @@ func TestFederationStatusGlobalSkipsArchivedFederatedProjects(t *testing.T) {
 
 func TestFederationStatusDoesNotCountExpiredTimedClaimAsLive(t *testing.T) {
 	env := testenv.New(t)
-	ctx := context.Background()
+	ctx := t.Context()
 	project := createFederatedHubProject(t, env, "hub")
 	issue, _, err := env.DB.CreateIssue(ctx, db.CreateIssueParams{
 		ProjectID: project.ID,
@@ -1817,7 +1906,7 @@ func TestFederationStatusDoesNotCountExpiredTimedClaimAsLive(t *testing.T) {
 
 func TestFederationStatusUsesAdminBearerNotEnrollmentBearer(t *testing.T) {
 	env := testenv.New(t, testenv.WithAuthToken("admin-token"))
-	ctx := context.Background()
+	ctx := t.Context()
 	project := createFederatedHubProject(t, env, "hub")
 	enrollment, err := env.DB.CreateFederationEnrollment(ctx, db.CreateFederationEnrollmentParams{
 		Token:            "enrollment-token",
@@ -1839,70 +1928,86 @@ func TestFederationStatusUsesAdminBearerNotEnrollmentBearer(t *testing.T) {
 }
 
 func TestFederationEnrollmentExplicitTokenCreatesRowAndHidesHash(t *testing.T) {
-	env := testenv.New(t)
+	for _, identityMode := range []bool{false, true} {
+		t.Run(fmt.Sprintf("identity=%t", identityMode), func(t *testing.T) {
+			env := testenv.New(t, testenv.WithAuthToken("owner-fixture"), func(cfg *daemon.ServerConfig) { cfg.Auth.RequireTokenIdentity = identityMode })
+			var requestedProjectID *int64
+			var account db.APIToken
+			if identityMode {
+				project := createFederatedHubProject(t, env, "hub-project")
+				requestedProjectID = &project.ID
+				var err error
+				account, _, err = env.DB.CreateAPIToken(t.Context(), db.CreateAPITokenParams{PlaintextToken: "account-fixture", Actor: "alice", AdminActor: "bootstrap"})
+				require.NoError(t, err)
+			}
 
-	request := map[string]any{
-		"spoke_instance_uid":              federationTestSpokeUID,
-		"project_id":                      nil,
-		"capabilities":                    "push,pull",
-		"token":                           "explicit-enrollment-token",
-		"actor":                           "alice",
-		"allow_adoption_snapshot_authors": false,
-	}
-	resp, raw := envDoRaw(t, env, http.MethodPost, "/api/v1/federation/enrollments", request, nil)
-	require.Equal(t, http.StatusOK, resp.StatusCode, "create enrollment response: %s", raw)
-	assert.NotContains(t, string(raw), "token_hash")
+			request := map[string]any{
+				"spoke_instance_uid":              federationTestSpokeUID,
+				"project_id":                      requestedProjectID,
+				"capabilities":                    "push,pull",
+				"token":                           "explicit-enrollment-token",
+				"actor":                           "alice",
+				"allow_adoption_snapshot_authors": false,
+			}
+			resp, raw := envDoRaw(t, env, http.MethodPost, "/api/v1/federation/enrollments", request, bearer("owner-fixture"))
+			require.Equal(t, http.StatusOK, resp.StatusCode, "create enrollment response: %s", raw)
+			assert.NotContains(t, string(raw), "token_hash")
 
-	var out struct {
-		ID               int64  `json:"id"`
-		SpokeInstanceUID string `json:"spoke_instance_uid"`
-		ProjectID        *int64 `json:"project_id"`
-		Capabilities     string `json:"capabilities"`
-		Actor            string `json:"actor"`
-		Token            string `json:"token"`
-	}
-	require.NoError(t, json.Unmarshal(raw, &out))
-	assert.Positive(t, out.ID)
-	assert.Equal(t, federationTestSpokeUID, out.SpokeInstanceUID)
-	assert.Nil(t, out.ProjectID)
-	assert.Equal(t, "pull,push", out.Capabilities)
-	assert.Equal(t, "alice", out.Actor)
-	assert.Equal(t, "explicit-enrollment-token", out.Token)
+			var out api.FederationEnrollmentOut
+			require.NoError(t, json.Unmarshal(raw, &out))
+			assert.Positive(t, out.ID)
+			assert.Equal(t, federationTestSpokeUID, out.SpokeInstanceUID)
+			assert.Equal(t, requestedProjectID, out.ProjectID)
+			assert.Equal(t, "pull,push", out.Capabilities)
+			assert.Equal(t, "alice", out.Actor)
+			assert.Equal(t, "explicit-enrollment-token", out.Token)
 
-	var (
-		tokenHash    string
-		projectID    sql.NullInt64
-		capabilities string
-		actor        string
-		allowMarker  int
-	)
-	require.NoError(t, env.DB.QueryRow(`
+			var (
+				tokenHash    string
+				projectID    sql.NullInt64
+				capabilities string
+				actor        string
+				allowMarker  int
+			)
+			require.NoError(t, env.DB.QueryRowContext(t.Context(), `
 		SELECT token_hash, project_id, capabilities, bound_actor, allow_adoption_snapshot_authors
 		  FROM federation_enrollments
 		 WHERE id = ?`, out.ID).Scan(&tokenHash, &projectID, &capabilities, &actor, &allowMarker))
-	assert.Equal(t, db.FederationTokenHash("explicit-enrollment-token"), tokenHash)
-	assert.False(t, projectID.Valid)
-	assert.Equal(t, "pull,push", capabilities)
-	assert.Equal(t, "alice", actor)
-	assert.Equal(t, 0, allowMarker)
+			assert.Equal(t, db.FederationTokenHash("explicit-enrollment-token"), tokenHash)
+			assert.Equal(t, identityMode, projectID.Valid)
+			if out.ProjectID != nil {
+				assert.Equal(t, *out.ProjectID, projectID.Int64)
+			}
+			assert.Equal(t, "pull,push", capabilities)
+			assert.Equal(t, "alice", actor)
+			assert.Equal(t, 0, allowMarker)
 
-	request["capabilities"] = "pull,push"
-	replayResp, replayRaw := envDoRaw(t, env, http.MethodPost, "/api/v1/federation/enrollments", request, nil)
-	require.Equal(t, http.StatusOK, replayResp.StatusCode, "replay enrollment response: %s", replayRaw)
-	var replayed struct {
-		ID    int64  `json:"id"`
-		Token string `json:"token"`
-	}
-	require.NoError(t, json.Unmarshal(replayRaw, &replayed))
-	assert.Equal(t, out.ID, replayed.ID)
-	assert.Equal(t, out.Token, replayed.Token)
+			if identityMode {
+				_, _, err := env.DB.RevokeAPIToken(t.Context(), account.ID, "bootstrap")
+				require.NoError(t, err)
+			}
 
-	var count int
-	require.NoError(t, env.DB.QueryRow(`
+			request["capabilities"] = "pull,push"
+			replayResp, replayRaw := envDoRaw(t, env, http.MethodPost, "/api/v1/federation/enrollments", request, bearer("owner-fixture"))
+			require.Equal(t, http.StatusOK, replayResp.StatusCode, "replay enrollment response: %s", replayRaw)
+			var replayed api.FederationEnrollmentOut
+			require.NoError(t, json.Unmarshal(replayRaw, &replayed))
+			assert.Equal(t, out, replayed)
+
+			if identityMode {
+				grant, err := env.DB.AuthorizeFederationToken(t.Context(), replayed.Token, *requestedProjectID, "pull")
+				require.NoError(t, err)
+				assert.Equal(t, out.ID, grant.ID)
+			}
+
+			var count int
+			require.NoError(t, env.DB.QueryRowContext(t.Context(), `
 		SELECT COUNT(*)
 		  FROM federation_enrollments
 		 WHERE token_hash = ?`, db.FederationTokenHash("explicit-enrollment-token")).Scan(&count))
-	assert.Equal(t, 1, count)
+			assert.Equal(t, 1, count)
+		})
+	}
 }
 
 func TestRotateFederationEnrollment(t *testing.T) {
@@ -1923,13 +2028,13 @@ func TestRotateFederationEnrollment(t *testing.T) {
 	) {
 		t.Helper()
 		var oldRevokedAt sql.NullString
-		require.NoError(t, store.QueryRow(
+		require.NoError(t, store.QueryRowContext(t.Context(),
 			`SELECT revoked_at FROM federation_enrollments WHERE id = ?`, oldEnrollmentID,
 		).Scan(&oldRevokedAt))
 		assert.False(t, oldRevokedAt.Valid)
 
 		var replacementCount int
-		require.NoError(t, store.QueryRow(
+		require.NoError(t, store.QueryRowContext(t.Context(),
 			`SELECT COUNT(*) FROM federation_enrollments WHERE token_hash = ?`,
 			db.FederationTokenHash(replacementToken),
 		).Scan(&replacementCount))
@@ -1937,85 +2042,103 @@ func TestRotateFederationEnrollment(t *testing.T) {
 	}
 
 	t.Run("admin bearer rotates and exact replay is secret safe", func(t *testing.T) {
-		env := testenv.New(t, testenv.WithAuthToken("rotation-admin-token"))
-		ctx := context.Background()
-		project, err := env.DB.CreateProject(ctx, "rotation-admin-project")
-		require.NoError(t, err)
-		old, err := env.DB.CreateFederationEnrollment(ctx, db.CreateFederationEnrollmentParams{ //nolint:gosec // test-only bearer token
-			Token: "rotation-http-old-token", SpokeInstanceUID: federationTestSpokeUID,
-			ProjectID: &project.ID, Capabilities: "pull", Actor: "alice",
-		})
-		require.NoError(t, err)
-		request := map[string]any{ //nolint:gosec // test-only bearer token
-			"spoke_instance_uid": federationTestSpokeUID,
-			"project_id":         project.ID,
-			"capabilities":       "push,pull",
-			"token":              "rotation-http-replacement-token",
-			"actor":              "alice",
+		for _, identityMode := range []bool{false, true} {
+			t.Run(fmt.Sprintf("identity=%t", identityMode), func(t *testing.T) {
+				env := testenv.New(t, testenv.WithAuthToken("rotation-admin-token"), func(cfg *daemon.ServerConfig) { cfg.Auth.RequireTokenIdentity = identityMode })
+				ctx := t.Context()
+				project, err := env.DB.CreateProject(ctx, "rotation-admin-project")
+				require.NoError(t, err)
+				var account db.APIToken
+				if identityMode {
+					_, err = env.DB.EnableProjectFederation(ctx, project.ID, "alice")
+					require.NoError(t, err)
+					account, _, err = env.DB.CreateAPIToken(ctx, db.CreateAPITokenParams{PlaintextToken: "rotation-account-fixture", Actor: "alice", AdminActor: "bootstrap"})
+					require.NoError(t, err)
+					_, _, err = env.DB.CreateAPIToken(ctx, db.CreateAPITokenParams{PlaintextToken: "rotation-other-account-fixture", Actor: "bob", AdminActor: "bootstrap"})
+					require.NoError(t, err)
+				}
+
+				old, err := env.DB.CreateFederationEnrollment(ctx, db.CreateFederationEnrollmentParams{ //nolint:gosec // test-only bearer token
+					Token: "rotation-http-old-token", SpokeInstanceUID: federationTestSpokeUID,
+					ProjectID: &project.ID, Capabilities: "pull", Actor: "alice",
+				})
+				require.NoError(t, err)
+				request := map[string]any{ //nolint:gosec // test-only bearer token
+					"spoke_instance_uid": federationTestSpokeUID,
+					"project_id":         project.ID,
+					"capabilities":       "push,pull",
+					"token":              "rotation-http-replacement-token",
+					"actor":              "alice",
+				}
+
+				resp, raw := envDoRaw(
+					t, env, http.MethodPost, "/api/v1/federation/enrollments/actions/rotate", request, nil,
+				)
+				assertAPIError(t, resp.StatusCode, raw, http.StatusUnauthorized, "auth_required")
+
+				resp, raw = envDoRaw(
+					t, env, http.MethodPost, "/api/v1/federation/enrollments/actions/rotate",
+					request, bearer("rotation-admin-token"),
+				)
+				require.Equal(t, http.StatusOK, resp.StatusCode, "rotation response: %s", raw)
+				assert.NotContains(t, string(raw), "token_hash")
+				var rotated api.FederationEnrollmentOut
+				require.NoError(t, json.Unmarshal(raw, &rotated))
+				assert.Positive(t, rotated.ID)
+				assert.Equal(t, "alice", rotated.Actor)
+				assert.Equal(t, "rotation-http-replacement-token", rotated.Token)
+
+				var oldRevokedAt sql.NullString
+				require.NoError(t, env.DB.QueryRowContext(t.Context(),
+					`SELECT revoked_at FROM federation_enrollments WHERE id = ?`, old.Enrollment.ID,
+				).Scan(&oldRevokedAt))
+				assert.True(t, oldRevokedAt.Valid)
+
+				if identityMode {
+					_, _, err = env.DB.RevokeAPIToken(ctx, account.ID, "bootstrap")
+					require.NoError(t, err)
+				}
+
+				replayResp, replayRaw := envDoRaw(
+					t, env, http.MethodPost, "/api/v1/federation/enrollments/actions/rotate",
+					request, bearer("rotation-admin-token"),
+				)
+				require.Equal(t, http.StatusOK, replayResp.StatusCode, "rotation replay response: %s", replayRaw)
+				assert.NotContains(t, string(replayRaw), "token_hash")
+				var replayed api.FederationEnrollmentOut
+				require.NoError(t, json.Unmarshal(replayRaw, &replayed))
+				assert.Equal(t, rotated, replayed)
+				if identityMode {
+					grant, err := env.DB.AuthorizeFederationToken(ctx, replayed.Token, project.ID, "pull")
+					require.NoError(t, err)
+					assert.Equal(t, rotated.ID, grant.ID)
+				}
+
+				activeBeforeConflict, err := env.DB.CreateFederationEnrollment(ctx, db.CreateFederationEnrollmentParams{ //nolint:gosec // test-only bearer token
+					Token: "rotation-http-conflict-survivor", SpokeInstanceUID: federationTestSpokeUID,
+					ProjectID: &project.ID, Capabilities: "pull", Actor: "alice",
+				})
+				require.NoError(t, err)
+				request["actor"] = "bob"
+				conflictResp, conflictRaw := envDoRaw(
+					t, env, http.MethodPost, "/api/v1/federation/enrollments/actions/rotate",
+					request, bearer("rotation-admin-token"),
+				)
+				assertAPIError(
+					t, conflictResp.StatusCode, conflictRaw,
+					http.StatusConflict, "federation_enrollment_token_conflict",
+				)
+				assert.NotContains(t, string(conflictRaw), "token_hash")
+				assert.NotContains(t, string(conflictRaw), "rotation-http-replacement-token")
+
+				var survivorRevokedAt sql.NullString
+				require.NoError(t, env.DB.QueryRowContext(t.Context(),
+					`SELECT revoked_at FROM federation_enrollments WHERE id = ?`,
+					activeBeforeConflict.Enrollment.ID,
+				).Scan(&survivorRevokedAt))
+				assert.False(t, survivorRevokedAt.Valid)
+			})
 		}
-
-		resp, raw := envDoRaw(
-			t, env, http.MethodPost, "/api/v1/federation/enrollments/actions/rotate", request, nil,
-		)
-		assertAPIError(t, resp.StatusCode, raw, http.StatusUnauthorized, "auth_required")
-
-		resp, raw = envDoRaw(
-			t, env, http.MethodPost, "/api/v1/federation/enrollments/actions/rotate",
-			request, bearer("rotation-admin-token"),
-		)
-		require.Equal(t, http.StatusOK, resp.StatusCode, "rotation response: %s", raw)
-		assert.NotContains(t, string(raw), "token_hash")
-		var rotated struct {
-			ID    int64  `json:"id"`
-			Actor string `json:"actor"`
-			Token string `json:"token"`
-		}
-		require.NoError(t, json.Unmarshal(raw, &rotated))
-		assert.Positive(t, rotated.ID)
-		assert.Equal(t, "alice", rotated.Actor)
-		assert.Equal(t, "rotation-http-replacement-token", rotated.Token)
-
-		var oldRevokedAt sql.NullString
-		require.NoError(t, env.DB.QueryRow(
-			`SELECT revoked_at FROM federation_enrollments WHERE id = ?`, old.Enrollment.ID,
-		).Scan(&oldRevokedAt))
-		assert.True(t, oldRevokedAt.Valid)
-
-		replayResp, replayRaw := envDoRaw(
-			t, env, http.MethodPost, "/api/v1/federation/enrollments/actions/rotate",
-			request, bearer("rotation-admin-token"),
-		)
-		require.Equal(t, http.StatusOK, replayResp.StatusCode, "rotation replay response: %s", replayRaw)
-		assert.NotContains(t, string(replayRaw), "token_hash")
-		var replayed struct {
-			ID int64 `json:"id"`
-		}
-		require.NoError(t, json.Unmarshal(replayRaw, &replayed))
-		assert.Equal(t, rotated.ID, replayed.ID)
-
-		activeBeforeConflict, err := env.DB.CreateFederationEnrollment(ctx, db.CreateFederationEnrollmentParams{ //nolint:gosec // test-only bearer token
-			Token: "rotation-http-conflict-survivor", SpokeInstanceUID: federationTestSpokeUID,
-			ProjectID: &project.ID, Capabilities: "pull", Actor: "alice",
-		})
-		require.NoError(t, err)
-		request["actor"] = "bob"
-		conflictResp, conflictRaw := envDoRaw(
-			t, env, http.MethodPost, "/api/v1/federation/enrollments/actions/rotate",
-			request, bearer("rotation-admin-token"),
-		)
-		assertAPIError(
-			t, conflictResp.StatusCode, conflictRaw,
-			http.StatusConflict, "federation_enrollment_token_conflict",
-		)
-		assert.NotContains(t, string(conflictRaw), "token_hash")
-		assert.NotContains(t, string(conflictRaw), "rotation-http-replacement-token")
-
-		var survivorRevokedAt sql.NullString
-		require.NoError(t, env.DB.QueryRow(
-			`SELECT revoked_at FROM federation_enrollments WHERE id = ?`,
-			activeBeforeConflict.Enrollment.ID,
-		).Scan(&survivorRevokedAt))
-		assert.False(t, survivorRevokedAt.Valid)
 	})
 
 	t.Run("account token cannot rotate a legacy grant", func(t *testing.T) {
@@ -2024,7 +2147,7 @@ func TestRotateFederationEnrollment(t *testing.T) {
 			testenv.WithAuthToken("rotation-bootstrap-token"),
 			testenv.WithRequireTokenIdentity(),
 		)
-		ctx := context.Background()
+		ctx := t.Context()
 		project, err := env.DB.CreateProject(ctx, "rotation-identity-project")
 		require.NoError(t, err)
 		_, _, err = env.DB.CreateAPIToken(ctx, db.CreateAPITokenParams{
@@ -2052,55 +2175,21 @@ func TestRotateFederationEnrollment(t *testing.T) {
 		)
 		assertAPIError(t, resp.StatusCode, raw, http.StatusForbidden, "federation_enrollment_requires_relay")
 		var revokedAt sql.NullString
-		require.NoError(t, env.DB.QueryRow(
+		require.NoError(t, env.DB.QueryRowContext(t.Context(),
 			`SELECT revoked_at FROM federation_enrollments WHERE id = ?`, old.Enrollment.ID,
 		).Scan(&revokedAt))
 		assert.False(t, revokedAt.Valid, "a rejected rotation must preserve the existing legacy grant")
 		var replacementCount int
-		require.NoError(t, env.DB.QueryRow(
+		require.NoError(t, env.DB.QueryRowContext(t.Context(),
 			`SELECT COUNT(*) FROM federation_enrollments WHERE token_hash = ?`,
 			db.FederationTokenHash("rotation-identity-replacement-token"),
 		).Scan(&replacementCount))
 		assert.Zero(t, replacementCount, "a rejected account-token rotation must not create a legacy grant")
 	})
 
-	t.Run("bootstrap identity cannot rotate with a body actor", func(t *testing.T) {
-		env := testenv.New(
-			t,
-			testenv.WithAuthToken("rotation-bootstrap-guard-token"),
-			testenv.WithRequireTokenIdentity(),
-		)
-		ctx := context.Background()
-		project, err := env.DB.CreateProject(ctx, "rotation-bootstrap-guard-project")
-		require.NoError(t, err)
-		old, err := env.DB.CreateFederationEnrollment(ctx, db.CreateFederationEnrollmentParams{ //nolint:gosec // test-only bearer token
-			Token: "rotation-bootstrap-guard-old-token", SpokeInstanceUID: federationTestSpokeUID,
-			ProjectID: &project.ID, Capabilities: "pull", Actor: "alice",
-		})
-		require.NoError(t, err)
-		replacementToken := "rotation-bootstrap-guard-replacement-token"
-
-		resp, raw := envDoRaw(
-			t, env, http.MethodPost, "/api/v1/federation/enrollments/actions/rotate",
-			map[string]any{
-				"spoke_instance_uid": federationTestSpokeUID,
-				"project_id":         project.ID,
-				"capabilities":       "pull",
-				"token":              replacementToken,
-				"actor":              "alice",
-			},
-			bearer("rotation-bootstrap-guard-token"),
-		)
-		assertAPIError(
-			t, resp.StatusCode, raw,
-			http.StatusForbidden, "bootstrap_token_write_forbidden",
-		)
-		assertRotationRejectedWithoutMutation(t, env.DB, old.Enrollment.ID, replacementToken)
-	})
-
 	t.Run("static bearer rejects reserved body actor", func(t *testing.T) {
 		env := testenv.New(t, testenv.WithAuthToken("rotation-admin-token"))
-		ctx := context.Background()
+		ctx := t.Context()
 		project, err := env.DB.CreateProject(ctx, "rotation-reserved-actor-project")
 		require.NoError(t, err)
 		old, err := env.DB.CreateFederationEnrollment(ctx, db.CreateFederationEnrollmentParams{ //nolint:gosec // test-only bearer token
@@ -2132,7 +2221,7 @@ func TestRotateFederationEnrollment(t *testing.T) {
 			"X-Kata-Actor",
 			bearerProxyOpts{Token: "rotation-proxy-guard-token"},
 		)
-		ctx := context.Background()
+		ctx := t.Context()
 		project, err := store.CreateProject(ctx, "rotation-proxy-guard-project")
 		require.NoError(t, err)
 		old, err := store.CreateFederationEnrollment(ctx, db.CreateFederationEnrollmentParams{ //nolint:gosec // test-only bearer token
@@ -2158,7 +2247,7 @@ func TestRotateFederationEnrollment(t *testing.T) {
 	})
 
 	t.Run("mounted host authorization matches create project scope", func(t *testing.T) {
-		ctx := context.Background()
+		ctx := t.Context()
 		store, err := sqlitestore.Open(ctx, filepath.Join(t.TempDir(), "kata.db"))
 		require.NoError(t, err)
 		t.Cleanup(func() { require.NoError(t, store.Close()) })
@@ -2320,7 +2409,7 @@ func TestFederationEnrollmentRevokedExplicitTokenReturnsConflict(t *testing.T) {
 		ID int64 `json:"id"`
 	}
 	require.NoError(t, json.Unmarshal(raw, &created))
-	require.NoError(t, env.DB.RevokeFederationEnrollment(context.Background(), created.ID))
+	require.NoError(t, env.DB.RevokeFederationEnrollment(t.Context(), created.ID))
 
 	resp, raw = envDoRaw(t, env, http.MethodPost, "/api/v1/federation/enrollments", request, nil)
 	assertAPIError(t, resp.StatusCode, raw, http.StatusConflict, "federation_enrollment_token_conflict")
@@ -2345,7 +2434,7 @@ func TestFederationEnrollmentRejectsWildcardAdoptionSnapshotAuthorMarker(t *test
 
 func TestFederationEnrollmentIdentityModeRequiresRelayForAccountToken(t *testing.T) {
 	env := testenv.New(t, testenv.WithAuthToken("bootstrap-token"), testenv.WithRequireTokenIdentity())
-	_, _, err := env.DB.CreateAPIToken(context.Background(), db.CreateAPITokenParams{
+	_, _, err := env.DB.CreateAPIToken(t.Context(), db.CreateAPITokenParams{
 		PlaintextToken: "alice-token",
 		Actor:          "alice",
 		AdminActor:     db.BootstrapActor,
@@ -2364,25 +2453,11 @@ func TestFederationEnrollmentIdentityModeRequiresRelayForAccountToken(t *testing
 	resp, raw := envDoRaw(t, env, http.MethodPost, "/api/v1/federation/enrollments", request, bearer("alice-token"))
 	assertAPIError(t, resp.StatusCode, raw, http.StatusForbidden, "federation_enrollment_requires_relay")
 	var count int
-	require.NoError(t, env.DB.QueryRow(`
+	require.NoError(t, env.DB.QueryRowContext(t.Context(), `
 		SELECT COUNT(*)
 		  FROM federation_enrollments
 		 WHERE token_hash = ?`, db.FederationTokenHash("identity-enrollment-token")).Scan(&count))
 	assert.Zero(t, count, "account tokens cannot leave a legacy grant without issuer lifetime enforcement")
-}
-
-func TestFederationEnrollmentIdentityModeRejectsBootstrapToken(t *testing.T) {
-	env := testenv.New(t, testenv.WithAuthToken("bootstrap-token"), testenv.WithRequireTokenIdentity())
-
-	resp, raw := envDoRaw(t, env, http.MethodPost, "/api/v1/federation/enrollments", map[string]any{
-		"spoke_instance_uid": federationTestSpokeUID,
-		"project_id":         nil,
-		"capabilities":       "pull",
-		"token":              "bootstrap-enrollment-token",
-		"actor":              "alice",
-	}, bearer("bootstrap-token"))
-
-	assertAPIError(t, resp.StatusCode, raw, http.StatusForbidden, "bootstrap_token_write_forbidden")
 }
 
 func TestFederationEnrollmentStaticBearerRejectsReservedBodyActor(t *testing.T) {
@@ -2399,7 +2474,7 @@ func TestFederationEnrollmentStaticBearerRejectsReservedBodyActor(t *testing.T) 
 
 	assertAPIError(t, resp.StatusCode, raw, http.StatusBadRequest, "validation")
 	var count int
-	require.NoError(t, env.DB.QueryRow(
+	require.NoError(t, env.DB.QueryRowContext(t.Context(),
 		`SELECT COUNT(*) FROM federation_enrollments WHERE token_hash = ?`,
 		db.FederationTokenHash(token),
 	).Scan(&count))
@@ -2408,7 +2483,7 @@ func TestFederationEnrollmentStaticBearerRejectsReservedBodyActor(t *testing.T) 
 
 func TestFederationEnrollmentOmittedTokenReturnsGeneratedPlaintextOnce(t *testing.T) {
 	env := testenv.New(t)
-	ctx := context.Background()
+	ctx := t.Context()
 	project := createFederatedHubProject(t, env, "hub")
 
 	resp, raw := envDoRaw(t, env, http.MethodPost, "/api/v1/federation/enrollments", map[string]any{
@@ -2435,7 +2510,7 @@ func TestFederationEnrollmentOmittedTokenReturnsGeneratedPlaintextOnce(t *testin
 	assert.Equal(t, federationTestSpokeUID, enrollment.SpokeInstanceUID)
 
 	var tokenHash string
-	require.NoError(t, env.DB.QueryRow(`
+	require.NoError(t, env.DB.QueryRowContext(t.Context(), `
 		SELECT token_hash
 		  FROM federation_enrollments
 		 WHERE id = ?`, out.ID).Scan(&tokenHash))
@@ -2463,7 +2538,7 @@ func TestFederationEnrollmentNullProjectIDCreatesWildcardGrant(t *testing.T) {
 	assert.Nil(t, out.ProjectID)
 
 	var projectID sql.NullInt64
-	require.NoError(t, env.DB.QueryRow(`
+	require.NoError(t, env.DB.QueryRowContext(t.Context(), `
 		SELECT project_id
 		  FROM federation_enrollments
 		 WHERE id = ?`, out.ID).Scan(&projectID))
@@ -2514,7 +2589,7 @@ func TestFederationAuthTransportPathsRequireEnrollmentBearer(t *testing.T) {
 
 func TestFederationAuthValidEnrollmentTokenReachesTransportHandlers(t *testing.T) {
 	env := testenv.New(t)
-	ctx := context.Background()
+	ctx := t.Context()
 	project := createFederatedHubProject(t, env, "hub")
 	created, err := env.DB.CreateFederationEnrollment(ctx, db.CreateFederationEnrollmentParams{ //nolint:gosec // test-only bearer token
 		Token:            "transport-token",
@@ -2553,7 +2628,7 @@ func TestFederationIngestRejectsInvalidCredentialBeforeReadingBody(t *testing.T)
 	server := daemon.NewServer(daemon.ServerConfig{DB: d.db, StartedAt: d.now})
 	t.Cleanup(func() { require.NoError(t, server.Close()) })
 	body := &failingReadBody{}
-	request := httptest.NewRequest(
+	request := httptest.NewRequestWithContext(t.Context(),
 		http.MethodPost,
 		projectPath(project.ID)+"/federation/events:ingest",
 		body,
@@ -2575,7 +2650,7 @@ func TestFederationIngestRejectsInvalidProjectBeforeReadingBody(t *testing.T) {
 	server := daemon.NewServer(daemon.ServerConfig{DB: d.db, StartedAt: d.now})
 	t.Cleanup(func() { require.NoError(t, server.Close()) })
 	body := &failingReadBody{}
-	request := httptest.NewRequest(
+	request := httptest.NewRequestWithContext(t.Context(),
 		http.MethodPost,
 		"/api/v1/projects/not-a-number/federation/events:ingest",
 		body,
@@ -2603,7 +2678,7 @@ func (b *failingReadBody) Read([]byte) (int, error) {
 
 func TestFederationIngestRejectsSnapshotHistoricalAuthorWithoutAdoptionIntent(t *testing.T) {
 	env := testenv.New(t)
-	ctx := context.Background()
+	ctx := t.Context()
 	project := createFederatedHubProject(t, env, "hub")
 	created, err := env.DB.CreateFederationEnrollment(ctx, db.CreateFederationEnrollmentParams{
 		Token:            "snapshot-transport-token",
@@ -2625,9 +2700,40 @@ func TestFederationIngestRejectsSnapshotHistoricalAuthorWithoutAdoptionIntent(t 
 	assertFederationEventCount(t, env.DB, "issue.snapshot", 0)
 }
 
+func TestFederationPullRequiresZonedDateFeature(t *testing.T) {
+	env := testenv.New(t)
+	ctx := t.Context()
+	project := createFederatedHubProject(t, env, "hub")
+	_, _, err := env.DB.CreateIssue(ctx, db.CreateIssueParams{
+		ProjectID: project.ID, Title: "zoned schedule", Author: "tester",
+		Metadata: map[string]jsontext.Value{"scheduled_on": jsontext.Value(`"2026-09-02[Europe/Paris]"`)},
+	})
+	require.NoError(t, err)
+	created, err := env.DB.CreateFederationEnrollment(ctx, db.CreateFederationEnrollmentParams{
+		SpokeInstanceUID: federationTestSpokeUID, ProjectID: &project.ID, Capabilities: "pull", Actor: "tester",
+	})
+	require.NoError(t, err)
+	headers := bearer(created.Token)
+	headers[db.EventFeaturesHeader] = db.IssueDateZoneEventFeature
+	path := projectPath(project.ID) + "/federation/events?after_id=0&limit=100"
+	first, firstRaw := envDoRaw(t, env, http.MethodGet, projectPath(project.ID)+"/federation/events?after_id=0&limit=1", nil, bearer(created.Token))
+	require.Equal(t, http.StatusOK, first.StatusCode, string(firstRaw))
+	assert.Empty(t, first.Header.Get(db.RequiredEventFeaturesHeader))
+	resp, raw := envDoRaw(t, env, http.MethodGet, path, nil, bearer(created.Token))
+	require.Equal(t, http.StatusConflict, resp.StatusCode, string(raw))
+	assert.Contains(t, string(raw), "unsupported_event_features")
+	assert.Contains(t, string(raw), db.IssueDateZoneEventFeature)
+	assert.NotContains(t, string(raw), "2026-09-02[Europe/Paris]")
+
+	resp, raw = envDoRaw(t, env, http.MethodGet, path, nil, headers)
+	require.Equal(t, http.StatusOK, resp.StatusCode, string(raw))
+	assert.Contains(t, resp.Header.Get(db.RequiredEventFeaturesHeader), db.IssueDateZoneEventFeature)
+	assert.Contains(t, string(raw), "2026-09-02[Europe/Paris]")
+}
+
 func TestFederationTransportPullMatchesProjectPollBody(t *testing.T) {
 	env := testenv.New(t)
-	ctx := context.Background()
+	ctx := t.Context()
 	project := createFederatedHubProject(t, env, "hub")
 	_, _, err := env.DB.CreateIssue(ctx, db.CreateIssueParams{
 		ProjectID: project.ID,
@@ -2659,7 +2765,7 @@ func TestFederationTransportPullMatchesProjectPollBody(t *testing.T) {
 
 func TestNegotiatedRelayCredentialCannotUseLegacyFederationEvents(t *testing.T) {
 	env := testenv.New(t)
-	ctx := context.Background()
+	ctx := t.Context()
 	shared, err := env.DB.CreateProject(ctx, "shared-project")
 	require.NoError(t, err)
 	private, err := env.DB.CreateProject(ctx, "private-project")
@@ -2728,7 +2834,7 @@ func TestNegotiatedRelayCredentialCannotUseLegacyFederationEvents(t *testing.T) 
 
 func TestFederationTransportRejectsWrongCapability(t *testing.T) {
 	env := testenv.New(t)
-	ctx := context.Background()
+	ctx := t.Context()
 	project := createFederatedHubProject(t, env, "hub")
 	pullOnly, err := env.DB.CreateFederationEnrollment(ctx, db.CreateFederationEnrollmentParams{
 		Token:            "pull-only-transport-token",
@@ -2759,7 +2865,7 @@ func TestFederationTransportRejectsWrongCapability(t *testing.T) {
 
 func TestFederationMetadataTransportUsesEnrollmentPullAuth(t *testing.T) {
 	env := testenv.New(t, testenv.WithAuthToken("admin-token"))
-	ctx := context.Background()
+	ctx := t.Context()
 	project := createFederatedHubProject(t, env, "hub")
 	created, err := env.DB.CreateFederationEnrollment(ctx, db.CreateFederationEnrollmentParams{
 		Token:            "metadata-token",
@@ -2789,7 +2895,7 @@ func TestFederationMetadataTransportUsesEnrollmentPullAuth(t *testing.T) {
 
 func TestFederationIngestPersistsBroadcastsAndReturnsAck(t *testing.T) {
 	env := testenv.New(t)
-	ctx := context.Background()
+	ctx := t.Context()
 	project := createFederatedHubProject(t, env, "hub")
 	created, err := env.DB.CreateFederationEnrollment(ctx, db.CreateFederationEnrollmentParams{
 		Token:            "ingest-token",
@@ -2837,12 +2943,12 @@ func TestFederationIngestPersistsBroadcastsAndReturnsAck(t *testing.T) {
 	assert.Equal(t, int64(0), out.Accepted)
 	assert.Equal(t, int64(1), out.Duplicates)
 	assert.Equal(t, int64(17), out.PushCursorEventID)
-	assertNoReceive(t, sub.Ch, 100*time.Millisecond, "duplicate ingest should not rebroadcast")
+	assertNoReceive(t, sub.Ch, 100*time.Millisecond, "duplicate ingest should not rebroadcast") //nolint:kennlint // deadlinetest: bounded absence checks that duplicate ingest should not rebroadcast
 }
 
 func TestFederationIngestRejectsFutureSchemaVersion(t *testing.T) {
 	env := testenv.New(t)
-	ctx := context.Background()
+	ctx := t.Context()
 	project := createFederatedHubProject(t, env, "hub")
 	created, err := env.DB.CreateFederationEnrollment(ctx, db.CreateFederationEnrollmentParams{
 		Token:            "future-schema-token",
@@ -2872,7 +2978,7 @@ func TestFederationIngestRejectsFutureSchemaVersion(t *testing.T) {
 
 func TestFederationIngestRejectsMissingSchemaVersion(t *testing.T) {
 	env := testenv.New(t)
-	ctx := context.Background()
+	ctx := t.Context()
 	project := createFederatedHubProject(t, env, "hub")
 	created, err := env.DB.CreateFederationEnrollment(ctx, db.CreateFederationEnrollmentParams{
 		Token:            "missing-schema",
@@ -2899,7 +3005,7 @@ func TestFederationIngestRejectsMissingSchemaVersion(t *testing.T) {
 
 func TestFederationIngestRejectsZeroSchemaVersion(t *testing.T) {
 	env := testenv.New(t)
-	ctx := context.Background()
+	ctx := t.Context()
 	project := createFederatedHubProject(t, env, "hub")
 	created, err := env.DB.CreateFederationEnrollment(ctx, db.CreateFederationEnrollmentParams{
 		Token:            "zero-schema",
@@ -2929,7 +3035,7 @@ func TestFederationIngestRejectsZeroSchemaVersion(t *testing.T) {
 
 func TestFederationIngestInvalidBatchReturnsErrorAndDoesNotBroadcast(t *testing.T) {
 	env := testenv.New(t)
-	ctx := context.Background()
+	ctx := t.Context()
 	project := createFederatedHubProject(t, env, "hub")
 	created, err := env.DB.CreateFederationEnrollment(ctx, db.CreateFederationEnrollmentParams{
 		Token:            "invalid-ingest-token",
@@ -2954,12 +3060,12 @@ func TestFederationIngestInvalidBatchReturnsErrorAndDoesNotBroadcast(t *testing.
 	assert.Contains(t, string(raw), "validation")
 	assert.Equal(t, beforeEvents, countEvents(t, env.DB))
 	assert.Equal(t, beforeIssues, countIssues(t, env.DB))
-	assertNoReceive(t, sub.Ch, 100*time.Millisecond, "invalid ingest should not broadcast")
+	assertNoReceive(t, sub.Ch, 100*time.Millisecond, "invalid ingest should not broadcast") //nolint:kennlint // deadlinetest: bounded absence checks that invalid ingest should not broadcast
 }
 
 func TestFederationIngestRejectsInvalidSourceCursor(t *testing.T) {
 	env := testenv.New(t)
-	ctx := context.Background()
+	ctx := t.Context()
 	project := createFederatedHubProject(t, env, "hub")
 	created, err := env.DB.CreateFederationEnrollment(ctx, db.CreateFederationEnrollmentParams{ //nolint:gosec // test-only bearer token
 		Token:            "invalid-cursor-token",
@@ -2981,12 +3087,12 @@ func TestFederationIngestRejectsInvalidSourceCursor(t *testing.T) {
 	assert.Equal(t, http.StatusBadRequest, resp.StatusCode, "invalid cursor response: %s", raw)
 	assert.Contains(t, string(raw), "validation")
 	assert.Equal(t, beforeEvents, countEvents(t, env.DB))
-	assertNoReceive(t, sub.Ch, 100*time.Millisecond, "invalid cursor should not broadcast")
+	assertNoReceive(t, sub.Ch, 100*time.Millisecond, "invalid cursor should not broadcast") //nolint:kennlint // deadlinetest: bounded absence checks that invalid cursor should not broadcast
 }
 
 func TestFederationAuthProjectScopedTokenRejectsNonFederatedProject(t *testing.T) {
 	env := testenv.New(t)
-	ctx := context.Background()
+	ctx := t.Context()
 	project, err := env.DB.CreateProject(ctx, "plain")
 	require.NoError(t, err)
 	created, err := env.DB.CreateFederationEnrollment(ctx, db.CreateFederationEnrollmentParams{
@@ -3014,7 +3120,7 @@ func TestFederationAuthProjectScopedTokenRejectsNonFederatedProject(t *testing.T
 
 func TestFederationEnrollmentRevokedEnrollmentNoLongerAuthorizesTransport(t *testing.T) {
 	env := testenv.New(t)
-	ctx := context.Background()
+	ctx := t.Context()
 	project := createFederatedHubProject(t, env, "hub")
 	created, err := env.DB.CreateFederationEnrollment(ctx, db.CreateFederationEnrollmentParams{
 		Token:            "revoked-token",
@@ -3038,14 +3144,14 @@ func TestFederationEnrollmentRevokedEnrollmentNoLongerAuthorizesTransport(t *tes
 func assertFederationEventCount(t *testing.T, store *sqlitestore.Store, eventType string, expected int) {
 	t.Helper()
 	var got int
-	require.NoError(t, store.QueryRow(
+	require.NoError(t, store.QueryRowContext(t.Context(),
 		`SELECT count(*) FROM events WHERE type = ?`, eventType).Scan(&got))
 	assert.Equal(t, expected, got)
 }
 
 func createPushQuarantineFixture(t *testing.T, env *testenv.Env) (db.Project, db.FederationQuarantine) {
 	t.Helper()
-	ctx := context.Background()
+	ctx := t.Context()
 	project, err := env.DB.CreateProject(ctx, "spoke")
 	require.NoError(t, err)
 	_, err = env.DB.UpsertFederationBinding(ctx, db.FederationBinding{
@@ -3077,7 +3183,7 @@ func createPushQuarantineFixture(t *testing.T, env *testenv.Env) (db.Project, db
 
 func createFederatedHubProject(t *testing.T, env *testenv.Env, name string) db.Project {
 	t.Helper()
-	ctx := context.Background()
+	ctx := t.Context()
 	project, err := env.DB.CreateProject(ctx, name)
 	require.NoError(t, err)
 	_, err = env.DB.EnableProjectFederation(ctx, project.ID, "tester")
@@ -3088,14 +3194,14 @@ func createFederatedHubProject(t *testing.T, env *testenv.Env, name string) db.P
 func countEvents(t *testing.T, store *sqlitestore.Store) int {
 	t.Helper()
 	var got int
-	require.NoError(t, store.QueryRow(`SELECT count(*) FROM events`).Scan(&got))
+	require.NoError(t, store.QueryRowContext(t.Context(), `SELECT count(*) FROM events`).Scan(&got))
 	return got
 }
 
 func countIssues(t *testing.T, store *sqlitestore.Store) int {
 	t.Helper()
 	var got int
-	require.NoError(t, store.QueryRow(`SELECT count(*) FROM issues`).Scan(&got))
+	require.NoError(t, store.QueryRowContext(t.Context(), `SELECT count(*) FROM issues`).Scan(&got))
 	return got
 }
 
@@ -3324,7 +3430,7 @@ func federationIngestBody(events ...any) map[string]any {
 
 func newSpokeProject(t *testing.T, env *testenv.Env) (db.Project, db.FederationBinding) {
 	t.Helper()
-	ctx := context.Background()
+	ctx := t.Context()
 	// Use CreateProject so the daemon generates a valid UID; read it back for credential ops.
 	project, err := env.DB.CreateProject(ctx, "spoke-project")
 	require.NoError(t, err)
@@ -3351,7 +3457,7 @@ func newSpokeProject(t *testing.T, env *testenv.Env) (db.Project, db.FederationB
 
 func newSpokeProjectWithOpenIssue(t *testing.T, env *testenv.Env) (db.Project, db.FederationBinding) {
 	t.Helper()
-	ctx := context.Background()
+	ctx := t.Context()
 	// Create the issue before the binding so the spoke read-only guard doesn't block it.
 	project, err := env.DB.CreateProject(ctx, "spoke-project")
 	require.NoError(t, err)
@@ -3384,7 +3490,7 @@ func newSpokeProjectWithOpenIssue(t *testing.T, env *testenv.Env) (db.Project, d
 
 func TestLeaveFederationReplicaRouteDetach(t *testing.T) {
 	env := testenv.New(t)
-	ctx := context.Background()
+	ctx := t.Context()
 
 	project, _ := newSpokeProject(t, env)
 
@@ -3403,6 +3509,147 @@ func TestLeaveFederationReplicaRouteDetach(t *testing.T) {
 	}
 }
 
+func TestLeaveFederationReplicaRouteAbortReleasesPreparedLeave(t *testing.T) {
+	env := testenv.New(t)
+	project, binding := newSpokeProject(t, env)
+	binding.PushEnabled = true
+	binding, err := env.DB.UpsertFederationBinding(t.Context(), binding)
+	require.NoError(t, err)
+	path := fmt.Sprintf("/api/v1/federation/replicas/%d/actions/leave", project.ID)
+	preparationID := prepareLeaveThroughRoute(t, env, path)
+	require.True(t, daemon.FederationReplicaMappingSuppressed(env.DB, project.Name))
+
+	for _, body := range []map[string]any{
+		{"disposition": "detach", "actor": "wesm", "prepare": true, "abort": true, "preparation_id": preparationID},
+		{"disposition": "detach", "actor": "wesm", "abort": true},
+		{"disposition": "detach", "actor": "wesm", "preparation_id": preparationID},
+	} {
+		resp, raw := envDoRaw(t, env, http.MethodPost, path, body, nil)
+		assertAPIError(t, resp.StatusCode, raw, http.StatusBadRequest, "validation")
+	}
+	require.True(t, daemon.FederationReplicaMappingSuppressed(env.DB, project.Name),
+		"a rejected abort must not release the preparation")
+
+	resp, raw := envDoRaw(t, env, http.MethodPost, path,
+		map[string]any{"disposition": "detach", "actor": "wesm", "abort": true, "preparation_id": preparationID}, nil)
+
+	require.Equal(t, http.StatusOK, resp.StatusCode, "response: %s", raw)
+	assert.False(t, daemon.FederationReplicaMappingSuppressed(env.DB, project.Name))
+	stored, err := env.DB.FederationBindingByProject(t.Context(), project.ID)
+	require.NoError(t, err)
+	assert.Equal(t, binding.Enabled, stored.Enabled, "abort restores the original enabled state")
+	assert.Equal(t, binding.PushEnabled, stored.PushEnabled, "abort restores the original push state")
+	assert.Equal(t, binding.PushCursorEventID, stored.PushCursorEventID, "abort must preserve push progress")
+	_, pushedEvent, err := env.DB.CreateIssue(t.Context(), db.CreateIssueParams{
+		ProjectID: project.ID, Title: "write after failed leave", Author: "wesm",
+	})
+	require.NoError(t, err, "writes must resume after the hub revoke fails and the leave is aborted")
+	page, err := env.DB.ReadFederation(t.Context(), db.FederationReadParams{
+		ProjectID: project.ID, AfterID: binding.PushCursorEventID, Limit: 100, Features: db.SupportedEventFeatures,
+	})
+	require.NoError(t, err)
+	foundPushEvent := false
+	for _, event := range page.Events {
+		if event.UID == pushedEvent.UID {
+			foundPushEvent = true
+			break
+		}
+	}
+	assert.True(t, foundPushEvent, "the restored push stream must expose events written after abort")
+}
+
+func TestLeaveFederationReplicaRouteAbortKeepsFenceUntilFinalPreparation(t *testing.T) {
+	env := testenv.New(t)
+	project, binding := newSpokeProject(t, env)
+	binding.PushEnabled = true
+	binding, err := env.DB.UpsertFederationBinding(t.Context(), binding)
+	require.NoError(t, err)
+	path := fmt.Sprintf("/api/v1/federation/replicas/%d/actions/leave", project.ID)
+	first := prepareLeaveThroughRoute(t, env, path)
+	second := prepareLeaveThroughRoute(t, env, path)
+	require.NotEqual(t, first, second)
+
+	for _, preparationID := range []string{first, second} {
+		resp, raw := envDoRaw(t, env, http.MethodPost, path,
+			map[string]any{"disposition": "detach", "actor": "wesm", "abort": true, "preparation_id": preparationID}, nil)
+		require.Equal(t, http.StatusOK, resp.StatusCode, "response: %s", raw)
+		stored, err := env.DB.FederationBindingByProject(t.Context(), project.ID)
+		require.NoError(t, err)
+		if preparationID == first {
+			assert.False(t, stored.PushEnabled, "the first abort must retain another leave's write fence")
+			assert.True(t, daemon.FederationReplicaMappingSuppressed(env.DB, project.Name))
+		} else {
+			assert.Equal(t, binding.Enabled, stored.Enabled)
+			assert.Equal(t, binding.PushEnabled, stored.PushEnabled, "the final abort restores the original push state")
+			assert.False(t, daemon.FederationReplicaMappingSuppressed(env.DB, project.Name))
+		}
+	}
+}
+
+func TestLeaveFederationReplicaRouteAbortRefusesStartedTeardown(t *testing.T) {
+	env := testenv.New(t)
+	project, _ := newSpokeProject(t, env)
+	path := fmt.Sprintf("/api/v1/federation/replicas/%d/actions/leave", project.ID)
+	preparationID := prepareLeaveThroughRoute(t, env, path)
+	_, err := env.DB.LeaveFederationReplica(t.Context(), project.ID)
+	require.NoError(t, err)
+
+	resp, raw := envDoRaw(t, env, http.MethodPost, path,
+		map[string]any{"disposition": "detach", "actor": "wesm", "abort": true, "preparation_id": preparationID}, nil)
+
+	assertAPIError(t, resp.StatusCode, raw, http.StatusConflict, "federation_leave_started")
+	assert.True(t, daemon.FederationReplicaMappingSuppressed(env.DB, project.Name))
+}
+
+// A client names its preparation before prepare, so after a lost response it
+// can retry prepare with the same ID and one abort releases the leave.
+func TestLeaveFederationReplicaRouteAbortsClientNamedPreparation(t *testing.T) {
+	env := testenv.New(t)
+	project, _ := newSpokeProject(t, env)
+	path := fmt.Sprintf("/api/v1/federation/replicas/%d/actions/leave", project.ID)
+
+	resp, raw := envDoRaw(t, env, http.MethodPost, path, map[string]any{
+		"disposition": "detach", "actor": "wesm", "prepare": true, "preparation_id": strings.Repeat("x", 129),
+	}, nil)
+	assertAPIError(t, resp.StatusCode, raw, http.StatusBadRequest, "validation")
+	require.False(t, daemon.FederationReplicaMappingSuppressed(env.DB, project.Name),
+		"an oversized preparation ID must not prepare a leave")
+
+	for range 2 {
+		resp, raw := envDoRaw(t, env, http.MethodPost, path, map[string]any{
+			"disposition": "detach", "actor": "wesm", "prepare": true, "preparation_id": "client-preparation",
+		}, nil)
+		require.Equal(t, http.StatusOK, resp.StatusCode, "response: %s", raw)
+		var prepared struct {
+			PreparationID string `json:"preparation_id"`
+		}
+		require.NoError(t, json.Unmarshal(raw, &prepared))
+		require.Equal(t, "client-preparation", prepared.PreparationID)
+	}
+	require.True(t, daemon.FederationReplicaMappingSuppressed(env.DB, project.Name))
+
+	resp, raw = envDoRaw(t, env, http.MethodPost, path,
+		map[string]any{"disposition": "detach", "actor": "wesm", "abort": true, "preparation_id": "client-preparation"}, nil)
+
+	require.Equal(t, http.StatusOK, resp.StatusCode, "response: %s", raw)
+	assert.False(t, daemon.FederationReplicaMappingSuppressed(env.DB, project.Name))
+}
+
+// prepareLeaveThroughRoute runs the prepare phase and returns the preparation
+// ID that its abort must echo.
+func prepareLeaveThroughRoute(t *testing.T, env *testenv.Env, path string) string {
+	t.Helper()
+	resp, raw := envDoRaw(t, env, http.MethodPost, path,
+		map[string]any{"disposition": "detach", "actor": "wesm", "prepare": true}, nil)
+	require.Equal(t, http.StatusOK, resp.StatusCode, "response: %s", raw)
+	var prepared struct {
+		PreparationID string `json:"preparation_id"`
+	}
+	require.NoError(t, json.Unmarshal(raw, &prepared))
+	require.NotEmpty(t, prepared.PreparationID, "prepare must identify its preparation")
+	return prepared.PreparationID
+}
+
 func TestLeaveFederationReplicaManagedConflictRemainsRetryable(t *testing.T) {
 	delegate := newReplicaCredentialStore()
 	manual := config.FederationCredential{
@@ -3419,7 +3666,7 @@ func TestLeaveFederationReplicaManagedConflictRemainsRetryable(t *testing.T) {
 	env := testenv.New(t, func(cfg *daemon.ServerConfig) {
 		cfg.FederationCredentials = credentials
 	})
-	ctx := context.Background()
+	ctx := t.Context()
 	project, err := env.DB.CreateProject(ctx, "spoke-project")
 	require.NoError(t, err)
 	_, err = env.DB.UpsertFederationBinding(ctx, db.FederationBinding{
@@ -3482,7 +3729,7 @@ func TestLeaveFederationReplicaWaitsForEnsureCredentialPersistence(t *testing.T)
 		cfg.FederationCredentials = credentials
 		cfg.FederationWake = func() { wakes <- struct{}{} }
 	})
-	ctx := context.Background()
+	ctx := t.Context()
 	params := replicaServiceParams()
 	params.PushEnabled = false
 	ensureDone := make(chan error, 1)
@@ -3521,7 +3768,7 @@ func TestLeaveFederationReplicaWaitsForEnsureCredentialPersistence(t *testing.T)
 	select {
 	case leave = <-leaveDone:
 		returnedBeforePersistence = true
-	case <-time.After(100 * time.Millisecond): //nolint:kennlint // absence window; releaseStore holds credential persistence, so leave must not return
+	case <-time.After(100 * time.Millisecond): //nolint:kennlint // deadlinetest: absence window; releaseStore holds credential persistence, so leave must not return
 	}
 	credentials.releaseStore()
 	require.NoError(t, <-ensureDone)
@@ -3563,7 +3810,7 @@ func TestFederationReplicaPersistsAllowInsecureOnBinding(t *testing.T) {
 	}, &out)
 	require.Equal(t, http.StatusOK, resp.StatusCode)
 
-	binding, err := env.DB.FederationBindingByProject(context.Background(), out.Project.ID)
+	binding, err := env.DB.FederationBindingByProject(t.Context(), out.Project.ID)
 	require.NoError(t, err)
 	assert.True(t, binding.AllowInsecure, "join must persist allow_insecure on the binding")
 }
@@ -3576,7 +3823,7 @@ func TestFederationReplicaPersistsAllowInsecureOnBinding(t *testing.T) {
 func TestFederationStatusAllowInsecureBindingOrCredential(t *testing.T) {
 	t.Run("binding opt-in survives a missing credential", func(t *testing.T) {
 		env := testenv.New(t)
-		ctx := context.Background()
+		ctx := t.Context()
 		project, err := env.DB.CreateProject(ctx, "spoke-project")
 		require.NoError(t, err)
 		_, err = env.DB.UpsertFederationBinding(ctx, db.FederationBinding{
@@ -3603,7 +3850,7 @@ func TestFederationStatusAllowInsecureBindingOrCredential(t *testing.T) {
 
 	t.Run("legacy credential opt-in still surfaces", func(t *testing.T) {
 		env := testenv.New(t)
-		ctx := context.Background()
+		ctx := t.Context()
 		project, err := env.DB.CreateProject(ctx, "spoke-project")
 		require.NoError(t, err)
 		// Pre-persistence binding: allow_insecure lives only in the credential.
@@ -3636,7 +3883,7 @@ func TestFederationStatusAllowInsecureBindingOrCredential(t *testing.T) {
 
 	t.Run("stale credential for a different hub does not leak its opt-in", func(t *testing.T) {
 		env := testenv.New(t)
-		ctx := context.Background()
+		ctx := t.Context()
 		project, err := env.DB.CreateProject(ctx, "spoke-project")
 		require.NoError(t, err)
 		// Binding points at hub B with no transport opt-in...
@@ -3675,7 +3922,7 @@ func TestFederationStatusAllowInsecureBindingOrCredential(t *testing.T) {
 func TestLeaveFederationReplicaRoutePreflight(t *testing.T) {
 	t.Run("archive open-issue refusal mutates nothing", func(t *testing.T) {
 		env := testenv.New(t)
-		ctx := context.Background()
+		ctx := t.Context()
 		project, _ := newSpokeProjectWithOpenIssue(t, env)
 
 		resp, raw := envDoRaw(t, env, http.MethodPost,
@@ -3701,7 +3948,7 @@ func TestLeaveFederationReplicaRoutePreflight(t *testing.T) {
 
 	t.Run("force passes without mutating", func(t *testing.T) {
 		env := testenv.New(t)
-		ctx := context.Background()
+		ctx := t.Context()
 		project, _ := newSpokeProjectWithOpenIssue(t, env)
 
 		resp, raw := envDoRaw(t, env, http.MethodPost,
@@ -3725,7 +3972,7 @@ func TestLeaveFederationReplicaRoutePreflight(t *testing.T) {
 
 	t.Run("already-archived target passes for the resume", func(t *testing.T) {
 		env := testenv.New(t)
-		ctx := context.Background()
+		ctx := t.Context()
 		project, _ := newSpokeProject(t, env)
 		_, _, err := env.DB.RemoveProject(ctx, db.RemoveProjectParams{
 			ProjectID: project.ID, Actor: "tester",
@@ -3750,7 +3997,7 @@ func TestLeaveFederationReplicaRoutePreflight(t *testing.T) {
 // archived via projects remove or a partial archive-leave.
 func TestFederationStatusIncludeArchived(t *testing.T) {
 	env := testenv.New(t)
-	ctx := context.Background()
+	ctx := t.Context()
 	project, _ := newSpokeProject(t, env)
 	_, _, err := env.DB.RemoveProject(ctx, db.RemoveProjectParams{
 		ProjectID: project.ID, Actor: "tester",
@@ -3775,7 +4022,7 @@ func TestFederationStatusIncludeArchived(t *testing.T) {
 // report detached=false, since nothing was detached on this call.
 func TestLeaveFederationReplicaRouteResumeCleansStaleCredential(t *testing.T) {
 	env := testenv.New(t)
-	ctx := context.Background()
+	ctx := t.Context()
 
 	project, err := env.DB.CreateProject(ctx, "spoke-project")
 	require.NoError(t, err)
@@ -3871,7 +4118,7 @@ func TestLeaveFederationReplicaRouteArchiveDoesNotCreateRelayDebt(t *testing.T) 
 // the spoke is not left in a "detached-but-not-archived" partial state.
 func TestLeaveFederationReplicaRouteArchiveOpenIssuesDoesNotDetach(t *testing.T) {
 	env := testenv.New(t)
-	ctx := context.Background()
+	ctx := t.Context()
 
 	project, _ := newSpokeProjectWithOpenIssue(t, env)
 
@@ -3902,7 +4149,7 @@ func TestLeaveFederationReplicaRouteArchiveOpenIssuesDoesNotDetach(t *testing.T)
 // project must rebind it (rejoin), not refuse it as a collision.
 func TestCreateFederationReplicaRejoinsAfterLeave(t *testing.T) {
 	env := testenv.New(t)
-	ctx := context.Background()
+	ctx := t.Context()
 
 	project, binding := newSpokeProject(t, env)
 
@@ -3943,7 +4190,7 @@ func TestCreateFederationReplicaRejoinsAfterLeave(t *testing.T) {
 // names the holder and explains how to rejoin, and must not bind anything.
 func TestCreateFederationReplicaRejoinNameMismatchIsActionable(t *testing.T) {
 	env := testenv.New(t)
-	ctx := context.Background()
+	ctx := t.Context()
 
 	project, binding := newSpokeProject(t, env)
 
@@ -4031,7 +4278,7 @@ func TestLeaveFederationReplicaRouteArchiveAlreadyArchived(t *testing.T) {
 func TestLeaveFederationReplicaRouteArchiveResumeFinishesTeardown(t *testing.T) {
 	t.Run("binding survived the partial failure", func(t *testing.T) {
 		env := testenv.New(t)
-		ctx := context.Background()
+		ctx := t.Context()
 		project, _ := newSpokeProject(t, env)
 		// Archive directly (RemoveProject has no federation guard), leaving the
 		// binding and credential in place — the state after a leave that
@@ -4068,7 +4315,7 @@ func TestLeaveFederationReplicaRouteArchiveResumeFinishesTeardown(t *testing.T) 
 
 	t.Run("only the credential survived the partial failure", func(t *testing.T) {
 		env := testenv.New(t)
-		ctx := context.Background()
+		ctx := t.Context()
 		project, err := env.DB.CreateProject(ctx, "spoke-project")
 		require.NoError(t, err)
 		require.NoError(t, config.WriteFederationCredential(project.UID, config.FederationCredential{
@@ -4132,7 +4379,9 @@ func TestFederationEnrollmentJoinInstructions(t *testing.T) {
 			assert.Equal(t, float64(project.ID), join["hub_project_id"])
 			assert.Equal(t, project.UID, join["hub_project_uid"])
 			assert.Equal(t, "hub-project", join["project_name"])
-			assert.Equal(t, "join-token", join["token"])
+			assert.Equal(t, "join-token", out["token"])
+			assert.Equal(t, out["token"], join["token"])
+			assert.Equal(t, out["project_id"], join["hub_project_id"])
 			assert.Equal(t, "Example User", join["actor"])
 			assert.Equal(t, tc.adopt, join["adopt_existing"])
 			assert.Equal(t, strings.Contains(tc.caps, "push"), join["push_enabled"])
@@ -4189,23 +4438,54 @@ func TestFederationEnrollmentWildcardOmitsJoinInstructions(t *testing.T) {
 	assert.False(t, hasJoin)
 }
 
-// Fail the response metadata read while retaining the real enrollment store.
+// Fail the post-commit spoke-name read while retaining the real enrollment store.
 type enrollmentMetadataFailureStore struct{ db.Storage }
 
-func (s enrollmentMetadataFailureStore) MaxFederationBaselineEventID(context.Context, int64, int64) (int64, error) {
-	return 0, errors.New("metadata unavailable")
+func (s enrollmentMetadataFailureStore) ListFederationSpokeNames(context.Context) (map[string]string, error) {
+	return nil, errors.New("metadata unavailable")
 }
 
-func TestFederationEnrollmentMetadataFailureDoesNotStrandGrant(t *testing.T) {
+func TestFederationEnrollmentSpokeNameFailureReturnsCreatedGrant(t *testing.T) {
 	env := testenv.New(t, func(cfg *daemon.ServerConfig) { cfg.DB = enrollmentMetadataFailureStore{cfg.DB} })
 	project := createFederatedHubProject(t, env, "hub-project")
 	resp, raw := envDoRaw(t, env, http.MethodPost, "/api/v1/federation/enrollments", map[string]any{
 		"spoke_instance_uid": federationTestSpokeUID, "project_id": project.ID, "capabilities": "pull", "actor": "tester",
 	}, nil)
-	assert.Equal(t, http.StatusInternalServerError, resp.StatusCode, "%s", raw)
+	if assert.Equal(t, http.StatusOK, resp.StatusCode, "%s", raw) {
+		var out api.FederationEnrollmentOut
+		require.NoError(t, json.Unmarshal(raw, &out))
+		assert.NotEmpty(t, out.Token, "the response must return the token for the committed enrollment")
+	}
 	grants, err := env.DB.ListFederationEnrollments(t.Context())
 	require.NoError(t, err)
-	assert.Empty(t, grants)
+	assert.Len(t, grants, 1, "the enrollment transaction committed before optional response metadata failed")
+}
+
+func TestFederationEnrollmentRotationSpokeNameFailureReturnsCreatedGrant(t *testing.T) {
+	env := testenv.New(t, testenv.WithAuthToken("rotation-admin-token"), func(cfg *daemon.ServerConfig) {
+		cfg.DB = enrollmentMetadataFailureStore{cfg.DB}
+	})
+	project := createFederatedHubProject(t, env, "hub-project")
+	_, err := env.DB.CreateFederationEnrollment(t.Context(), db.CreateFederationEnrollmentParams{ //nolint:gosec // test-only bearer token
+		Token: "old-enrollment-token", SpokeInstanceUID: federationTestSpokeUID,
+		ProjectID: &project.ID, Capabilities: "pull", Actor: "tester",
+	})
+	require.NoError(t, err)
+	const replacementToken = "replacement-enrollment-token" //nolint:gosec // test-only bearer token
+	resp, raw := envDoRaw(t, env, http.MethodPost, "/api/v1/federation/enrollments/actions/rotate", map[string]any{
+		"spoke_instance_uid": federationTestSpokeUID,
+		"project_id":         project.ID,
+		"capabilities":       "pull",
+		"token":              replacementToken,
+		"actor":              "tester",
+	}, bearer("rotation-admin-token"))
+	require.Equal(t, http.StatusOK, resp.StatusCode, "%s", raw)
+	var out api.FederationEnrollmentOut
+	require.NoError(t, json.Unmarshal(raw, &out))
+	assert.Equal(t, replacementToken, out.Token)
+	active, err := env.DB.AuthorizeFederationToken(t.Context(), out.Token, project.ID, "pull")
+	require.NoError(t, err)
+	assert.Equal(t, out.ID, active.ID)
 }
 
 func TestFederationMetadataRequiresEnabledHub(t *testing.T) {
@@ -4359,4 +4639,36 @@ func TestFederationIngestPublishesCommittedPeerEvents(t *testing.T) {
 	message := receiveMsg(t, sub.Ch, time.Second, "committed peer event")
 	require.Equal(t, peer.ID, message.ProjectID)
 	require.Equal(t, event.UID, message.Event.UID)
+}
+
+func TestFederationEnrollmentRequiredSigningJoinInstructions(t *testing.T) {
+	for _, tc := range []struct {
+		name, supplied, external, want   string
+		required, insecure, wantInsecure bool
+	}{
+		{"required without supplied hub URL", "", "https://daemon.example/federation", "https://daemon.example/federation", true, false, false},
+		{"required with supplied hub URL", "http://127.0.0.1:7777", "https://daemon.example/federation", "https://daemon.example/federation", true, true, false},
+		{"required ignores malformed hub URL", "://bad", "https://daemon.example/federation", "https://daemon.example/federation", true, true, false},
+		{"optional", "http://127.0.0.1:7777", "https://daemon.example/federation", "http://127.0.0.1:7777", false, true, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			verifier, _ := testenv.FederationSigning(t, tc.external, "key-a")
+			env := testenv.New(t, func(cfg *daemon.ServerConfig) {
+				cfg.FederationSigningRequired = tc.required
+				cfg.FederationSigning = verifier
+			})
+			project := createFederatedHubProject(t, env, "hub-project")
+			resp, raw := envDoRaw(t, env, http.MethodPost, "/api/v1/federation/enrollments", map[string]any{
+				"spoke_instance_uid": federationTestSpokeUID, "project_id": project.ID, "capabilities": "pull", "token": "join-token", "actor": "tester", "hub_url": tc.supplied, "allow_insecure": tc.insecure,
+			}, nil)
+			require.Equal(t, http.StatusOK, resp.StatusCode, "%s", raw)
+			var out api.FederationEnrollmentOut
+			require.NoError(t, json.Unmarshal(raw, &out))
+			require.NotNil(t, out.Join)
+			assert.Equal(t, tc.want, out.Join.HubURL)
+			assert.Equal(t, tc.wantInsecure, out.Join.AllowInsecure)
+			assert.Equal(t, tc.required, strings.Contains(out.Join.JoinCommand, "--signing-key-id"))
+			assert.Equal(t, tc.wantInsecure, strings.Contains(out.Join.JoinCommand, "--allow-insecure"))
+		})
+	}
 }

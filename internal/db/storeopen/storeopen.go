@@ -2,8 +2,8 @@
 // and sqlite:// DSNs open SQLite; postgres:// and postgresql:// DSNs open
 // Postgres.
 //
-// Open peeks the on-disk schema, runs JSONL cutover for SQLite DBs whose
-// schema_version predates db.CurrentSchemaVersion(), and hands the path to
+// Open peeks the on-disk schema, applies additive upgrades in place or runs
+// JSONL cutover under the cutover lock for older SQLite DBs, and hands the path to
 // the backend's Open, which bootstraps a fresh DB from its canonical schema.sql
 // inside a transaction. Every Open returns a ready-to-use Storage or a
 // concrete error explaining why it couldn't.
@@ -15,6 +15,7 @@ import (
 	"fmt"
 	"os"
 	"strings"
+	"time"
 
 	"go.kenn.io/kata/internal/config"
 	"go.kenn.io/kata/internal/db"
@@ -36,7 +37,9 @@ const (
 // Config carries backend-specific startup policy. Zero-value backend fields
 // are replaced with that backend's standalone defaults.
 type Config struct {
-	Postgres pgstore.Config
+	// SQLiteBusyTimeout overrides SQLite busy handlers; zero keeps 5s.
+	SQLiteBusyTimeout time.Duration
+	Postgres          pgstore.Config
 }
 
 // InstalledFreshPostgresSchema reports whether store's open created its
@@ -91,6 +94,16 @@ func Open(ctx context.Context, dsn string, opts ...db.OpenOption) (db.Storage, e
 			storageConfig.AllowInsecure,
 		)
 	}
+	if backend == BackendSQLite {
+		storageConfig, err := config.KataSQLiteStorageConfig(ctx)
+		if err != nil {
+			return nil, err
+		}
+		openConfig.SQLiteBusyTimeout, err = storageConfig.BusyTimeoutDuration()
+		if err != nil {
+			return nil, err
+		}
+	}
 	return OpenWithConfig(ctx, dsn, openConfig, opts...)
 }
 
@@ -117,6 +130,9 @@ func OpenWithConfig(ctx context.Context, dsn string, openConfig Config, opts ...
 	path := dsn
 	if hasScheme {
 		path = strings.TrimPrefix(dsn, "sqlite://")
+	}
+	if openConfig.SQLiteBusyTimeout != 0 {
+		opts = append([]db.OpenOption{db.WithSQLiteBusyTimeout(openConfig.SQLiteBusyTimeout)}, opts...)
 	}
 	return openSQLite(ctx, path, cfg, opts)
 }
@@ -181,26 +197,34 @@ func openSQLite(ctx context.Context, path string, cfg db.OpenConfig, opts []db.O
 	if cfg.ReadOnly {
 		return sqlitestore.Open(ctx, path, opts...)
 	}
-	ver, peekErr := sqlitestore.PeekSchemaVersion(ctx, path)
+	var ver int
+	var hasTables bool
+	var peekErr error
+	if err := jsonl.WithCutoverLock(ctx, path, func() error {
+		if err := jsonl.CheckCutoverSource(ctx, path); err != nil {
+			return err
+		}
+		ver, peekErr = sqlitestore.PeekSchemaVersion(ctx, path)
+		if peekErr == nil && ver == 0 {
+			var err error
+			hasTables, err = sqlitestore.HasUserTables(ctx, path)
+			return err
+		}
+		return nil
+	}); err != nil {
+		return nil, err
+	}
 	switch {
 	case peekErr == nil && ver > db.CurrentSchemaVersion():
 		return nil, fmt.Errorf("schema_version %d at %s is newer than binary schema %d; use a newer kata binary",
 			ver, path, db.CurrentSchemaVersion())
 	case peekErr == nil && ver < db.CurrentSchemaVersion():
-		if ver == 0 {
-			hasTables, err := sqlitestore.HasUserTables(ctx, path)
-			if err != nil {
-				return nil, err
-			}
-			if !hasTables {
-				break
-			}
+		if ver == 0 && !hasTables {
+			break
 		}
-		// Pre-current SQLite gets upgraded through JSONL cutover, which
-		// exports the legacy shape and re-imports it into a fresh
-		// baseline-shaped DB. Re-peek afterwards to confirm the cutover
-		// landed; the error from peek surfaces if the on-disk state is
-		// somehow worse than the source was.
+		// AutoCutover applies additive upgrades in place under the cutover
+		// lock; other older schemas use JSONL cutover. Re-peek afterwards
+		// to confirm the upgraded database is readable.
 		if err := jsonl.AutoCutover(ctx, path); err != nil {
 			return nil, err
 		}

@@ -2,7 +2,6 @@ package federation
 
 import (
 	"bytes"
-	"context"
 	"encoding/json"
 	"encoding/json/jsontext"
 	"io"
@@ -10,6 +9,7 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -17,6 +17,7 @@ import (
 	clientpkg "go.kenn.io/kata/internal/client"
 	"go.kenn.io/kata/internal/db"
 	"go.kenn.io/kata/internal/federationsigning"
+	"go.kenn.io/kata/internal/federationsigning/signingpolicy"
 )
 
 func TestFederationClientPollProjectEvents(t *testing.T) {
@@ -24,26 +25,26 @@ func TestFederationClientPollProjectEvents(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		gotAuth = r.Header.Get("Authorization")
 		assert.Equal(t, "/api/v1/projects/42/federation/events", r.URL.Path)
-		assert.Equal(t, "7", r.URL.Query().Get("after_id"))
+		assert.Equal(t, "1251852", r.URL.Query().Get("after_id"))
 		assert.Equal(t, "2", r.URL.Query().Get("limit"))
 		require.NoError(t, json.NewEncoder(w).Encode(api.PollEventsBody{
 			Events: []api.EventEnvelope{
-				{EventID: 8, EventUID: "01HZNQ7VFPK1XGD8R5MABCD4EX", Type: "issue.snapshot"},
+				{EventID: 1251853, EventUID: "01HZNQ7VFPK1XGD8R5MABCD4EX", Type: "issue.snapshot"},
 			},
-			NextAfterID: 8,
+			NextAfterID: 1251853,
 		}))
 	}))
 	t.Cleanup(srv.Close)
 
-	client, err := NewClient(context.Background(), srv.URL, "hub-token", clientpkg.Opts{})
+	client, err := NewClient(t.Context(), srv.URL, "hub-token", clientpkg.Opts{})
 	require.NoError(t, err)
-	body, err := client.PollProjectEvents(context.Background(), 42, 7, 2)
+	body, err := client.PollProjectEvents(t.Context(), 42, 1251852, 2)
 	require.NoError(t, err)
 
 	assert.Equal(t, "Bearer hub-token", gotAuth)
 	require.Len(t, body.Events, 1)
-	assert.Equal(t, int64(8), body.Events[0].EventID)
-	assert.Equal(t, int64(8), body.NextAfterID)
+	assert.Equal(t, int64(1251853), body.Events[0].EventID)
+	assert.Equal(t, int64(1251853), body.NextAfterID)
 }
 
 func TestFederationClientSignsRelayBatchAbovePreviousBodyLimit(t *testing.T) {
@@ -64,25 +65,34 @@ func TestFederationClientSignsRelayBatchAbovePreviousBodyLimit(t *testing.T) {
 	previousTransport := http.DefaultTransport
 	http.DefaultTransport = hub.Client().Transport
 	t.Cleanup(func() { http.DefaultTransport = previousTransport })
-	source := federationsigning.Source{
+	source := signingpolicy.Source{
 		KeyID: "relay-batch-key", KeyEnv: "TEST_RELAY_BATCH_SIGNING_KEY", HubURL: hub.URL,
 	}
-	client, err := NewClient(context.Background(), hub.URL, "relay-enrollment-token", clientpkg.Opts{
+	client, err := NewClient(t.Context(), hub.URL, "relay-enrollment-token", clientpkg.Opts{
 		FederationSigning: &source,
 	})
 	require.NoError(t, err)
-	_, err = client.AcceptRelayDeliveries(context.Background(), 42, db.RelayBatch{
-		Stream: db.RelayStreamEvent,
-		Envelopes: []db.RelayEnvelope{{
-			Version: 1, BindingUID: "01HZNQ7VFPK1XGD8R5MABCD4EA",
-			ProjectUID: "01HZNQ7VFPK1XGD8R5MABCD4EB", AuthorityUID: "01HZNQ7VFPK1XGD8R5MABCD4EC",
-			SenderInstanceUID: "01HZNQ7VFPK1XGD8R5MABCD4ED", ReceiverInstanceUID: "01HZNQ7VFPK1XGD8R5MABCD4EE",
-			Epoch: 1, Sequence: 1, Stream: db.RelayStreamEvent,
-			Path:      []string{"01HZNQ7VFPK1XGD8R5MABCD4ED"},
-			SourceUID: "01HZNQ7VFPK1XGD8R5MABCD4EF", SourceHash: strings.Repeat("b", 64),
-			Body: bytes.Repeat([]byte("x"), 50<<20), Digest: strings.Repeat("c", 64),
-		}},
+	// The feature preflight reads an authentic retained source event. Its
+	// payload is base64-encoded once in the source and again in the envelope.
+	issueUID := "01HZNQ7VFPK1XGD8R5MABCD4EG"
+	payload, err := json.Marshal(map[string]any{"uid": issueUID, "short_id": "abcd", "title": "large fixture", "body": strings.Repeat("x", 37<<20), "status": "open", "metadata": map[string]any{}})
+	require.NoError(t, err)
+	event := db.RemoteEvent{EventUID: "01HZNQ7VFPK1XGD8R5MABCD4EF", OriginInstanceUID: "01HZNQ7VFPK1XGD8R5MABCD4ED", ProjectUID: "01HZNQ7VFPK1XGD8R5MABCD4EB", ProjectName: "shared-project", IssueUID: &issueUID, Type: "issue.created", Actor: "member", HLCPhysicalMS: 1000, CreatedAt: time.Unix(1, 0).UTC(), Payload: payload}
+	event.ContentHash, err = db.RemoteEventContentHash(event)
+	require.NoError(t, err)
+	body, err := db.EncodeRelaySourceEvent(event)
+	require.NoError(t, err)
+	require.LessOrEqual(t, len(body), db.MaxRelayEnvelopeBytes)
+	envelope, err := db.SealRelayEnvelope(db.RelayEnvelope{
+		Version: 1, BindingUID: "01HZNQ7VFPK1XGD8R5MABCD4EA",
+		ProjectUID: event.ProjectUID, AuthorityUID: "01HZNQ7VFPK1XGD8R5MABCD4EC",
+		SenderInstanceUID: event.OriginInstanceUID, ReceiverInstanceUID: "01HZNQ7VFPK1XGD8R5MABCD4EE",
+		Epoch: 1, Sequence: 1, Stream: db.RelayStreamEvent,
+		Path: []string{event.OriginInstanceUID}, SourceUID: event.EventUID,
+		SourceHash: event.ContentHash, Body: body,
 	})
+	require.NoError(t, err)
+	_, err = client.AcceptRelayDeliveries(t.Context(), 42, db.RelayBatch{Stream: db.RelayStreamEvent, Envelopes: []db.RelayEnvelope{envelope}})
 	require.NoError(t, err)
 	require.Greater(t, receivedBodyBytes, int64(64<<20), "base64 JSON metadata pushes this valid raw envelope over the previous request cap")
 	require.LessOrEqual(t, receivedBodyBytes, int64(federationsigning.MaxBodyBytes))
@@ -120,9 +130,9 @@ func TestFederationClientIngestProjectEvents(t *testing.T) {
 		Payload:           jsontext.Value(`{"title":"pushed"}`),
 	}}
 
-	client, err := NewClient(context.Background(), srv.URL, "hub-token", clientpkg.Opts{})
+	client, err := NewClient(t.Context(), srv.URL, "hub-token", clientpkg.Opts{})
 	require.NoError(t, err)
-	got, err := client.IngestProjectEventsWithOptions(context.Background(), 42, events, IngestProjectEventsOptions{
+	got, err := client.IngestProjectEventsWithOptions(t.Context(), 42, events, IngestProjectEventsOptions{
 		AdoptionBaseline:           api.FederationAdoptionBaselineOpen,
 		AdoptionBaselineEndEventID: 8,
 	})
@@ -150,9 +160,9 @@ func TestFederationClientIngestProjectEventsError(t *testing.T) {
 	}))
 	t.Cleanup(srv.Close)
 
-	client, err := NewClient(context.Background(), srv.URL, "hub-token", clientpkg.Opts{})
+	client, err := NewClient(t.Context(), srv.URL, "hub-token", clientpkg.Opts{})
 	require.NoError(t, err)
-	_, err = client.IngestProjectEvents(context.Background(), 42, []api.FederationIngestEventEnvelope{{
+	_, err = client.IngestProjectEvents(t.Context(), 42, []api.FederationIngestEventEnvelope{{
 		EventID: 1, Type: "issue.created",
 	}})
 
@@ -173,9 +183,9 @@ func TestFederationClientProjectFederation(t *testing.T) {
 	}))
 	t.Cleanup(srv.Close)
 
-	client, err := NewClient(context.Background(), srv.URL, "", clientpkg.Opts{})
+	client, err := NewClient(t.Context(), srv.URL, "", clientpkg.Opts{})
 	require.NoError(t, err)
-	body, err := client.ProjectFederation(context.Background(), 42)
+	body, err := client.ProjectFederation(t.Context(), 42)
 	require.NoError(t, err)
 
 	assert.Equal(t, int64(42), body.ProjectID)
@@ -196,10 +206,10 @@ func TestFederationClientPreservesConfiguredPathPrefix(t *testing.T) {
 	t.Cleanup(srv.Close)
 
 	client, err := NewClient(
-		context.Background(), srv.URL+"/proxy//segment/../mount", "hub-token", clientpkg.Opts{},
+		t.Context(), srv.URL+"/proxy//segment/../mount", "hub-token", clientpkg.Opts{},
 	)
 	require.NoError(t, err)
-	_, err = client.ProjectFederation(context.Background(), 42)
+	_, err = client.ProjectFederation(t.Context(), 42)
 	require.NoError(t, err)
 
 	assert.Equal(
@@ -215,9 +225,9 @@ func TestFederationClientPostJSONRejectsNonJSONResponse(t *testing.T) {
 	}))
 	t.Cleanup(srv.Close)
 
-	client, err := NewClient(context.Background(), srv.URL, "hub-token", clientpkg.Opts{})
+	client, err := NewClient(t.Context(), srv.URL, "hub-token", clientpkg.Opts{})
 	require.NoError(t, err)
-	_, err = client.IngestProjectEvents(context.Background(), 42, nil)
+	_, err = client.IngestProjectEvents(t.Context(), 42, nil)
 
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "decode hub")
@@ -245,9 +255,9 @@ func TestFederationClientIngestDeclaresCommentReplyWireVersion(t *testing.T) {
 			}))
 			t.Cleanup(srv.Close)
 			issueUID := "01HZNQ7VFPK1XGD8R5MABCD4EY"
-			client, err := NewClient(context.Background(), srv.URL, "hub-token", clientpkg.Opts{})
+			client, err := NewClient(t.Context(), srv.URL, "hub-token", clientpkg.Opts{})
 			require.NoError(t, err)
-			_, err = client.IngestProjectEvents(context.Background(), 42, []api.FederationIngestEventEnvelope{{
+			_, err = client.IngestProjectEvents(t.Context(), 42, []api.FederationIngestEventEnvelope{{
 				EventID: 8, EventUID: "01HZNQ7VFPK1XGD8R5MABCD4EX", IssueUID: &issueUID,
 				Type: tc.eventType, Actor: "spoke", Payload: jsontext.Value(tc.payload),
 			}})

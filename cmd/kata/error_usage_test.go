@@ -1,7 +1,6 @@
 package main
 
 import (
-	"context"
 	"encoding/json"
 	"testing"
 
@@ -23,6 +22,7 @@ func TestErrorUsageCloseReasons(t *testing.T) {
 		{"multiple sugar", []string{"--done", "--wontfix"}, kindUsage, ExitUsage, "multiple reason sugar flags"},
 		{"canonical and sugar", []string{"--reason", "done", "--done"}, kindUsage, ExitUsage, "corresponding sugar flag"},
 		{"duplicate evidence", []string{"--done", "--commit", "abc1234", "--evidence", "commit:abc1234"}, kindUsage, ExitUsage, "duplicate evidence item"},
+		{"duplicate repeated sugar evidence", []string{"--done", "--pr", "https://example.com/pull/1", "--pr", "https://example.com/pull/1"}, kindUsage, ExitUsage, "duplicate evidence item"},
 		{"duplicate reviewed path", []string{"--done", "--reviewed", "a", "--reviewed", "a"}, kindUsage, ExitUsage, "duplicate path"},
 		{"malformed evidence", []string{"--done", "--evidence", "broken"}, kindValidation, ExitValidation, "expected <type>:<value>"},
 		{"unknown evidence type", []string{"--done", "--evidence", "other:value"}, kindValidation, ExitValidation, "unknown type"},
@@ -30,7 +30,7 @@ func TestErrorUsageCloseReasons(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			args := append([]string{"close", "abc4", "--json"}, tc.flags...)
-			stdout, stderr, err := executeRootCapture(t, context.Background(), args...)
+			stdout, stderr, err := executeRootCapture(t, t.Context(), args...)
 			require.Error(t, err)
 			assert.Equal(t, tc.exit, exitCodeForErr(err, runEEntered))
 			assert.Empty(t, stdout)
@@ -62,7 +62,7 @@ func TestErrorUsageUnknownFlags(t *testing.T) {
 		{"json", []string{"edit", "abc4", "--label", "x", "--json"}, "kata edit"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			stdout, stderr, err := executeRootCapture(t, context.Background(), tc.args...)
+			stdout, stderr, err := executeRootCapture(t, t.Context(), tc.args...)
 			require.Error(t, err)
 			assert.Equal(t, ExitUsage, exitCodeForErr(err, runEEntered))
 			assert.Empty(t, stdout)
@@ -84,7 +84,7 @@ func TestErrorUsageUnknownFlags(t *testing.T) {
 }
 
 func TestErrorUsageNegativePositionKeepsAdvice(t *testing.T) {
-	_, stderr, err := executeRootCapture(t, context.Background(), "show", "-1", "--agent")
+	_, stderr, err := executeRootCapture(t, t.Context(), "show", "-1", "--agent")
 	require.Error(t, err)
 	assert.Equal(t, ExitUsage, exitCodeForErr(err, runEEntered))
 	assert.Contains(t, err.Error(), "negative numbers in positional args")

@@ -4,11 +4,34 @@ package federationcoord
 
 import (
 	"context"
+	"errors"
 	"strconv"
 	"sync"
 )
 
 var projectGates sync.Map
+var heldRequests sync.Map
+
+type heldSet struct {
+	mu       sync.Mutex
+	requests map[chan struct{}]context.CancelFunc
+}
+
+// BeginHeld registers a request while its caller holds the sync gate.
+func BeginHeld(key string, cancel context.CancelFunc) func() {
+	value, _ := heldRequests.LoadOrStore(key, &heldSet{requests: make(map[chan struct{}]context.CancelFunc)})
+	held := value.(*heldSet)
+	done := make(chan struct{})
+	held.mu.Lock()
+	held.requests[done] = cancel
+	held.mu.Unlock()
+	return func() {
+		held.mu.Lock()
+		delete(held.requests, done)
+		close(done)
+		held.mu.Unlock()
+	}
+}
 
 // Key identifies one project in one durable daemon instance.
 func Key(instanceUID string, projectID int64) string {
@@ -39,6 +62,33 @@ func BeginSync(
 	return coordinatedRelease(backendRelease, gate.RUnlock), nil
 }
 
+// ErrBusy asks an interactive caller to retry after an endpoint change finishes.
+var ErrBusy = errors.New("federation endpoint is busy; retry shortly")
+
+// TryBeginSync admits shared transport without waiting behind a local rebind.
+func TryBeginSync(ctx context.Context, key string, backend any, projectID int64) (func(), error) {
+	gate := gateFor(key)
+	if !gate.TryRLock() {
+		return nil, ErrBusy
+	}
+	backendRelease := func() {}
+	if locker, ok := backend.(interface {
+		TryAcquireFederationProjectSharedLock(context.Context, int64) (func(), bool, error)
+	}); ok {
+		release, acquired, err := locker.TryAcquireFederationProjectSharedLock(ctx, projectID)
+		if err != nil {
+			gate.RUnlock()
+			return nil, err
+		}
+		if !acquired {
+			gate.RUnlock()
+			return nil, ErrBusy
+		}
+		backendRelease = release
+	}
+	return coordinatedRelease(backendRelease, gate.RUnlock), nil
+}
+
 // BeginRebind drains existing transport operations and prevents new ones from
 // starting until the returned function is called.
 func BeginRebind(
@@ -49,6 +99,24 @@ func BeginRebind(
 ) (func(), error) {
 	gate := gateFor(key)
 	gate.Lock()
+	if value, ok := heldRequests.Load(key); ok {
+		held := value.(*heldSet)
+		held.mu.Lock()
+		pending := make([]chan struct{}, 0, len(held.requests))
+		for done, cancel := range held.requests {
+			cancel()
+			pending = append(pending, done)
+		}
+		held.mu.Unlock()
+		for _, done := range pending {
+			select {
+			case <-done:
+			case <-ctx.Done():
+				gate.Unlock()
+				return nil, ctx.Err()
+			}
+		}
+	}
 	backendRelease := func() {}
 	if locker, ok := backend.(interface {
 		AcquireFederationProjectExclusiveLock(context.Context, int64) (func(), error)

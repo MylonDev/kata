@@ -9,6 +9,26 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+func TestScheduleDateCarriesItsTimezone(t *testing.T) {
+	raw := `{"scheduled_on":"2026-01-15T09:00[Europe/Paris]","deadline_on":"2026-01-15[Asia/Tokyo]","timezone":"America/New_York"}`
+	_, zone, instant, present, err := ScheduleFieldInstant(raw, "scheduled_on", "UTC")
+	require.NoError(t, err)
+	require.True(t, present)
+	assert.Equal(t, "Europe/Paris", zone)
+	assert.Equal(t, time.Date(2026, 1, 15, 8, 0, 0, 0, time.UTC), instant)
+
+	_, zone, instant, present, err = ScheduleFieldInstant(raw, "deadline_on", "UTC")
+	require.NoError(t, err)
+	require.True(t, present)
+	assert.Equal(t, "Asia/Tokyo", zone)
+	assert.Equal(t, time.Date(2026, 1, 14, 15, 0, 0, 0, time.UTC), instant)
+
+	_, present, due, err := ScheduleFieldDue(raw, "deadline_on", time.Date(2026, 1, 14, 18, 0, 0, 0, time.UTC), "UTC")
+	require.NoError(t, err)
+	require.True(t, present)
+	assert.True(t, due)
+}
+
 func TestScheduledOnDueDateUsesIssueTimezone(t *testing.T) {
 	now := time.Date(2026, 9, 1, 0, 30, 0, 0, time.UTC)
 
@@ -253,4 +273,86 @@ func TestScheduleFieldDueRejectsUnknownField(t *testing.T) {
 	_, _, _, err := ScheduleFieldDue(`{}`, "reminder_on", time.Now(), "UTC")
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "planning field")
+}
+
+func TestCalendarDateReadsTheNamedField(t *testing.T) {
+	raw := `{"scheduled_on":"2026-09-01","deadline_on":"2026-09-02"}`
+	date, present, err := CalendarDate(raw, "deadline_on", nil, "")
+	require.NoError(t, err)
+	assert.True(t, present)
+	assert.Equal(t, "2026-09-02", date)
+}
+
+func TestCalendarDateIgnoresAnUnreadableSiblingField(t *testing.T) {
+	raw := `{"scheduled_on":42,"deadline_on":"2026-11-02"}`
+	date, present, err := CalendarDate(raw, "deadline_on", nil, "")
+	require.NoError(t, err)
+	assert.True(t, present)
+	assert.Equal(t, "2026-11-02", date)
+
+	_, _, err = CalendarDate(raw, "scheduled_on", nil, "")
+	require.Error(t, err)
+}
+
+func TestScheduleDueCutoffCoversEveryZone(t *testing.T) {
+	t.Run("36-hour boundary", func(t *testing.T) {
+		now := time.Date(2026, 9, 16, 0, 0, 0, 0, time.UTC)
+		cutoff := ScheduleDueCutoff(now)
+		for _, value := range []string{"2026-09-17", "2026-09-17T00:00", "2026-09-17T00:00:00"} {
+			raw, err := json.Marshal(map[string]string{"scheduled_on": value, "timezone": "Etc/GMT+12"})
+			require.NoError(t, err)
+			_, _, at, present, err := ScheduleFieldInstant(string(raw), "scheduled_on", "UTC")
+			require.NoError(t, err)
+			require.True(t, present)
+			require.Equal(t, now.Add(36*time.Hour), at)
+			assert.Greater(t, value, cutoff, "issues dated exactly 36 hours out must be excluded")
+		}
+	})
+	for _, now := range []time.Time{
+		time.Date(2026, 9, 16, 12, 0, 0, 0, time.UTC),
+		time.Date(2026, 3, 8, 10, 0, 0, 0, time.UTC),
+	} {
+		cutoff := ScheduleDueCutoff(now)
+		assert.Greater(t, "2099-01-01", cutoff, "distant future dates must be excluded")
+		for _, offset := range []time.Duration{-25 * time.Hour, -time.Second, 0, time.Second, 25 * time.Hour} {
+			value := now.Add(offset).UTC().Format(time.RFC3339)
+			for _, field := range []string{"scheduled_on", "deadline_on"} {
+				raw, err := json.Marshal(map[string]string{field: value})
+				require.NoError(t, err)
+				_, present, due, err := ScheduleFieldDue(string(raw), field, now, "UTC")
+				require.NoError(t, err)
+				require.True(t, present)
+				if due {
+					assert.LessOrEqual(t, value, cutoff, "%s at %s", value, now)
+				}
+			}
+		}
+		for _, zone := range []string{"UTC", "Pacific/Kiritimati", "Etc/GMT-14", "America/Los_Angeles"} {
+			t.Run(zone, func(t *testing.T) {
+				location, err := time.LoadLocation(zone)
+				require.NoError(t, err)
+				values := []string{"2026-03-08T02:30"}
+				for _, offset := range []time.Duration{-25 * time.Hour, -time.Second, 0, time.Second, 25 * time.Hour} {
+					instant := now.Add(offset).In(location)
+					values = append(values,
+						instant.Format(time.DateOnly),
+						instant.Format("2006-01-02T15:04"),
+						instant.Format("2006-01-02T15:04:05"),
+					)
+				}
+				for _, value := range values {
+					for _, field := range []string{"scheduled_on", "deadline_on"} {
+						raw, err := json.Marshal(map[string]string{field: value, "timezone": zone})
+						require.NoError(t, err)
+						_, present, due, err := ScheduleFieldDue(string(raw), field, now, "UTC")
+						require.NoError(t, err)
+						require.True(t, present)
+						if due {
+							assert.LessOrEqual(t, value, cutoff, "%s in %s at %s", value, zone, now)
+						}
+					}
+				}
+			})
+		}
+	}
 }

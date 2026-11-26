@@ -16,8 +16,10 @@ import (
 	"golang.org/x/mod/semver"
 	"golang.org/x/sync/errgroup"
 
+	"go.kenn.io/kata/internal/authorname"
 	"go.kenn.io/kata/internal/commentref"
 	"go.kenn.io/kata/internal/metadata"
+	"go.kenn.io/kata/internal/searchhint"
 	"go.kenn.io/kata/internal/shortid"
 	"go.kenn.io/kata/internal/teammate"
 	"go.kenn.io/kata/pkg/client/generated"
@@ -122,7 +124,7 @@ func (h toolHandlers) search(ctx context.Context, _ *sdkmcp.CallToolRequest, inp
 				},
 			})
 			searches[index] = projectSearch{response: response, err: searchErr}
-			if searchErr != nil {
+			if searchErr != nil && !searchUnavailable(searchErr, input.Mode) {
 				return fmt.Errorf("search project %q: %w", projects[index].Name, searchErr)
 			}
 			return nil
@@ -138,9 +140,17 @@ func (h toolHandlers) search(ctx context.Context, _ *sdkmcp.CallToolRequest, inp
 	ranked := make([]rankedHit, 0)
 	truncated := false
 	degraded := false
+	failed := 0
 	degradedReasons := make([]string, 0)
 	effectiveMode := ""
 	for index, search := range searches {
+		if search.err != nil {
+			failed++
+			degraded = true
+			envelope, _ := errors.AsType[generated.ErrorEnvelope](search.err)
+			degradedReasons = append(degradedReasons, projects[index].Name+": "+envelope.ErrorData.Message)
+			continue
+		}
 		response := search.response
 		switch {
 		case effectiveMode == "":
@@ -169,6 +179,9 @@ func (h toolHandlers) search(ctx context.Context, _ *sdkmcp.CallToolRequest, inp
 			degradedReasons = append(degradedReasons, projects[index].Name+": "+*response.DegradedReason)
 		}
 	}
+	if failed == len(searches) && failed > 0 {
+		return nil, SearchOutput{}, fmt.Errorf("search project %q: %w", projects[0].Name, searches[0].err)
+	}
 	// Scores from independent per-project searches are request-local
 	// (hybrid uses reciprocal-rank values and auto can fall back per
 	// project), so fuse by each project's own ranking instead of
@@ -190,8 +203,13 @@ func (h toolHandlers) search(ctx context.Context, _ *sdkmcp.CallToolRequest, inp
 		results = results[:limit]
 		truncated = true
 	}
+	var hints []searchhint.Hint
+	if len(searches) > 0 {
+		hints = searchhint.EmptyLexical(query, effectiveMode, len(results), input.Cursor == "")
+	}
 	project, outputProjects := outputProjectScope(projects)
 	return successResult(), SearchOutput{
+		Hints:          hints,
 		Project:        project,
 		Projects:       outputProjects,
 		Query:          query,
@@ -208,6 +226,20 @@ func (h toolHandlers) search(ctx context.Context, _ *sdkmcp.CallToolRequest, inp
 			return nil
 		}(),
 	}, nil
+}
+
+func searchUnavailable(err error, mode string) bool {
+	envelope, ok := errors.AsType[generated.ErrorEnvelope](err)
+	if !ok {
+		return false
+	}
+	if isHTTPStatus(err, http.StatusServiceUnavailable) && envelope.Status == http.StatusServiceUnavailable {
+		switch envelope.ErrorData.Code {
+		case "unavailable", "hub_search_failed", "hub_unreachable":
+			return true
+		}
+	}
+	return (mode == "semantic" || mode == "hybrid") && isHTTPStatus(err, http.StatusBadRequest) && envelope.Status == http.StatusBadRequest && envelope.ErrorData.Code == "validation" && envelope.ErrorData.Message == fmt.Sprintf("mode %q is unavailable: embeddings are not configured", mode)
 }
 
 func (h toolHandlers) ready(ctx context.Context, _ *sdkmcp.CallToolRequest, input ReadyInput) (*sdkmcp.CallToolResult, IssueListOutput, error) {
@@ -351,6 +383,10 @@ func (h toolHandlers) show(ctx context.Context, _ *sdkmcp.CallToolRequest, input
 	if err != nil {
 		return nil, ShowOutput{}, err
 	}
+	project, err = h.currentIssueProject(ctx, project, issueFromShow(response.Issue))
+	if err != nil {
+		return nil, ShowOutput{}, err
+	}
 	allowedProjects := map[string]bool{}
 	if h.options.Scope.Mode() != ScopeAll {
 		projects, err := h.options.Scope.Projects(ctx, h.options.Client, false)
@@ -433,7 +469,7 @@ func (h toolHandlers) show(ctx context.Context, _ *sdkmcp.CallToolRequest, input
 			IssueSummary: summary,
 			Labels:       labels,
 			Body:         response.Issue.Body,
-			Author:       response.Issue.Author,
+			Author:       authorname.Display(response.Issue.Author),
 			Metadata:     metadata,
 			Links:        links,
 			Comments:     commentSummaries,
@@ -497,7 +533,7 @@ func (h toolHandlers) create(ctx context.Context, _ *sdkmcp.CallToolRequest, inp
 	if err != nil {
 		return nil, MutationOutput{}, err
 	}
-	return successResult(), h.mutation(project, response.Issue, response.Changed, response.Reused, &response.Event), nil
+	return h.mutationResult(ctx, project, response.Issue, response.Changed, response.Reused, &response.Event)
 }
 
 func (h toolHandlers) edit(ctx context.Context, _ *sdkmcp.CallToolRequest, input EditInput) (*sdkmcp.CallToolResult, EditOutput, error) {
@@ -598,6 +634,10 @@ func (h toolHandlers) edit(ctx context.Context, _ *sdkmcp.CallToolRequest, input
 			events = append(events, *event)
 		}
 	}
+	project, err = h.currentIssueProject(ctx, project, issue)
+	if err != nil {
+		return nil, EditOutput{}, err
+	}
 	return successResult(), EditOutput{
 		Project: project,
 		Issue:   h.summaryFromIssue(project, issue),
@@ -655,6 +695,10 @@ func (h toolHandlers) comment(ctx context.Context, _ *sdkmcp.CallToolRequest, in
 	if err != nil {
 		return nil, CommentOutput{}, err
 	}
+	project, err = h.currentIssueProject(ctx, project, response.Issue)
+	if err != nil {
+		return nil, CommentOutput{}, err
+	}
 	return successResult(), CommentOutput{
 		Project: project,
 		Issue:   h.summaryFromIssue(project, response.Issue),
@@ -686,9 +730,12 @@ func (h toolHandlers) claim(ctx context.Context, _ *sdkmcp.CallToolRequest, inpu
 	if err != nil {
 		return nil, MutationOutput{}, err
 	}
-	output := h.mutation(project, response.Issue, response.Changed, nil, response.Event)
+	result, output, err := h.mutationResult(ctx, project, response.Issue, response.Changed, nil, response.Event)
+	if err != nil {
+		return nil, MutationOutput{}, err
+	}
 	output.PreviousOwner = response.PreviousOwner
-	return successResult(), output, nil
+	return result, output, nil
 }
 
 func (h toolHandlers) setLabel(ctx context.Context, _ *sdkmcp.CallToolRequest, input SetLabelInput) (*sdkmcp.CallToolResult, MutationOutput, error) {
@@ -708,7 +755,7 @@ func (h toolHandlers) setLabel(ctx context.Context, _ *sdkmcp.CallToolRequest, i
 		if err != nil {
 			return nil, MutationOutput{}, err
 		}
-		return successResult(), h.mutation(project, response.Issue, response.Changed, nil, &response.Event), nil
+		return h.mutationResult(ctx, project, response.Issue, response.Changed, nil, &response.Event)
 	}
 	response, err := h.options.Client.RemoveLabel(ctx, &generated.RemoveLabelRequestOptions{
 		PathParams: &generated.RemoveLabelPath{ProjectID: project.ID, Ref: ref, Label: label},
@@ -717,7 +764,7 @@ func (h toolHandlers) setLabel(ctx context.Context, _ *sdkmcp.CallToolRequest, i
 	if err != nil {
 		return nil, MutationOutput{}, err
 	}
-	return successResult(), h.mutation(project, response.Issue, response.Changed, response.Reused, &response.Event), nil
+	return h.mutationResult(ctx, project, response.Issue, response.Changed, response.Reused, &response.Event)
 }
 
 func (h toolHandlers) setDeadline(ctx context.Context, _ *sdkmcp.CallToolRequest, input SetDeadlineInput) (*sdkmcp.CallToolResult, MutationOutput, error) {
@@ -789,7 +836,7 @@ func (h toolHandlers) patchMetadata(ctx context.Context, project ProjectIdentity
 	if err != nil {
 		return nil, MutationOutput{}, err
 	}
-	return successResult(), h.mutation(project, response.Issue, response.Changed, nil, response.Event), nil
+	return h.mutationResult(ctx, project, response.Issue, response.Changed, nil, response.Event)
 }
 
 func (h toolHandlers) close(ctx context.Context, _ *sdkmcp.CallToolRequest, input CloseInput) (*sdkmcp.CallToolResult, MutationOutput, error) {
@@ -852,7 +899,7 @@ func (h toolHandlers) close(ctx context.Context, _ *sdkmcp.CallToolRequest, inpu
 	if err != nil {
 		return nil, MutationOutput{}, err
 	}
-	return successResult(), h.mutation(project, response.Issue, response.Changed, response.Reused, event), nil
+	return h.mutationResult(ctx, project, response.Issue, response.Changed, response.Reused, event)
 }
 
 // closeMutationProject keeps replayed close receipts inside the immutable MCP
@@ -919,7 +966,7 @@ func (h toolHandlers) reopen(ctx context.Context, _ *sdkmcp.CallToolRequest, inp
 	if err != nil {
 		return nil, MutationOutput{}, err
 	}
-	return successResult(), h.mutation(project, response.Issue, response.Changed, response.Reused, &response.Event), nil
+	return h.mutationResult(ctx, project, response.Issue, response.Changed, response.Reused, &response.Event)
 }
 
 func (h toolHandlers) createLinks(ctx context.Context, project ProjectIdentity, input CreateInput) ([]generated.CreateInitialLinkBody, error) {
@@ -1197,8 +1244,8 @@ func (h toolHandlers) relationshipRef(ctx context.Context, source ProjectIdentit
 	if shown.Issue.ProjectUID != nil {
 		projectUID = *shown.Issue.ProjectUID
 	}
-	if targetProject.UID != "" && projectUID != targetProject.UID {
-		return relationshipTarget{}, fmt.Errorf("relationship reference %q resolved outside the MCP startup scope", ref)
+	if _, err := h.currentIssueProject(ctx, targetProject, issueFromShow(shown.Issue)); err != nil {
+		return relationshipTarget{}, err
 	}
 	if shown.Issue.UID == "" || projectUID == "" {
 		return relationshipTarget{}, fmt.Errorf("relationship reference %q did not resolve to immutable identity", ref)
@@ -1226,9 +1273,9 @@ func projectIDSet(projects []ProjectIdentity) map[int64]struct{} {
 
 func (h toolHandlers) summaryFromIssue(project ProjectIdentity, issue generated.Issue) IssueSummary {
 	return IssueSummary{
-		Author:              issue.Author,
-		AccountableActor:    issue.AccountableActor,
-		SourceActor:         issue.SourceActor,
+		Author:              authorname.Display(issue.Author),
+		AccountableActor:    displayActor(issue.AccountableActor),
+		SourceActor:         displayActor(issue.SourceActor),
 		AuthorityUID:        issue.AuthorityUID,
 		Teammate:            issue.Teammate,
 		Verification:        (*string)(issue.Verification),
@@ -1253,10 +1300,16 @@ func (h toolHandlers) summaryFromIssueOut(project ProjectIdentity, issue generat
 	if qualified == "" {
 		qualified = project.Name + "#" + issue.ShortID
 	}
+	projectUID := project.UID
+	if issue.ProjectUID != nil {
+		projectUID = *issue.ProjectUID
+	}
 	return IssueSummary{
-		Author:              issue.Author,
-		AccountableActor:    issue.AccountableActor,
-		SourceActor:         issue.SourceActor,
+		oversized:           issue.Oversized != nil && *issue.Oversized,
+		projectUID:          projectUID,
+		Author:              authorname.Display(issue.Author),
+		AccountableActor:    displayActor(issue.AccountableActor),
+		SourceActor:         displayActor(issue.SourceActor),
 		AuthorityUID:        issue.AuthorityUID,
 		Teammate:            issue.Teammate,
 		Verification:        (*string)(issue.Verification),
@@ -1275,16 +1328,24 @@ func (h toolHandlers) summaryFromIssueOut(project ProjectIdentity, issue generat
 		UpdatedAt:           formatTime(issue.UpdatedAt),
 		ScheduledOn:         metadataString(issue.Metadata, "scheduled_on"),
 		Timezone:            metadataString(issue.Metadata, "timezone"),
+		ScheduledOnDate:     issue.ScheduledOnDate,
+		DeadlineOnDate:      issue.DeadlineOnDate,
 		updatedAt:           issue.UpdatedAt,
 		metadata:            issue.Metadata,
 	}
 }
 
 func summaryFromGlobalIssue(issue generated.ListGlobalIssueOut) IssueSummary {
+	projectUID := ""
+	if issue.ProjectUID != nil {
+		projectUID = *issue.ProjectUID
+	}
 	return IssueSummary{
-		Author:           issue.Author,
-		AccountableActor: issue.AccountableActor,
-		SourceActor:      issue.SourceActor,
+		oversized:        issue.Oversized != nil && *issue.Oversized,
+		projectUID:       projectUID,
+		Author:           authorname.Display(issue.Author),
+		AccountableActor: displayActor(issue.AccountableActor),
+		SourceActor:      displayActor(issue.SourceActor),
 		AuthorityUID:     issue.AuthorityUID,
 		Teammate:         issue.Teammate,
 		Verification:     (*string)(issue.Verification),
@@ -1295,15 +1356,16 @@ func summaryFromGlobalIssue(issue generated.ListGlobalIssueOut) IssueSummary {
 		Labels: new(nonNilStrings(issue.Labels)), Blocked: issue.Blocked,
 		Revision: issue.Revision, UpdatedAt: formatTime(issue.UpdatedAt),
 		ScheduledOn: metadataString(issue.Metadata, "scheduled_on"), Timezone: metadataString(issue.Metadata, "timezone"),
+		ScheduledOnDate: issue.ScheduledOnDate, DeadlineOnDate: issue.DeadlineOnDate,
 		updatedAt: issue.UpdatedAt, metadata: issue.Metadata,
 	}
 }
 
 func summaryFromReadyGlobalIssue(issue generated.ReadyGlobalIssueOut) IssueSummary {
 	return IssueSummary{
-		Author:           issue.Author,
-		AccountableActor: issue.AccountableActor,
-		SourceActor:      issue.SourceActor,
+		Author:           authorname.Display(issue.Author),
+		AccountableActor: displayActor(issue.AccountableActor),
+		SourceActor:      displayActor(issue.SourceActor),
 		AuthorityUID:     issue.AuthorityUID,
 		Teammate:         issue.Teammate,
 		Verification:     (*string)(issue.Verification),
@@ -1314,6 +1376,7 @@ func summaryFromReadyGlobalIssue(issue generated.ReadyGlobalIssueOut) IssueSumma
 		Labels: new(nonNilStrings(issue.Labels)), Blocked: issue.Blocked,
 		Revision: issue.Revision, UpdatedAt: formatTime(issue.UpdatedAt),
 		ScheduledOn: metadataString(issue.Metadata, "scheduled_on"), Timezone: metadataString(issue.Metadata, "timezone"),
+		ScheduledOnDate: issue.ScheduledOnDate, DeadlineOnDate: issue.DeadlineOnDate,
 		updatedAt: issue.UpdatedAt,
 	}
 }
@@ -1340,7 +1403,16 @@ func eventSummary(event *generated.Event) *EventSummary {
 	if event == nil || event.UID == "" {
 		return nil
 	}
-	return &EventSummary{UID: event.UID, Type: event.Type, Actor: event.Actor}
+	return &EventSummary{UID: event.UID, Type: event.Type, Actor: authorname.Display(event.Actor)}
+}
+
+// displayActor formats an optional actor label without changing the record it
+// came from.
+func displayActor(actor *string) *string {
+	if actor == nil {
+		return nil
+	}
+	return new(authorname.Display(*actor))
 }
 
 func commentSummary(comment generated.Comment) CommentSummary {
@@ -1349,13 +1421,14 @@ func commentSummary(comment generated.Comment) CommentSummary {
 		handle = *comment.Teammate
 	}
 	return CommentSummary{
-		AccountableActor: comment.AccountableActor,
-		SourceActor:      comment.SourceActor,
+		AccountableActor: displayActor(comment.AccountableActor),
+		SourceActor:      displayActor(comment.SourceActor),
 		AuthorityUID:     comment.AuthorityUID,
 		Verification:     (*string)(comment.Verification),
 		Teammate:         handle,
 		UID:              comment.UID,
-		Author:           comment.Author,
+		Author:           authorname.Display(comment.Author),
+		AuthorFilter:     comment.Author,
 		Body:             comment.Body,
 		CreatedAt:        formatTime(comment.CreatedAt),
 	}
@@ -1518,7 +1591,7 @@ func linkPeerSummary(peer *generated.LinkPeer) *LinkPeerSummary {
 func (h toolHandlers) convertEvidence(ctx context.Context, project ProjectIdentity, input Evidence) (generated.Evidence, error) {
 	typeName := strings.TrimSpace(input.Type)
 	allowed := map[string]bool{
-		"commit": true, "pr": true, "test": true, "reviewed-paths": true,
+		"attachment": true, "commit": true, "pr": true, "test": true, "reviewed-paths": true,
 		"external": true, "no-change-audit": true, "duplicate-of": true, "superseded-by": true,
 	}
 	if !allowed[typeName] {
@@ -1526,6 +1599,9 @@ func (h toolHandlers) convertEvidence(ctx context.Context, project ProjectIdenti
 	}
 	paths := compactStrings(input.Paths)
 	result := generated.Evidence{Type: typeName, Paths: paths}
+	if strings.TrimSpace(input.AttachmentID) != "" {
+		result.AttachmentID = new(input.AttachmentID)
+	}
 	result.Sha = optionalString(input.SHA)
 	result.URL = optionalString(input.URL)
 	result.Command = optionalString(input.Command)
@@ -1539,6 +1615,11 @@ func (h toolHandlers) convertEvidence(ctx context.Context, project ProjectIdenti
 		result.IssueRef = &target.IssueUID
 	}
 	switch typeName {
+	case "attachment":
+		if result.AttachmentID == nil {
+			return generated.Evidence{}, errors.New("attachment evidence requires attachment_id")
+		}
+
 	case "commit":
 		if result.Sha == nil {
 			return generated.Evidence{}, errors.New("commit evidence requires sha")
@@ -1674,14 +1755,15 @@ func (h toolHandlers) requireCommentLinksAPI(ctx context.Context) error {
 
 func commentReadSummary(c generated.CommentOut) CommentSummary {
 	out := CommentSummary{
-		AccountableActor:   c.AccountableActor,
-		SourceActor:        c.SourceActor,
+		AccountableActor:   displayActor(c.AccountableActor),
+		SourceActor:        displayActor(c.SourceActor),
 		AuthorityUID:       c.AuthorityUID,
 		Verification:       (*string)(c.Verification),
 		BacklinksTruncated: commentValue(c.BacklinksTruncated),
 		UID:                c.UID,
 		Handle:             commentValue(c.Handle),
-		Author:             c.Author,
+		Author:             authorname.Display(c.Author),
+		AuthorFilter:       c.Author,
 		Teammate:           commentValue(c.Teammate),
 		Body:               c.Body,
 		CreatedAt:          formatTime(c.CreatedAt),
@@ -1702,7 +1784,7 @@ func commentReadSummary(c generated.CommentOut) CommentSummary {
 	return out
 }
 func commentLinkSummary(r generated.CommentLink) commentref.Link {
-	return commentref.Link{Body: commentValue(r.Body), CreatedAt: commentValue(r.CreatedAt), EditedAt: r.EditedAt, UID: commentValue(r.UID), Handle: commentValue(r.Handle), Kind: r.Kind, Author: commentValue(r.Author), Teammate: commentValue(r.Teammate), IssueUID: commentValue(r.IssueUID), IssueShortID: commentValue(r.IssueShortID), ProjectUID: commentValue(r.ProjectUID), ProjectID: commentValue(r.ProjectID), Status: commentValue(r.Status), TargetEdited: commentValue(r.TargetEdited)}
+	return commentref.Link{Body: commentValue(r.Body), CreatedAt: commentValue(r.CreatedAt), EditedAt: r.EditedAt, UID: commentValue(r.UID), Handle: commentValue(r.Handle), Kind: r.Kind, Author: authorname.Display(commentValue(r.Author)), Teammate: commentValue(r.Teammate), IssueUID: commentValue(r.IssueUID), IssueShortID: commentValue(r.IssueShortID), ProjectUID: commentValue(r.ProjectUID), ProjectID: commentValue(r.ProjectID), Status: commentValue(r.Status), TargetEdited: commentValue(r.TargetEdited)}
 }
 func commentValue[T any](v *T) T {
 	if v != nil {

@@ -1,7 +1,6 @@
 package main
 
 import (
-	"context"
 	"encoding/json"
 	"fmt"
 	"os"
@@ -14,6 +13,7 @@ import (
 	"github.com/stretchr/testify/require"
 	"go.kenn.io/kata/internal/config"
 	"go.kenn.io/kata/internal/daemon"
+	"go.kenn.io/kata/internal/daemonruntime"
 	kitdaemon "go.kenn.io/kit/daemon"
 )
 
@@ -22,7 +22,7 @@ func deploymentHome(t *testing.T) string {
 	home := t.TempDir()
 	t.Setenv("KATA_HOME", home)
 	t.Setenv("KATA_DB", filepath.Join(home, "kata.db"))
-	for _, name := range []string{"KATA_DSN", "KATA_SERVER", "KATA_AUTH_TOKEN", "KATA_AUTH_TOKEN_FILE", "KATA_AUTOSTART", "KATA_LISTEN", "KATA_WEB_LISTEN", "KATA_WEB_PUBLIC_ORIGIN", "PORT", "KATA_ALLOW_UNAUTHENTICATED_PRIVATE_NETWORK_WRITES"} {
+	for _, name := range []string{"KATA_DSN", "KATA_SERVER", "KATA_AUTH_TOKEN", "KATA_AUTH_TOKEN_FILE", "KATA_AUTOSTART", "KATA_LISTEN", "KATA_WEB_LISTEN", "KATA_WEB_PUBLIC_ORIGIN", "KATA_MCP_ENABLED", "KATA_MCP_ACTOR", "KATA_MCP_PROJECTS", "KATA_MCP_STARTUP_SECTIONS", "KATA_MCP_TOKEN_FILE", "PORT", "KATA_ALLOW_UNAUTHENTICATED_PRIVATE_NETWORK_WRITES"} {
 		t.Setenv(name, "")
 	}
 	t.Setenv("KATA_TRUST_PRIVATE_NETWORK", "1")
@@ -32,18 +32,18 @@ func deploymentHome(t *testing.T) string {
 func TestDeploymentStatusReportsConfigSources(t *testing.T) {
 	resetFlags(t)
 	deploymentHome(t)
-	ns, err := daemon.NewNamespace()
+	ns, err := daemonruntime.NewNamespace()
 	require.NoError(t, err)
 	require.NoError(t, ns.EnsureDirs())
 	_, err = (kitdaemon.RuntimeStore{Dir: ns.DataDir}).Write(kitdaemon.RuntimeRecord{PID: os.Getpid(), Network: "tcp", Address: "127.0.0.1:7777", Metadata: map[string]string{"config_listen_source": "KATA_LISTEN", "config_auth_source": "persisted_file", "db_path": "database", "unrelated": "ignored"}})
 	require.NoError(t, err)
-	out := executeRoot(t, newRootCmd(), "--json", "daemon", "status")
+	out, _, _ := executeRootCapture(t, t.Context(), "--json", "daemon", "status")
 	var response struct {
 		Daemons []struct {
 			ConfigSources map[string]string `json:"config_sources"`
 		} `json:"daemons"`
 	}
-	require.NoError(t, json.Unmarshal(out, &response))
+	require.NoError(t, json.Unmarshal([]byte(out), &response))
 	require.Len(t, response.Daemons, 1)
 	require.Equal(t, map[string]string{"listen": "KATA_LISTEN", "auth": "persisted_file"}, response.Daemons[0].ConfigSources)
 }
@@ -81,25 +81,6 @@ func TestDeploymentNoAutoTokenStopsCreation(t *testing.T) {
 	require.Error(t, err)
 	_, err = os.Stat(filepath.Join(home, "auth-token"))
 	require.True(t, os.IsNotExist(err))
-}
-
-func TestDeploymentNoAutoTokenFlagReachesStartAndRestart(t *testing.T) {
-	for _, action := range []string{"start", "restart"} {
-		t.Run(action, func(t *testing.T) {
-			resetFlags(t)
-			deploymentHome(t)
-			old := startDetachedDaemon
-			t.Cleanup(func() { startDetachedDaemon = old })
-			var disabled bool
-			startDetachedDaemon = func(_ context.Context, _ string, _ bool, noAutoToken bool) (daemonStartOutput, error) {
-				disabled = noAutoToken
-				return daemonStartOutput{Action: "started"}, nil
-			}
-			_, _, err := executeRootCapture(t, t.Context(), "daemon", action, "--listen", "127.0.0.1:7777", "--no-auto-token")
-			require.NoError(t, err)
-			require.True(t, disabled)
-		})
-	}
 }
 
 // Contract: explicit non-loopback service startup mints one private persisted

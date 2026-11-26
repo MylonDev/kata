@@ -146,7 +146,7 @@ func TestCreateCanceledClassificationAtCommandBoundary(t *testing.T) {
 	}))
 	t.Cleanup(server.Close)
 
-	ctx, cancel := context.WithCancel(contextWithBaseURL(context.Background(), server.URL))
+	ctx, cancel := context.WithCancel(contextWithBaseURL(t.Context(), server.URL))
 	t.Cleanup(cancel)
 	go func() {
 		<-createHit
@@ -168,7 +168,7 @@ func TestCreateTimeoutClassificationAtCommandBoundary(t *testing.T) {
 	transport := http.DefaultTransport.(*http.Transport).Clone()
 	// Start the timeout after sending, so slow command setup cannot turn
 	// this unknown-outcome scenario into a pre-transmission failure.
-	transport.ResponseHeaderTimeout = 100 * time.Millisecond
+	transport.ResponseHeaderTimeout = 100 * time.Millisecond //nolint:kennlint // deadlinetest: the handler withholds headers so the command must classify a transmitted request timeout
 	http.DefaultTransport = transport
 	t.Cleanup(func() {
 		http.DefaultTransport = previousTransport
@@ -237,7 +237,7 @@ func TestCreateResponseBodyCutClassificationAtCommandBoundary(t *testing.T) {
 	}))
 	t.Cleanup(server.Close)
 
-	ctx := contextWithBaseURL(context.Background(), server.URL)
+	ctx := contextWithBaseURL(t.Context(), server.URL)
 	_, _, err := executeRootCapture(t, ctx, "--workspace", t.TempDir(),
 		"create", "example issue")
 	cliErr := requireCLIError(t, err, ExitDaemonUnavail)
@@ -419,12 +419,27 @@ func TestCreate_ConflictReportsExistingIssues(t *testing.T) {
 					"fix login crash", "--body", "login crashes on startup", "--force-new")
 				refs = append(refs, "example-project#"+strings.TrimSpace(second))
 			}
-			for _, mode := range []string{"agent", "json"} {
+			for _, mode := range []string{"agent", "json", "human"} {
 				t.Run(mode, func(t *testing.T) {
-					stdout, stderr, err := executeRootCapture(t, ctx, append(args, "--"+mode)...)
+					stdout, stderr, err := executeRootCapture(t, ctx, append(args, "--format", mode)...)
 					cli := requireCLIError(t, err, ExitConflict)
 					assert.Equal(t, code, cli.Code)
 					assert.Empty(t, stdout)
+					if mode == "human" {
+						line, _, _ := strings.Cut(stderr, "\n")
+						assert.True(t, strings.HasPrefix(line, "kata: "), line)
+						if code == "idempotency_mismatch" {
+							assert.NotContains(t, line, "(")
+							assert.NotContains(t, stderr, refs[0])
+							return
+						}
+						assert.Contains(t, line, " (")
+						assert.True(t, strings.HasSuffix(line, ")"), line)
+						for _, ref := range refs {
+							assert.Contains(t, line, ref)
+						}
+						return
+					}
 					if mode == "agent" {
 						assert.True(t, strings.HasPrefix(stderr, "ERR create conflict: "), stderr)
 						lines := strings.Split(strings.TrimSuffix(stderr, "\n"), "\n")
@@ -520,7 +535,7 @@ func TestResolveProjectID_PropagatesParseError(t *testing.T) {
 	}))
 	t.Cleanup(srv.Close)
 
-	_, err := resolveProjectID(context.Background(), srv.URL, dir)
+	_, err := resolveProjectID(t.Context(), srv.URL, dir)
 	require.Error(t, err)
 	assert.Zero(t, called.Load(), "client must reject parse errors before reaching the daemon")
 }
@@ -542,7 +557,7 @@ func TestResolveProjectID_FallsBackOnMissingConfig(t *testing.T) {
 	}))
 	t.Cleanup(srv.Close)
 
-	id, err := resolveProjectID(context.Background(), srv.URL, dir)
+	id, err := resolveProjectID(t.Context(), srv.URL, dir)
 	require.NoError(t, err)
 	assert.EqualValues(t, 42, id)
 	assert.Equal(t, dir, got["start_path"])
@@ -571,7 +586,7 @@ func TestResolveProjectID_SendsNameAndAliasForWorkspaceConfig(t *testing.T) {
 	}))
 	t.Cleanup(srv.Close)
 
-	id, err := resolveProjectID(context.Background(), srv.URL, dir)
+	id, err := resolveProjectID(t.Context(), srv.URL, dir)
 	require.NoError(t, err)
 	assert.EqualValues(t, 42, id)
 	assert.Equal(t, "project-name", got["name"], "name from .kata.toml must be sent")
@@ -601,7 +616,7 @@ func TestResolveProjectID_SendsAliasOnlyForGitWorkspaceWithoutKataToml(t *testin
 	}))
 	t.Cleanup(srv.Close)
 
-	_, err := resolveProjectID(context.Background(), srv.URL, dir)
+	_, err := resolveProjectID(t.Context(), srv.URL, dir)
 	require.NoError(t, err)
 	alias, ok := got["alias"].(map[string]any)
 	require.True(t, ok, "git workspace must yield an alias even without .kata.toml")
@@ -632,7 +647,7 @@ func TestResolveProjectID_ExplicitProjectFlagSendsNameOnly(t *testing.T) {
 	}))
 	t.Cleanup(srv.Close)
 
-	_, err := resolveProjectID(context.Background(), srv.URL, dir)
+	_, err := resolveProjectID(t.Context(), srv.URL, dir)
 	require.NoError(t, err)
 	assert.Equal(t, "explicit", got["name"])
 	_, hasAlias := got["alias"]
@@ -704,11 +719,106 @@ func TestResolveProjectID_RewritesStaleKataToml(t *testing.T) {
 	}))
 	t.Cleanup(srv.Close)
 
-	_, err := resolveProjectID(context.Background(), srv.URL, dir)
+	_, err := resolveProjectID(t.Context(), srv.URL, dir)
 	require.NoError(t, err)
 
 	cfg, _, err := config.FindProjectConfig(dir)
 	require.NoError(t, err)
 	assert.Equal(t, "canonical-name", cfg.Project.Name,
 		"stale .kata.toml must be rewritten to the daemon's canonical project name")
+}
+
+// GH #640: capture the wire body so absent priority is distinct from zero.
+func TestCreateDefaultPriorityRequest(t *testing.T) {
+	cases := []struct {
+		name, config string
+		args         []string
+		want         *int64
+	}{
+		{name: "missing config"},
+		{name: "default zero", config: "[create]\ndefault_priority = 0", want: new(int64(0))},
+		{name: "default three", config: "[create]\ndefault_priority = 3", want: new(int64(3))},
+		{name: "explicit zero", config: "[create]\ndefault_priority = 3", args: []string{"--priority", "0"}, want: new(int64(0))},
+		{name: "explicit none", config: "[create]\ndefault_priority = 3", args: []string{"--priority", "none"}},
+		{name: "none without default", args: []string{"--priority", "none"}},
+		{name: "none ignores invalid default", config: "[create]\ndefault_priority = 'invalid'", args: []string{"--priority", "none"}},
+		{name: "ignore invalid default", config: "[create]\ndefault_priority = 'invalid'", args: []string{"--priority", "2"}, want: new(int64(2))},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			home := setupKataEnv(t)
+			if tc.config != "" {
+				require.NoError(t, os.WriteFile(filepath.Join(home, "config.toml"), []byte(tc.config), 0o600))
+			}
+			var body map[string]json.RawMessage
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Type", "application/json")
+				switch r.URL.Path {
+				case "/api/v1/projects/resolve":
+					_, _ = io.WriteString(w, `{"project":{"id":7,"name":"example-project"}}`)
+				case "/api/v1/projects/7/issues":
+					if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+						t.Error(err)
+					}
+					_, _ = io.WriteString(w, `{"issue":{"short_id":"abc4","title":"example issue","status":"open"}}`)
+				default:
+					http.NotFound(w, r)
+				}
+			}))
+			t.Cleanup(server.Close)
+			ctx := contextWithBaseURL(t.Context(), server.URL)
+			args := append([]string{"--workspace", t.TempDir(), "--json", "create", "example issue"}, tc.args...)
+			_, _, err := executeRootCapture(t, ctx, args...)
+			require.NoError(t, err)
+			require.NotNil(t, body, "create must send a request")
+			raw, present := body["priority"]
+			if tc.want == nil {
+				assert.False(t, present, "unset priority must be omitted")
+				return
+			}
+			require.True(t, present)
+			var got *int64
+			require.NoError(t, json.Unmarshal(raw, &got))
+			require.NotNil(t, got, "priority must have a value")
+			assert.Equal(t, *tc.want, *got)
+		})
+	}
+}
+
+func TestCreateDefaultPriorityValidationBeforeNetwork(t *testing.T) {
+	for _, tc := range []struct {
+		name, config, wantErr string
+		directory             bool
+	}{
+		{name: "invalid default", config: "[create]\ndefault_priority = 5", wantErr: "create.default_priority"},
+		{name: "config is directory", directory: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			home := setupKataEnv(t)
+			path := filepath.Join(home, "config.toml")
+			if tc.directory {
+				require.NoError(t, os.Mkdir(path, 0o700))
+			} else {
+				require.NoError(t, os.WriteFile(path, []byte(tc.config), 0o600))
+			}
+			var requests atomic.Int64
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				requests.Add(1)
+				http.Error(w, "unexpected request", http.StatusInternalServerError)
+			}))
+			t.Cleanup(server.Close)
+			args := []string{"--workspace", t.TempDir(), "create", "example issue"}
+			_, _, err := executeRootCapture(t, contextWithBaseURL(t.Context(), server.URL), args...)
+			if tc.directory {
+				assert.Equal(t, ExitInternal, exitCodeForErr(err, true))
+				var pathErr *os.PathError
+				require.ErrorAs(t, err, &pathErr)
+				assert.Equal(t, path, pathErr.Path)
+			} else {
+				cliErr := requireCLIError(t, err, ExitValidation)
+				assert.Contains(t, cliErr.Message, tc.wantErr)
+			}
+			assert.Zero(t, requests.Load())
+		})
+	}
 }

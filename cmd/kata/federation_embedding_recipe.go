@@ -16,11 +16,22 @@ func federationEmbeddingRecipeCmd() *cobra.Command {
 		Example: "  kata federation embedding-recipe",
 		Args:    cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
-			cfg, err := config.ReadDaemonConfig()
+			cfg, err := config.ReadSearchConfig()
 			if err != nil {
 				return err
 			}
-			encoder, _, err := preflightEmbeddingStartup(cfg.Search.Embeddings, "")
+			effective := cfg.Embeddings
+			if !effective.Enabled() {
+				dsn, err := config.KataDSN(cmd.Context())
+				if err != nil {
+					return err
+				}
+				effective, err = applySharedEmbeddingChoice(cmd.Context(), effective, dsn)
+				if err != nil {
+					return err
+				}
+			}
+			encoder, _, err := preflightEmbeddingStartup(effective, "")
 			if err != nil {
 				return err
 			}

@@ -1,4 +1,4 @@
-FROM golang:1.27.0-bookworm AS build
+FROM golang:1.27.4-bookworm AS build
 
 WORKDIR /src
 
@@ -9,9 +9,11 @@ COPY go.mod go.sum ./
 RUN go mod download
 
 COPY . .
-RUN CGO_ENABLED=0 go build -buildvcs=false -trimpath -tags kit_posthog_disabled -o /out/kata ./cmd/kata
+RUN CGO_ENABLED=0 go build -buildvcs=false -trimpath -o /out/kata ./cmd/kata
 
 FROM debian:bookworm-slim
+
+ENV GOTRACEBACK=all
 
 RUN apt-get update \
  && apt-get install -y --no-install-recommends bash ca-certificates curl jq \

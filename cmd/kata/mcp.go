@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"path/filepath"
 	"strings"
+	"sync"
 	"time"
 
 	sdkmcp "github.com/modelcontextprotocol/go-sdk/mcp"
@@ -18,6 +19,7 @@ import (
 	"go.kenn.io/kata/internal/daemon"
 	mcpserver "go.kenn.io/kata/internal/mcp"
 	"go.kenn.io/kata/internal/storageadmin"
+	"go.kenn.io/kata/internal/telemetry"
 	"go.kenn.io/kata/internal/version"
 	kataclient "go.kenn.io/kata/pkg/client"
 	"go.kenn.io/kata/pkg/client/generated"
@@ -103,8 +105,12 @@ func newMCPServeCmd() *cobra.Command {
 			if err != nil {
 				return err
 			}
+			requiredAPI := apiVersionMCPServer
+			if !allProjects {
+				requiredAPI = apiVersionMCPProjectScope
+			}
 			health, err := requireDaemonAPIVersionHealth(
-				ctx, httpClient, baseURL, apiVersionMCPServer, "kata mcp serve",
+				ctx, httpClient, baseURL, requiredAPI, "kata mcp serve",
 			)
 			if err != nil {
 				return err
@@ -112,18 +118,7 @@ func newMCPServeCmd() *cobra.Command {
 			stopKeepalive := startMCPIdleKeepalive(ctx, httpClient, baseURL, health)
 			defer stopKeepalive()
 			actor, _ := resolveActor(ctx, flags.As, nil)
-			apiClient, err := kataclient.NewWithHTTPClient(baseURL, httpClient)
-			if err != nil {
-				return err
-			}
-			// Sync passes, bounded waits, and SSE streams use their own
-			// request contexts and may legitimately outlive the ordinary
-			// request budget or delay response headers until completion.
-			longRunningHTTPClient, err := longRunningClientForResolved(ctx, resolved)
-			if err != nil {
-				return err
-			}
-			longRunningAPIClient, err := kataclient.NewWithHTTPClient(baseURL, longRunningHTTPClient)
+			apiClient, longRunningAPIClient, err := newMCPAPIClients(ctx, resolved, httpClient)
 			if err != nil {
 				return err
 			}
@@ -152,21 +147,30 @@ func newMCPServeCmd() *cobra.Command {
 			if err != nil {
 				return fmt.Errorf("resolve MCP project scope: %w", err)
 			}
-			observe, stopReporting := startMCPAgentUseReporter(ctx, apiClient)
+			observe, stopReporting := startMCPAgentUseReporter(ctx, apiClient, resolved, false)
 			defer stopReporting()
-			server, err := mcpserver.New(mcpserver.Options{
-				Client:            apiClient,
-				ObserveToolCall:   observe,
-				LongRunningClient: longRunningAPIClient,
-				Scope:             scope,
-				ProjectID:         projectID,
-				ProjectName:       projectName,
-				Actor:             actor,
-				Teammate:          handle,
-				Version:           version.Version,
-				StorageAdmin:      storage,
-				EnableTokenAdmin:  enableTokenAdmin,
-			})
+			// Events forwards to the daemon, which owns every subscription, and is
+			// served only on stdio and the 2026-07-28 HTTP path. The legacy-session
+			// server never registers or advertises it.
+			admission := mcpserver.NewToolAdmission()
+			newServer := func(events bool) (*sdkmcp.Server, error) {
+				return mcpserver.New(mcpserver.Options{
+					Events:            events,
+					Admission:         admission,
+					Client:            apiClient,
+					ObserveToolCall:   observe,
+					LongRunningClient: longRunningAPIClient,
+					Scope:             scope,
+					ProjectID:         projectID,
+					ProjectName:       projectName,
+					Actor:             actor,
+					Teammate:          handle,
+					Version:           version.Version,
+					StorageAdmin:      storage,
+					EnableTokenAdmin:  enableTokenAdmin,
+				})
+			}
+			server, err := newServer(true)
 			if err != nil {
 				return err
 			}
@@ -179,7 +183,11 @@ func newMCPServeCmd() *cobra.Command {
 				if resolved.Network == "unix" {
 					backendURL = "unix://" + resolved.UnixSocket
 				}
-				return serveMCPHTTP(ctx, command.ErrOrStderr(), httpAddress, httpToken, server, filepath.Join(home, "mcp"), backendURL)
+				legacyServer, err := newServer(false)
+				if err != nil {
+					return err
+				}
+				return serveMCPHTTP(ctx, command.ErrOrStderr(), httpAddress, httpToken, legacyServer, server, filepath.Join(home, "mcp"), backendURL)
 			}
 			transport := mcpserver.NewStdioTransport(
 				asReadCloser(command.InOrStdin()),
@@ -208,35 +216,90 @@ func newMCPServeCmd() *cobra.Command {
 	return command
 }
 
-func startMCPAgentUseReporter(ctx context.Context, client *kataclient.Client) (func(), context.CancelFunc) {
+func newMCPAPIClients(ctx context.Context, resolved client.ResolvedDaemon, httpClient *http.Client) (*kataclient.Client, *kataclient.Client, error) {
+	apiClient, err := kataclient.NewWithHTTPClient(resolved.BaseURL, httpClient)
+	if err != nil {
+		return nil, nil, err
+	}
+	// Sync passes, bounded waits, and SSE streams use their own request contexts.
+	longRunningHTTPClient, err := longRunningClientForResolved(ctx, resolved)
+	if err != nil {
+		return nil, nil, err
+	}
+	longRunningAPIClient, err := kataclient.NewWithHTTPClient(resolved.BaseURL, longRunningHTTPClient)
+	return apiClient, longRunningAPIClient, err
+}
+
+// drainOnStop lets modern request cleanup finish queued observations within one second.
+func startMCPAgentUseReporter(ctx context.Context, apiClient *kataclient.Client, target client.ResolvedDaemon, drainOnStop bool) (func(), context.CancelFunc) {
+	if !telemetry.Eligible() {
+		return nil, func() {}
+	}
 	reportCtx, cancel := context.WithCancel(ctx)
 	queue := make(chan struct{}, 128)
+	var queueMu sync.Mutex
+	queueStopped := false
+	marker := client.TelemetryDayMarkerPath(target, "agent-full-")
+	var gate client.TelemetryGate
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
+		fullDay := ""
 		for {
 			select {
 			case <-reportCtx.Done():
 				return
-			case <-queue:
-				if reportCtx.Err() != nil {
+			case _, ok := <-queue:
+				if !ok || reportCtx.Err() != nil {
 					return
 				}
+				day := cliUseNow().UTC().Format(time.DateOnly)
+				if fullDay == day {
+					continue
+				}
 				callCtx, stop := context.WithTimeout(reportCtx, time.Second)
-				_, _ = client.CaptureTelemetryEventWithResponse(callCtx, &generated.CaptureTelemetryEventRequestOptions{
-					Body: &generated.CaptureTelemetryEventBody{Event: "agent_active"},
+				stopped, err := gate.Report(callCtx, client.TelemetryTargetKey(target), marker, day, true, func(ctx context.Context) (*generated.CaptureTelemetryEventResponse, error) {
+					return apiClient.CaptureTelemetryEvent(ctx, &generated.CaptureTelemetryEventRequestOptions{
+						Body: &generated.CaptureTelemetryEventBody{Event: "agent_active"},
+					})
 				})
 				stop()
+				if err == nil && stopped {
+					fullDay = day
+				}
 			}
 		}
 	}()
 	observe := func() {
+		queueMu.Lock()
+		defer queueMu.Unlock()
+		if queueStopped {
+			return
+		}
 		select {
 		case queue <- struct{}{}:
 		default:
 		}
 	}
-	return observe, func() { cancel(); <-done }
+	return observe, func() {
+		queueMu.Lock()
+		if !queueStopped {
+			queueStopped = true
+			if drainOnStop {
+				close(queue)
+			} else {
+				cancel()
+			}
+		}
+		queueMu.Unlock()
+		if drainOnStop {
+			// One deadline bounds the entire queue, including an in-flight report.
+			timer := time.AfterFunc(time.Second, cancel)
+			defer timer.Stop()
+		}
+		<-done
+		cancel()
+	}
 }
 
 func startMCPIdleKeepalive(

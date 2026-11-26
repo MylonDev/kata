@@ -6,10 +6,14 @@ import (
 	"encoding/json/v2"
 	"errors"
 	"fmt"
+	"maps"
 	"net/http"
 	"os"
 	"regexp"
+	"slices"
+	"strconv"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"go.kenn.io/kata/internal/activity"
@@ -18,6 +22,8 @@ import (
 	"go.kenn.io/kata/internal/config"
 	"go.kenn.io/kata/internal/db"
 	"go.kenn.io/kata/internal/federationcoord"
+	"go.kenn.io/kata/internal/federationsigning"
+	"go.kenn.io/kata/internal/httpurl"
 )
 
 const federationPollLimit = 1000
@@ -72,14 +78,15 @@ func SyncFederationOnce(
 	store db.Storage,
 	binding db.FederationBinding,
 	creds config.FederationCredential,
+	credentialStores ...config.FederationCredentialStore,
 ) error {
-	return SyncFederationOnceWithPulledEvents(ctx, store, binding, creds, clientOptsWithDefault(clientpkg.Opts{}), nil)
+	return SyncFederationOnceWithPulledEvents(ctx, store, binding, creds, clientOptsWithDefault(clientpkg.Opts{}), nil, credentialStores...)
 }
 
 // SyncFederationOnceWithPulledEvents is SyncFederationOnce with a post-commit
-// callback for freshly inserted hub-origin events. The daemon uses this to
-// fan pulled events out to SSE subscribers and hooks without making this
-// package depend on daemon internals.
+// callback for freshly inserted hub-origin events and local materialization
+// reset controls. The daemon publishes resets without hooks and fans ordinary
+// pulled events out to SSE subscribers and hooks.
 func SyncFederationOnceWithPulledEvents(
 	ctx context.Context,
 	store db.Storage,
@@ -87,6 +94,52 @@ func SyncFederationOnceWithPulledEvents(
 	creds config.FederationCredential,
 	opts clientpkg.Opts,
 	onPulledEvents func(projectID int64, events []db.Event),
+	credentialStores ...config.FederationCredentialStore,
+) error {
+	return syncFederationOnceWithPulledEvents(ctx, store, binding, creds, opts, true, onPulledEvents, credentialStores...)
+}
+
+// SyncFederationPullOnlyOnce performs one synchronous pull without changing
+// the binding's configured push capability. Reset safety still checks and
+// retains local work that the hub has not acknowledged.
+func SyncFederationPullOnlyOnce(
+	ctx context.Context,
+	store db.Storage,
+	binding db.FederationBinding,
+	creds config.FederationCredential,
+	credentialStores ...config.FederationCredentialStore,
+) error {
+	return SyncFederationPullOnlyOnceWithPulledEvents(
+		ctx, store, binding, creds, clientOptsWithDefault(clientpkg.Opts{}), nil, credentialStores...,
+	)
+}
+
+// SyncFederationPullOnlyOnceWithPulledEvents is the pull-only form of
+// SyncFederationOnceWithPulledEvents for direct spoke bindings.
+func SyncFederationPullOnlyOnceWithPulledEvents(
+	ctx context.Context,
+	store db.Storage,
+	binding db.FederationBinding,
+	creds config.FederationCredential,
+	opts clientpkg.Opts,
+	onPulledEvents func(projectID int64, events []db.Event),
+	credentialStores ...config.FederationCredentialStore,
+) error {
+	if binding.RelayConfig != nil {
+		return errors.New("pull-only federation sync is not supported for relay bindings")
+	}
+	return syncFederationOnceWithPulledEvents(ctx, store, binding, creds, opts, false, onPulledEvents, credentialStores...)
+}
+
+func syncFederationOnceWithPulledEvents(
+	ctx context.Context,
+	store db.Storage,
+	binding db.FederationBinding,
+	creds config.FederationCredential,
+	opts clientpkg.Opts,
+	allowPush bool,
+	onPulledEvents func(projectID int64, events []db.Event),
+	credentialStores ...config.FederationCredentialStore,
 ) error {
 	finish, err := federationcoord.BeginSync(
 		ctx,
@@ -98,8 +151,21 @@ func SyncFederationOnceWithPulledEvents(
 		return fmt.Errorf("coordinate federation sync: %w", err)
 	}
 	defer finish()
+	// The caller read the binding before waiting for this turn. An intent
+	// change can turn push on meanwhile, and a read-only copy would reset
+	// the project without checking for local changes.
+	current, err := store.FederationBindingByProject(ctx, binding.ProjectID)
+	if err != nil {
+		return fmt.Errorf("reload federation binding after waiting to sync: %w", err)
+	}
+	if !current.Enabled || current.Role != binding.Role || current.HubProjectUID != binding.HubProjectUID ||
+		current.HubProjectID != binding.HubProjectID || (current.RelayConfig == nil) != (binding.RelayConfig == nil) {
+		return errors.New("federation binding changed while waiting to sync")
+	}
+	binding = current
 	for {
-		remaining, err := syncFederationOnceWithFence(ctx, store, binding, creds, opts, onPulledEvents, nil)
+		pushThisTurn := allowPush && binding.PushEnabled
+		remaining, err := syncFederationOnceWithFence(ctx, store, binding, creds, pushThisTurn, opts, onPulledEvents, nil, credentialStores...)
 		if err != nil || !remaining {
 			return err
 		}
@@ -117,14 +183,18 @@ func SyncFederationOnceWithPulledEvents(
 // syncFederationOnceWithFence runs one sync turn. It reports true when a
 // relay stream stopped at its turn budget with deliveries still pending, so
 // the caller schedules another turn promptly instead of waiting an interval.
+// pushThisTurn controls whether this invocation may push; binding.PushEnabled
+// remains the durable write capability used to guard destructive resets.
 func syncFederationOnceWithFence(
 	ctx context.Context,
 	store db.Storage,
 	binding db.FederationBinding,
 	creds config.FederationCredential,
+	pushThisTurn bool,
 	opts clientpkg.Opts,
 	onPulledEvents func(projectID int64, events []db.Event),
 	validateLease func(context.Context) error,
+	credentialStores ...config.FederationCredentialStore,
 ) (bool, error) {
 	if creds.RelayEnrollmentPending {
 		return false, ErrRelayEnrollmentPending
@@ -140,17 +210,28 @@ func syncFederationOnceWithFence(
 	if hubProjectID == 0 {
 		hubProjectID = binding.HubProjectID
 	}
-	if binding.PushEnabled {
+	if pushThisTurn {
 		if err := store.RecordFederationSyncPushStarted(ctx, binding.ProjectID, time.Now().UTC()); err != nil {
 			return false, err
 		}
-	} else {
+	} else if binding.RelayConfig != nil {
 		if err := store.RecordFederationSyncPullStarted(ctx, binding.ProjectID, time.Now().UTC()); err != nil {
 			return false, err
 		}
 	}
 	client, err := NewClient(ctx, hubURL, creds.Token, clientOptsForCredential(opts, creds))
 	if err != nil {
+		if !pushThisTurn && binding.RelayConfig == nil {
+			_, startedAt, startErr := startFederationPull(ctx, store, binding.ProjectID)
+			if startErr != nil {
+				return false, errors.Join(err, startErr)
+			}
+			at := time.Now().UTC()
+			if at.Before(startedAt) {
+				at = startedAt
+			}
+			return false, recordFederationSyncErrorAt(ctx, store, binding.ProjectID, err, at)
+		}
 		return false, recordFederationSyncError(ctx, store, binding.ProjectID, err)
 	}
 	if binding.RelayConfig != nil {
@@ -164,21 +245,29 @@ func syncFederationOnceWithFence(
 		}
 		return turn.remaining, nil
 	}
-	return false, syncDirectSpoke(ctx, store, binding, hubProjectID, client, onPulledEvents, validateLease)
+	credentials := config.FederationCredentialStore(config.DefaultFederationCredentialStore())
+	if len(credentialStores) > 0 && credentialStores[0] != nil {
+		credentials = credentialStores[0]
+	}
+	return false, syncDirectSpoke(ctx, store, binding, pushThisTurn, hubProjectID, client, onPulledEvents, validateLease, credentials, opts)
 }
 
 // syncDirectSpoke pushes and pulls one ordinary spoke binding to completion.
-func syncDirectSpoke(
+func pushDirectSpoke(
 	ctx context.Context,
 	store db.Storage,
-	binding db.FederationBinding,
+	binding *db.FederationBinding,
 	hubProjectID int64,
 	client *Client,
 	onPulledEvents func(projectID int64, events []db.Event),
 	validateLease func(context.Context) error,
+	credentials config.FederationCredentialStore,
+	opts clientpkg.Opts,
 ) error {
-	runStartBinding := binding
 	if binding.PushEnabled {
+		retryBatchSize := 0
+		singleRunRetry := false
+	pushLoop:
 		for {
 			if q, err := store.ActiveFederationQuarantine(ctx, binding.ProjectID, db.FederationQuarantineDirectionPush); err == nil {
 				quarantinedEvents, eventErr := store.EventsByUIDs(ctx, binding.ProjectID, q.EventUIDs)
@@ -188,7 +277,8 @@ func syncDirectSpoke(
 					}
 					return recordFederationSyncError(ctx, store, binding.ProjectID, eventErr)
 				}
-				if retry, reason := autoRetryFederationQuarantine(q, quarantinedEvents); retry {
+				retry, reason := autoRetryFederationQuarantine(q, quarantinedEvents, binding.Actor)
+				if retry {
 					if _, err := store.RetryFederationQuarantine(ctx, db.RetryFederationQuarantineParams{
 						ID:        q.ID,
 						ProjectID: binding.ProjectID,
@@ -212,17 +302,66 @@ func syncDirectSpoke(
 			if len(pending) == 0 {
 				break
 			}
+			kept, err := keepFederationCommentDependentsLocal(ctx, store, binding, pending, validateLease)
+			if err != nil {
+				if errors.Is(err, errFederationRunnerLeaseInvalid) {
+					return err
+				}
+				return recordFederationSyncError(ctx, store, binding.ProjectID, err)
+			}
+			if kept {
+				continue pushLoop
+			}
 			for len(pending) > 0 {
-				batch, adoptionBaseline, adoptionBaselineEndEventID, err := nextFederationPushIngestBatch(pending)
+				segment := federationContiguousBaselinePrefix(pending)
+				batchInput := federationRetryBatchInput(segment, binding.Actor, retryBatchSize, singleRunRetry)
+				batch, adoptionBaseline, adoptionBaselineEndEventID, err := nextFederationPushIngestBatch(batchInput)
+				if err != nil {
+					return recordFederationSyncError(ctx, store, binding.ProjectID, err)
+				}
+				if shape := federationPushAdoptionBaselineShape(segment); len(batchInput) < len(segment) && shape.valid && shape.hasSnapshot {
+					adoptionBaseline, adoptionBaselineEndEventID = api.FederationAdoptionBaselineOpen, segment[len(segment)-1].ID
+				}
+				sourceTokens, err := federationMoveSourceTokens(ctx, store, credentials, *binding, client.baseURL, batch, opts)
 				if err != nil {
 					return recordFederationSyncError(ctx, store, binding.ProjectID, err)
 				}
 				ack, err := client.IngestProjectEventsWithOptions(ctx, hubProjectID,
 					federationIngestEnvelopes(batch), IngestProjectEventsOptions{
+						MoveSourceTokens:           sourceTokens,
 						AdoptionBaseline:           adoptionBaseline,
 						AdoptionBaselineEndEventID: adoptionBaselineEndEventID,
 					})
 				if err != nil {
+					var statusErr *HubStatusError
+					if errors.As(err, &statusErr) && statusErr.StatusCode == http.StatusBadRequest {
+						runRefused := federationRunActorRefused(statusErr.Body)
+						if runRefused && len(batch) > 1 {
+							singleRunRetry = true
+							continue pushLoop
+						}
+						refused := formerActorRefusedEvent(statusErr.Body, batch, binding.Actor)
+						dependent := missingPrimaryRefusedEvent(statusErr.Body, batch)
+						if dependent == nil {
+							dependent = missingDefinitionRefusedEvent(statusErr.Body, batch, binding.Actor)
+						}
+						if dependent == nil && runRefused && batch[0].Type == "cron.run.observed" {
+							dependent = &batch[0]
+						}
+						if refused != nil || dependent != nil {
+							if err := validateFederationRunnerLease(ctx, validateLease); err != nil {
+								return err
+							}
+							kept, keepErr := keepFederationRefusedLocal(ctx, store, binding, refused, dependent)
+							if keepErr != nil {
+								return recordFederationSyncError(ctx, store, binding.ProjectID, keepErr)
+							}
+							if kept {
+								retryBatchSize = 1
+								continue pushLoop
+							}
+						}
+					}
 					if isPoisonedFederationPushError(err) {
 						if qErr := recordFederationPushQuarantine(ctx, store, binding.ProjectID, batch, err); qErr != nil {
 							return recordFederationSyncError(ctx, store, binding.ProjectID, errors.Join(err, qErr))
@@ -245,69 +384,195 @@ func syncDirectSpoke(
 				if err := validateFederationRunnerLease(ctx, validateLease); err != nil {
 					return err
 				}
-				if err := store.AdvanceFederationPushCursor(ctx, binding.ProjectID, ack.PushCursorEventID); err != nil {
+				// The hub already held some of these issues and stored no
+				// snapshot for them. Those snapshots go, and the project is
+				// rebuilt, in the same transaction that moves the cursor.
+				ackCtx, resets := db.WithFederationMoveResetCapture(ctx)
+				if err := store.AcknowledgeFederationPush(ackCtx, binding.ProjectID, ack.PushCursorEventID, ack.SupersededEventUIDs); err != nil {
+					// A push that waits for the hub's history is finished by the
+					// next pull and the push after it. The reason is recorded
+					// like any other, so a wait that does not end is visible in
+					// the federation status.
 					return recordFederationSyncError(ctx, store, binding.ProjectID, err)
 				}
+				// The rebuild changed rows without a pulled event. Open clients
+				// reload on the committed reset.
+				if onPulledEvents != nil {
+					for _, reset := range resets.Resets {
+						onPulledEvents(reset.ProjectID, []db.Event{{ID: reset.EventID, ProjectID: reset.ProjectID, Type: db.ProjectScopeResetEventType}})
+					}
+				}
 				binding.PushCursorEventID = ack.PushCursorEventID
+				singleRunRetry = false
+				if retryBatchSize > 0 && batch[0].Actor != binding.Actor {
+					retryBatchSize = min(retryBatchSize*2, federationPollLimit)
+				}
 				pending = pendingFederationEventsAfterCursor(pending, ack.PushCursorEventID)
 			}
 		}
 		if err := store.RecordFederationSyncPushSuccess(ctx, binding.ProjectID, time.Now().UTC()); err != nil {
 			return err
 		}
-		if err := store.RecordFederationSyncPullStarted(ctx, binding.ProjectID, time.Now().UTC()); err != nil {
+	}
+	return nil
+}
+
+// PushDirectSpoke drains pending direct-spoke events without requiring pull authority.
+// The caller holds shared federation coordination for the complete operation.
+func PushDirectSpoke(ctx context.Context, store db.Storage, binding db.FederationBinding, hubProjectID int64, client *Client) error {
+	return pushDirectSpoke(ctx, store, &binding, hubProjectID, client, nil, nil, config.DefaultFederationCredentialStore(), clientpkg.Opts{})
+}
+
+// CredentialHTTPClient builds a bearer-pinned, signing-aware HTTP client for
+// the hub a stored credential targets.
+func CredentialHTTPClient(ctx context.Context, credential config.FederationCredential) (*http.Client, error) {
+	client, err := NewClient(ctx, credential.HubURL, credential.Token, clientpkg.Opts{AllowInsecure: credential.AllowInsecure, FederationSigning: credential.Signing})
+	if err != nil {
+		return nil, err
+	}
+	return client.client, nil
+}
+
+// DirectSpokePushPending returns the daemon hook that drains a direct spoke's
+// pending events to its hub with the stored credential.
+func DirectSpokePushPending(store db.Storage) func(context.Context, db.FederationBinding, config.FederationCredential) error {
+	return func(ctx context.Context, binding db.FederationBinding, credential config.FederationCredential) error {
+		client, err := NewClient(ctx, credential.HubURL, credential.Token, clientpkg.Opts{AllowInsecure: credential.AllowInsecure, FederationSigning: credential.Signing})
+		if err != nil {
 			return err
 		}
+		return PushDirectSpoke(ctx, store, binding, credential.HubProjectID, client)
 	}
-	body, err := client.PollProjectEvents(ctx, hubProjectID, binding.PullCursorEventID, federationPollLimit)
+}
+
+func syncDirectSpoke(
+	ctx context.Context,
+	store db.Storage,
+	binding db.FederationBinding,
+	pushThisTurn bool,
+	hubProjectID int64,
+	client *Client,
+	onPulledEvents func(projectID int64, events []db.Event),
+	validateLease func(context.Context) error,
+	credentials config.FederationCredentialStore,
+	opts clientpkg.Opts,
+) (retErr error) {
+	runStartBinding, awaited := binding, false
+	var pushErr error
+	if pushThisTurn {
+		// A push that waits for the hub's history is finished by the pull
+		// below, which a held poll does not replace, and the next push.
+		err := pushDirectSpoke(ctx, store, &binding, hubProjectID, client, onPulledEvents, validateLease, credentials, opts)
+		if awaited = errors.Is(err, db.ErrFederationPushAwaitsPull); err != nil && !awaited {
+			if !isFederationProjectNotEnrolledError(err) {
+				return err
+			}
+			// The hub moved an issue this push touches into a project the
+			// spoke has not joined. Pull anyway, so hub work keeps arriving
+			// and the move parks the issue. The refusal is still returned.
+			pushErr = err
+			defer func() {
+				if !errors.Is(retErr, pushErr) {
+					retErr = errors.Join(pushErr, retErr)
+				}
+			}()
+		}
+	}
+	if pushErr == nil && !awaited && hubHoldsPull(ctx, binding.ProjectID, binding.PullCursorEventID, client.heldPollTarget(hubProjectID)) {
+		interrupted, err := federationPullInterrupted(ctx, store, binding.ProjectID)
+		if err != nil {
+			return err
+		}
+		if !interrupted {
+			// A poll at this cursor is out at the hub, which answers it as
+			// soon as anything new is visible, and that answer wakes the
+			// runner. An ordinary poll now would return an empty page. The
+			// watcher records the pull when the hub answers.
+			return nil
+		}
+	}
+	hubPull := hubPullRetriesFromContext(ctx)
+	releaseProbe, allowed, _, hubProbe := hubPull.acquire(client.baseURL, opts.Timeout)
+	if !allowed {
+		hubPull.markSkipped()
+		return nil
+	}
+	defer releaseProbe()
+	resumePull, pullStartedAt, err := startFederationPull(ctx, store, binding.ProjectID)
 	if err != nil {
-		return recordFederationSyncError(ctx, store, binding.ProjectID, err)
+		return err
 	}
+	pullVersion := hubProbe.version
+	recordPullError := func(pullErr error) error {
+		if hubCapacityUnavailable(pullErr) {
+			_, _, retryAfter := classifySyncRetry(pullErr)
+			hubPull.recordUnavailable(client.baseURL, pullVersion, retryAfter)
+		}
+		releaseProbe()
+		at := time.Now().UTC()
+		if at.Before(pullStartedAt) {
+			at = pullStartedAt
+		}
+		if pushErr != nil {
+			// Keep the refused push visible in status when the pull fails too.
+			pullErr = errors.Join(pushErr, pullErr)
+		}
+		return recordFederationSyncErrorAt(ctx, store, binding.ProjectID, pullErr, at)
+	}
+	body, advertised, err := client.pollProjectEvents(ctx, hubProjectID, "", binding.PullCursorEventID, federationPollLimit, 0)
+	if err != nil {
+		return recordPullError(err)
+	}
+	hubPull.clear(client.baseURL, hubProbe)
+	pullVersion = 0
+	releaseProbe()
+	// The pull tells the held-poll watchers whether this hub takes one
+	// watch for all of its bindings before any of them holds a poll there.
+	learnHubFromContext(ctx, client.baseURL, advertised)
 	if body.ResetRequired {
+		// A pull-only turn may still carry a writable binding. Reset safety
+		// follows that durable capability, not this turn's push decision.
 		if binding.PushEnabled {
 			if _, err := store.ActiveFederationQuarantine(ctx, binding.ProjectID, db.FederationQuarantineDirectionPush); err == nil {
-				return recordFederationSyncError(ctx, store, binding.ProjectID, ErrFederationResetBlockedByQuarantine)
+				return recordPullError(ErrFederationResetBlockedByQuarantine)
 			} else if err != nil && !errors.Is(err, db.ErrNotFound) {
-				return recordFederationSyncError(ctx, store, binding.ProjectID, err)
-			}
-			pending, err := store.PendingFederationPushEvents(
-				ctx, binding.ProjectID, store.InstanceUID(), binding.PushCursorEventID, 1)
-			if err != nil {
-				return recordFederationSyncError(ctx, store, binding.ProjectID, err)
-			}
-			if len(pending) > 0 {
-				return recordFederationSyncError(ctx, store, binding.ProjectID, ErrFederationResetBlockedByPendingPush)
+				return recordPullError(err)
 			}
 		}
 		meta, err := client.ProjectFederation(ctx, hubProjectID)
 		if err != nil {
-			return recordFederationSyncError(ctx, store, binding.ProjectID, err)
+			return recordPullError(err)
 		}
 		cursor := max(meta.ReplayHorizonEventID-1, 0)
+		var resetErr error
 		if binding.PushEnabled {
-			if err := store.ResetFederatedProjectIfNoPendingPush(
-				ctx, binding.ProjectID, meta.ReplayHorizonEventID, cursor, store.InstanceUID(), binding.PushCursorEventID); err != nil {
-				return recordFederationSyncError(ctx, store, binding.ProjectID, err)
-			}
+			resetErr = store.ResetFederatedProjectIfNoPendingPush(
+				ctx, binding.ProjectID, meta.ReplayHorizonEventID, cursor, store.InstanceUID(), binding.PushCursorEventID)
 		} else {
-			if err := store.ResetFederatedProject(ctx, binding.ProjectID, meta.ReplayHorizonEventID, cursor); err != nil {
-				return recordFederationSyncError(ctx, store, binding.ProjectID, err)
-			}
+			resetErr = store.ResetFederatedProject(ctx, binding.ProjectID, meta.ReplayHorizonEventID, cursor)
+		}
+		if resetErr != nil {
+			return recordPullError(resetErr)
 		}
 		binding.ReplayHorizonEventID = meta.ReplayHorizonEventID
 		binding.PullCursorEventID = cursor
 		body, err = client.PollProjectEvents(ctx, hubProjectID, binding.PullCursorEventID, federationPollLimit)
 		if err != nil {
-			return recordFederationSyncError(ctx, store, binding.ProjectID, err)
+			return recordPullError(err)
 		}
 		if body.ResetRequired {
-			return recordFederationSyncError(ctx, store, binding.ProjectID, ErrFederationResetRequired)
+			return recordPullError(ErrFederationResetRequired)
 		}
 		if err := store.RecordFederationSyncReset(ctx, binding.ProjectID, time.Now().UTC()); err != nil {
 			return err
 		}
 	}
+	body.Events, err = backfillFederationMoveHistory(ctx, client, hubProjectID, body)
+	if err != nil {
+		return recordPullError(err)
+	}
 	var pulledEvents []db.Event
+	insertedThisPull := map[string]bool{}
 	if err := store.RetryTransient(ctx, func() error {
 		if err := validateFederationRunnerLease(ctx, validateLease); err != nil {
 			return err
@@ -317,21 +582,48 @@ func syncDirectSpoke(
 			return err
 		}
 		shouldDeliverPage := len(body.Events) > 0 && body.NextAfterID > currentBinding.PullCursorEventID
+		recovery := newPulledDuplicateRecovery(store, currentBinding, body.Events, resumePull)
 		localInstanceUID := store.InstanceUID()
 		// Local echoes are reconciled one at a time. Every other event in the
 		// page is inserted in one batch so cron run history is validated once
 		// per page rather than once per event.
 		deliver := make([]bool, len(body.Events))
+		repairEcho := make([]bool, len(body.Events))
 		duplicate := make([]bool, len(body.Events))
 		pending := make([]int, 0, len(body.Events))
+		projectsByUID := map[string]int64{binding.HubProjectUID: binding.ProjectID}
+		projectID := func(ev api.EventEnvelope) (int64, error) {
+			if id := projectsByUID[ev.ProjectUID]; id != 0 {
+				return id, nil
+			}
+			project, err := store.ProjectByUID(ctx, ev.ProjectUID)
+			if err != nil {
+				return 0, err
+			}
+			projectsByUID[ev.ProjectUID] = project.ID
+			return project.ID, nil
+		}
 		for i, ev := range body.Events {
 			if ev.OriginInstanceUID == localInstanceUID {
-				exists, err := store.ReconcileLocalFederationEcho(ctx, binding.ProjectID, remoteEventFromEnvelope(ev))
+				id, err := projectID(ev)
+				if err != nil {
+					return err
+				}
+				exists, err := store.ReconcileLocalFederationEcho(ctx, id, remoteEventFromEnvelope(ev))
 				if err != nil {
 					return err
 				}
 				if exists {
 					duplicate[i] = true
+					// Snapshots can have canonical payloads committed before projection.
+					// Global and envelope-less echoes can also be acknowledged reset
+					// replays; conservatively repair them until this page advances.
+					// Push acknowledgment and notification delivery are not proof.
+					if shouldDeliverPage {
+						repairEcho[i] = ev.Type == "issue.snapshot" ||
+							strings.HasPrefix(ev.Type, "project.") || strings.HasPrefix(ev.Type, "cron.") ||
+							ev.IssueUID == nil || *ev.IssueUID == ""
+					}
 					continue
 				}
 			}
@@ -349,50 +641,164 @@ func syncDirectSpoke(
 			for j, i := range pending {
 				deliver[i] = inserted[j]
 				duplicate[i] = !inserted[j]
+				insertedThisPull[body.Events[i].EventUID] = insertedThisPull[body.Events[i].EventUID] || inserted[j]
 			}
 		}
-		deliverUIDs := make([]string, 0, len(body.Events))
+		deliverUIDs := map[int64][]string{}
+		var deliverProjects []int64
+		materializeUIDs := make([]string, 0, len(body.Events))
+		var applyUIDs []string
+		fullMaterialization := false
 		for i, ev := range body.Events {
+			if ev.ProjectUID != binding.HubProjectUID || ev.Type == "issue.moved" {
+				fullMaterialization = true
+			}
+			var invalidate bool
 			if duplicate[i] && shouldDeliverPage {
 				var err error
-				deliver[i], err = shouldDeliverDuplicatePulledEvent(ctx, store, currentBinding, runStartBinding, ev, localInstanceUID)
+				if ev.OriginInstanceUID == localInstanceUID {
+					deliver[i], err = shouldDeliverDuplicateLocalEcho(ctx, store, currentBinding, runStartBinding, ev)
+				} else if insertedThisPull[ev.EventUID] {
+					deliver[i] = true
+				} else {
+					deliver[i], invalidate, err = recovery.recover(ctx, ev)
+				}
 				if err != nil {
 					return err
 				}
 			}
+			if deliver[i] || invalidate {
+				applyUIDs = append(applyUIDs, ev.EventUID)
+			}
 			if deliver[i] {
-				deliverUIDs = append(deliverUIDs, ev.EventUID)
+				project, err := projectID(ev)
+				if err != nil {
+					return err
+				}
+				if _, ok := deliverUIDs[project]; !ok {
+					deliverProjects = append(deliverProjects, project)
+				}
+				deliverUIDs[project] = append(deliverUIDs[project], ev.EventUID)
+			}
+			if deliver[i] || repairEcho[i] {
+				materializeUIDs = append(materializeUIDs, ev.EventUID)
 			}
 		}
 		if len(body.Events) > 0 {
 			if err := federationFailpoint("during_spoke_pull_apply_before_materialize"); err != nil {
 				return err
 			}
-			if err := store.MaterializeFederatedProject(ctx, binding.ProjectID); err != nil {
-				return err
+			applyCtx, resets := db.WithFederationMoveResetCapture(ctx)
+			applyCtx = db.WithFederationPulledEventUIDs(applyCtx, applyUIDs)
+			// Unadvanced remote duplicates remain candidates: their
+			// insertion may have committed before an interrupted materialization.
+			// Ordinary reconciled local issue echoes already have their projection.
+			var err error
+			if incremental, ok := store.(interface {
+				MaterializeFederatedEvents(context.Context, int64, []string) error
+			}); ok && !fullMaterialization {
+				err = incremental.MaterializeFederatedEvents(applyCtx, binding.ProjectID, materializeUIDs)
+			} else {
+				err = store.MaterializeFederatedProject(applyCtx, binding.ProjectID)
 			}
-		}
-		if shouldDeliverPage && len(deliverUIDs) > 0 {
-			events, err := store.EventsByUIDs(ctx, binding.ProjectID, deliverUIDs)
 			if err != nil {
 				return err
 			}
-			pulledEvents = events
+			if onPulledEvents != nil {
+				for _, reset := range resets.Resets {
+					onPulledEvents(reset.ProjectID, []db.Event{{ID: reset.EventID, ProjectID: reset.ProjectID, Type: db.ProjectScopeResetEventType}})
+				}
+			}
+		}
+		if shouldDeliverPage && len(deliverUIDs) > 0 {
+			byUID := map[string]db.Event{}
+			for _, project := range deliverProjects {
+				events, err := store.EventsByUIDs(ctx, project, deliverUIDs[project])
+				if err != nil {
+					return err
+				}
+				for _, event := range events {
+					byUID[event.UID] = event
+				}
+			}
+			pulledEvents = nil
+			for i, event := range body.Events {
+				if deliver[i] {
+					pulledEvents = append(pulledEvents, byUID[event.EventUID])
+				}
+			}
 		}
 		if err := validateFederationRunnerLease(ctx, validateLease); err != nil {
 			return err
 		}
 		return store.AdvanceFederationPullCursor(ctx, binding.ProjectID, body.NextAfterID)
 	}); err != nil {
-		return recordFederationSyncError(ctx, store, binding.ProjectID, err)
+		return recordPullError(err)
 	}
 	if onPulledEvents != nil && len(pulledEvents) > 0 {
 		if err := validateFederationRunnerLease(ctx, validateLease); err != nil {
 			return err
 		}
-		onPulledEvents(binding.ProjectID, pulledEvents)
+		// Preserve page order while routing each contiguous group to its project.
+		for start := 0; start < len(pulledEvents); {
+			end := start + 1
+			for end < len(pulledEvents) && pulledEvents[end].ProjectID == pulledEvents[start].ProjectID {
+				end++
+			}
+			onPulledEvents(pulledEvents[start].ProjectID, pulledEvents[start:end])
+			start = end
+		}
 	}
-	return store.RecordFederationSyncPullSuccess(ctx, binding.ProjectID, time.Now().UTC())
+	completedAt := time.Now().UTC()
+	if completedAt.Before(pullStartedAt) {
+		completedAt = pullStartedAt
+	}
+	return store.RecordFederationSyncPullSuccess(ctx, binding.ProjectID, completedAt)
+}
+
+func startFederationPull(ctx context.Context, store db.Storage, projectID int64) (bool, time.Time, error) {
+	resumePull, err := federationPullInterrupted(ctx, store, projectID)
+	if err != nil {
+		return false, time.Time{}, err
+	}
+	startedAt := time.Now().UTC().Truncate(time.Millisecond)
+	if err := store.RecordFederationSyncPullStarted(ctx, projectID, startedAt); err != nil {
+		return false, time.Time{}, err
+	}
+	startedAt, err = storedPullStart(ctx, store, projectID, startedAt)
+	return resumePull, startedAt, err
+}
+
+// storedPullStart returns the start the store kept, which it moves past any
+// earlier success. A binding left since the write has no status, so the
+// caller's own start stands.
+func storedPullStart(ctx context.Context, store db.Storage, projectID int64, startedAt time.Time) (time.Time, error) {
+	status, err := store.FederationSyncStatusByProject(ctx, projectID)
+	if errors.Is(err, db.ErrNotFound) || (err == nil && status.LastPullStartedAt == nil) {
+		return startedAt, nil
+	}
+	if err != nil {
+		return time.Time{}, err
+	}
+	return *status.LastPullStartedAt, nil
+}
+
+// federationPullInterrupted reports whether the binding's last pull started
+// and never completed.
+func federationPullInterrupted(ctx context.Context, store db.Storage, projectID int64) (bool, error) {
+	status, err := store.FederationSyncStatusByProject(ctx, projectID)
+	if errors.Is(err, db.ErrNotFound) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	return pullInterrupted(status), nil
+}
+
+func pullInterrupted(status db.FederationSyncStatus) bool {
+	return status.LastPullStartedAt != nil &&
+		(status.LastPullSuccessAt == nil || status.LastPullStartedAt.After(*status.LastPullSuccessAt))
 }
 
 func validateFederationRunnerLease(ctx context.Context, validate func(context.Context) error) error {
@@ -405,18 +811,22 @@ func validateFederationRunnerLease(ctx context.Context, validate func(context.Co
 	return nil
 }
 
-func shouldDeliverDuplicatePulledEvent(
+func shouldDeliverDuplicateLocalEcho(
 	ctx context.Context,
 	store db.Storage,
 	binding db.FederationBinding,
 	runStartBinding db.FederationBinding,
 	ev api.EventEnvelope,
-	localInstanceUID string,
 ) (bool, error) {
-	if ev.OriginInstanceUID != localInstanceUID {
-		return true, nil
+	projectID := binding.ProjectID
+	if ev.ProjectUID != binding.HubProjectUID {
+		project, err := store.ProjectByUID(ctx, ev.ProjectUID)
+		if err != nil {
+			return false, err
+		}
+		projectID = project.ID
 	}
-	events, err := store.EventsByUIDs(ctx, binding.ProjectID, []string{ev.EventUID})
+	events, err := store.EventsByUIDs(ctx, projectID, []string{ev.EventUID})
 	if err != nil {
 		return false, err
 	}
@@ -424,6 +834,21 @@ func shouldDeliverDuplicatePulledEvent(
 		return false, nil
 	}
 	event := events[0]
+	// Duplicate local history uses its own stream's acknowledgement boundary.
+	// Its former source's cursor cannot tell whether the move was pushed.
+	if projectID != binding.ProjectID {
+		actualBinding, err := store.FederationBindingByProject(ctx, projectID)
+		if errors.Is(err, db.ErrNotFound) {
+			// This local event was already applied before its source left.
+			// Backfilling it through a destination needs no new delivery or
+			// acknowledgement from the retired source stream.
+			return false, nil
+		}
+		if err != nil {
+			return false, err
+		}
+		binding, runStartBinding = actualBinding, actualBinding
+	}
 	if event.ID > binding.PushCursorEventID {
 		return true, nil
 	}
@@ -464,21 +889,8 @@ func federationIngestEnvelopes(events []db.Event) []api.FederationIngestEventEnv
 }
 
 func nextFederationPushIngestBatch(events []db.Event) ([]db.Event, string, int64, error) {
-	if len(events) <= 1 {
-		if len(events) == 1 {
-			shape := federationPushAdoptionBaselineShape(events)
-			if shape.valid && shape.hasSnapshot {
-				return nextFederationPushAdoptionBaselineIngestBatch(events)
-			}
-			envelope := federationIngestEnvelope(events[0])
-			if _, err := federationIngestRequestSize([]api.FederationIngestEventEnvelope{envelope}, "", 0); err != nil {
-				return nil, "", 0, err
-			}
-		}
-		return events, "", 0, nil
-	}
-	shape := federationPushAdoptionBaselineShape(events)
-	if shape.valid && shape.hasSnapshot {
+	events = federationContiguousBaselinePrefix(events)
+	if shape := federationPushAdoptionBaselineShape(events); len(events) > 0 && shape.valid && shape.hasSnapshot {
 		return nextFederationPushAdoptionBaselineIngestBatch(events)
 	}
 	envelopes := make([]api.FederationIngestEventEnvelope, 0, len(events))
@@ -493,6 +905,97 @@ func nextFederationPushIngestBatch(events []db.Event) ([]db.Event, string, int64
 		}
 	}
 	return events, "", 0, nil
+}
+
+// federationRetryBatchInput narrows a page after a refusal so one retry never
+// resends events the hub already refused or accepted.
+func federationRetryBatchInput(segment []db.Event, actor string, retryBatchSize int, singleRunRetry bool) []db.Event {
+	switch {
+	case singleRunRetry:
+		return segment[:1]
+	case retryBatchSize == 0:
+		return segment
+	case segment[0].Actor != actor:
+		return segment[:min(retryBatchSize, len(segment))]
+	}
+	if i := slices.IndexFunc(segment, func(event db.Event) bool { return event.Actor != actor }); i >= 0 {
+		return segment[:i]
+	}
+	return segment
+}
+
+func reloadFederationPushCursor(ctx context.Context, store db.Storage, binding *db.FederationBinding) error {
+	current, err := store.FederationBindingByProject(ctx, binding.ProjectID)
+	if err == nil {
+		binding.PushCursorEventID = current.PushCursorEventID
+	}
+	return err
+}
+
+// keepFederationCommentDependentsLocal keeps edits and replies to local comments local.
+func keepFederationCommentDependentsLocal(ctx context.Context, store db.Storage, binding *db.FederationBinding, pending []db.Event, validateLease func(context.Context) error) (bool, error) {
+	kept, err := store.HasKeptFederationEvents(ctx, binding.ProjectID)
+	if err != nil || !kept {
+		return false, err
+	}
+	for _, event := range pending {
+		if event.Type != "issue.comment_edited" && event.Type != "issue.commented" {
+			continue
+		}
+		if event.Type == "issue.commented" {
+			target, _ := db.StringValue(db.PayloadMap([]byte(event.Payload))["reply_to_uid"])
+			if target == "" {
+				continue
+			}
+		}
+		if err := validateFederationRunnerLease(ctx, validateLease); err != nil {
+			return false, err
+		}
+		kept, err := store.KeepFederationCommentDependentLocal(ctx, binding.ProjectID, event.ID)
+		if err != nil {
+			return false, err
+		}
+		if kept {
+			return true, reloadFederationPushCursor(ctx, store, binding)
+		}
+	}
+	return false, nil
+}
+
+const federationRunActorRefusal = "federation ingest validation: run actor differs from bound actor"
+
+func federationRunActorRefused(raw string) bool {
+	hubError, ok := federationQuarantineHubError(raw)
+	return ok && hubError.Code == "validation" && hubError.Message == federationRunActorRefusal
+}
+
+// keepFederationRefusedLocal keeps the event the hub refused, or else its
+// dependent, and reloads the cursor the keep moved.
+func keepFederationRefusedLocal(ctx context.Context, store db.Storage, binding *db.FederationBinding, refused, dependent *db.Event) (bool, error) {
+	var kept bool
+	var err error
+	if refused != nil {
+		kept, err = store.KeepFederationEventLocal(ctx, binding.ProjectID, refused.ID)
+	} else if dependent != nil {
+		kept, err = store.KeepFederationDependentLocal(ctx, binding.ProjectID, dependent.ID)
+	}
+	if err != nil || !kept {
+		return false, err
+	}
+	return true, reloadFederationPushCursor(ctx, store, binding)
+}
+
+func federationContiguousBaselinePrefix(events []db.Event) []db.Event {
+	shape := federationPushAdoptionBaselineShape(events)
+	if !shape.valid || !shape.hasSnapshot {
+		return events
+	}
+	for i := 1; i < len(events); i++ {
+		if events[i].ID != events[i-1].ID+1 {
+			return events[:i]
+		}
+	}
+	return events
 }
 
 func nextFederationPushAdoptionBaselineIngestBatch(events []db.Event) ([]db.Event, string, int64, error) {
@@ -607,6 +1110,11 @@ func isPoisonedFederationPushError(err error) bool {
 	return statusErr.StatusCode == http.StatusBadRequest || statusErr.StatusCode == http.StatusConflict
 }
 
+func isFederationProjectNotEnrolledError(err error) bool {
+	statusErr, ok := errors.AsType[*HubStatusError](err)
+	return ok && statusErr.StatusCode == http.StatusForbidden && federationHubErrorCode(statusErr.Body) == db.FederationProjectNotEnrolledCode
+}
+
 func federationHubErrorCode(body string) string {
 	var envelope api.ErrorEnvelope
 	if err := json.Unmarshal([]byte(body), &envelope); err != nil {
@@ -619,7 +1127,72 @@ var formerPeerReferenceQuarantine = regexp.MustCompile(
 	`^federation ingest validation: event ([0-9A-HJKMNP-TV-Z]{26}) references unknown issue ([0-9A-HJKMNP-TV-Z]{26})$`,
 )
 
-func autoRetryFederationQuarantine(q db.FederationQuarantine, events []db.Event) (bool, string) {
+var formerActorQuarantine = regexp.MustCompile(`^federation ingest validation: event ([0-9A-HJKMNP-TV-Z]{26}) actor (".*") does not match bound actor$`)
+
+var missingPrimaryQuarantine = regexp.MustCompile(`^federation ingest validation: (issue\.[a-z_]+) references unknown issue ([0-9A-HJKMNP-TV-Z]{26})$`)
+
+var missingDefinitionQuarantine = regexp.MustCompile(`^federation ingest validation: event ([0-9A-HJKMNP-TV-Z]{26}) (cron\.(?:workflow|job)\.(?:updated|deleted|restored)) payload author (".*") does not match bound actor$`)
+
+func missingDefinitionRefusedEvent(raw string, events []db.Event, actor string) *db.Event {
+	hubError, ok := federationQuarantineHubError(raw)
+	if !ok || hubError.Code != "validation" {
+		return nil
+	}
+	match := missingDefinitionQuarantine.FindStringSubmatch(hubError.Message)
+	if len(match) != 4 {
+		return nil
+	}
+	author, err := strconv.Unquote(match[3])
+	if err != nil || strings.TrimSpace(author) == actor {
+		return nil
+	}
+	for i := range events {
+		event := &events[i]
+		payloadAuthor, _ := db.StringValue(db.PayloadMap([]byte(event.Payload))["author"])
+		if event.UID == match[1] && event.Type == match[2] && event.Actor == actor && payloadAuthor == author {
+			return event
+		}
+	}
+	return nil
+}
+
+func missingPrimaryRefusedEvent(raw string, events []db.Event) *db.Event {
+	hubError, ok := federationQuarantineHubError(raw)
+	if !ok || hubError.Code != "validation" {
+		return nil
+	}
+	match := missingPrimaryQuarantine.FindStringSubmatch(hubError.Message)
+	if len(match) == 3 {
+		for i := range events {
+			if events[i].Type == match[1] && events[i].IssueUID != nil && *events[i].IssueUID == match[2] {
+				return &events[i]
+			}
+		}
+	}
+	return nil
+}
+
+func formerActorRefusedEvent(raw string, events []db.Event, actor string) *db.Event {
+	hubError, ok := federationQuarantineHubError(raw)
+	if !ok || hubError.Code != "validation" {
+		return nil
+	}
+	match := formerActorQuarantine.FindStringSubmatch(hubError.Message)
+	if len(match) != 3 {
+		return nil
+	}
+	oldActor, err := strconv.Unquote(match[2])
+	if err == nil && oldActor != actor {
+		for i := range events {
+			if events[i].UID == match[1] && events[i].Actor == oldActor {
+				return &events[i]
+			}
+		}
+	}
+	return nil
+}
+
+func autoRetryFederationQuarantine(q db.FederationQuarantine, events []db.Event, actor string) (bool, string) {
 	if q.Direction != db.FederationQuarantineDirectionPush {
 		return false, ""
 	}
@@ -629,6 +1202,9 @@ func autoRetryFederationQuarantine(q db.FederationQuarantine, events []db.Event)
 	hubError, ok := federationQuarantineHubError(q.Error)
 	if !ok || hubError.Code != "validation" {
 		return false, ""
+	}
+	if formerActorRefusedEvent(q.Error, events, actor) != nil {
+		return true, "auto-retry after rejoin actor change"
 	}
 	match := formerPeerReferenceQuarantine.FindStringSubmatch(hubError.Message)
 	if len(match) != 3 {
@@ -792,13 +1368,14 @@ func remoteEventFromEnvelope(ev api.EventEnvelope) db.RemoteEvent {
 
 // Runner quietly pulls every enabled spoke binding.
 type Runner struct {
-	DB          db.Storage
-	Credentials config.FederationCredentialStore
-	Opts        clientpkg.Opts
-	Interval    time.Duration
-	Wake        <-chan struct{}
-	Debounce    time.Duration
-	OnError     func(error)
+	DB            db.Storage
+	Credentials   config.FederationCredentialStore
+	Opts          clientpkg.Opts
+	Interval      time.Duration
+	Wake          <-chan struct{}
+	Debounce      time.Duration
+	OnError       func(error)
+	OnSpokeResult func(projectID int64, err error)
 	// OnSyncComplete wakes local reconciliation after a sync attempt. A failed
 	// acknowledgement can leave valid artifacts durably committed.
 	OnSyncComplete func()
@@ -808,6 +1385,32 @@ type Runner struct {
 	// is nil when the pass has no parent activity lease.
 	OnPulledEventsFrom func(projectID int64, events []db.Event, fork activity.Admission)
 	DrainAdmission     activity.WaitableAdmission
+	// Retries holds the automatic runner's per-binding retry schedules so a
+	// status reader can show them. Nil gives Run a private set. Run clears it
+	// when it starts.
+	Retries *SyncRetries
+	// refusalClock reads the time that schedules sync retries. Nil means
+	// time.Now.
+	refusalClock func() time.Time
+	// debounceTimer starts the wait between a wake and the pass it causes. Nil
+	// means a real timer.
+	debounceTimer func(time.Duration) Timer
+	// longPolls holds polls at hubs that support them while Run leads.
+	longPolls *hubLongPolls
+}
+
+func (r *Runner) newDebounceTimer(delay time.Duration) Timer {
+	if r.debounceTimer != nil {
+		return r.debounceTimer(delay)
+	}
+	return wallTimer{timer: time.NewTimer(delay)}
+}
+
+func (r *Runner) refusalNow() time.Time {
+	if r.refusalClock != nil {
+		return r.refusalClock()
+	}
+	return time.Now()
 }
 
 type runnerLeaseStore interface {
@@ -838,7 +1441,7 @@ type activeSpokeBinding struct {
 // RunOnce executes one pull pass. With no spoke bindings it returns without
 // reading credentials or making network requests.
 func (r *Runner) RunOnce(ctx context.Context) error {
-	_, _, _, err := r.runOnce(ctx, nil, nil)
+	_, _, _, err := r.runOnce(ctx, nil, nil, nil)
 	return err
 }
 
@@ -849,6 +1452,7 @@ func (r *Runner) runOnce(
 	ctx context.Context,
 	validateLease func(context.Context) error,
 	only map[int64]bool,
+	retries *SyncRetries,
 ) (retry <-chan struct{}, denied bool, remaining map[int64]bool, err error) {
 	var scan *activity.Lease
 	if r.DrainAdmission != nil {
@@ -885,6 +1489,12 @@ func (r *Runner) runOnce(
 	if err != nil {
 		return nil, false, nil, err
 	}
+	active := make(map[int64]bool, len(spokes))
+	for _, spoke := range spokes {
+		active[spoke.binding.ProjectID] = true
+	}
+	retries.retain(active)
+	r.longPolls.reconcile(spokes)
 	if len(spokes) == 0 {
 		return nil, false, nil, nil
 	}
@@ -894,7 +1504,9 @@ func (r *Runner) runOnce(
 	}
 	var errs []error
 	for _, spoke := range spokes {
-		if len(only) > 0 && !only[spoke.binding.ProjectID] {
+		started := retries.version(spoke.binding.ProjectID)
+		if (len(only) > 0 && !only[spoke.binding.ProjectID]) ||
+			r.retryBlocked(ctx, retries, spoke, credentialStore) {
 			continue
 		}
 		var drain *activity.Lease
@@ -905,16 +1517,26 @@ func (r *Runner) runOnce(
 				return retry, true, remaining, errors.Join(errs...)
 			}
 		}
-		spokeRemaining, spokeErr := func() (bool, error) {
+		pullCtx := &hubPullRetryContext{retries: retries, interval: r.effectiveInterval(), now: r.refusalNow}
+		spokeRemaining, identity, spokeErr := func() (bool, retryTurnIdentity, error) {
 			if drain != nil {
 				defer drain.Release()
 			}
-			return r.runSpoke(ctx, spoke, credentialStore, validateLease, drain)
+			return r.runSpoke(withHubPullRetries(ctx, pullCtx), spoke, credentialStore, validateLease, drain)
 		}()
+		now := r.refusalNow()
+		pullSkipped := pullCtx.pullSkipped.Load()
+		if spokeErr != nil || !pullSkipped {
+			retries.recordSchedule(spoke.binding.ProjectID, identity.full, identity.target, false, spokeErr, r.effectiveInterval(), now, &started, time.Time{})
+		}
 		if errors.Is(spokeErr, context.Canceled) || errors.Is(spokeErr, errFederationRunnerLeaseInvalid) {
 			return nil, false, nil, spokeErr
 		}
+		if spokeErr == nil && !pullSkipped {
+			r.longPolls.start(spoke)
+		}
 		if spokeErr != nil {
+			r.longPolls.stop(spoke.binding.ProjectID)
 			errs = append(errs, spokeErr)
 			// A turn that failed anywhere, including its claim retries, waits
 			// for the interval like a drained project; only a clean turn that
@@ -931,35 +1553,177 @@ func (r *Runner) runOnce(
 	return nil, false, remaining, errors.Join(errs...)
 }
 
+// retryBlocked reports whether a retry schedule holds the spoke back from this
+// pass. It reads the stored credential only for a spoke whose schedule depends
+// on it, so a changed credential or binding is noticed on the next pass. A read
+// failure lets the turn run: the turn reads the credential again and records
+// the error without contacting the hub.
+func (r *Runner) retryBlocked(
+	ctx context.Context,
+	retries *SyncRetries,
+	spoke activeSpokeBinding,
+	credentialStore config.FederationCredentialStore,
+) bool {
+	switch retries.waiting(spoke.binding.ProjectID) {
+	case "":
+		return false
+	case syncRetryRelayCrossProjectLinks:
+		return retries.blocked(spoke.binding.ProjectID, [32]byte{}, r.refusalNow())
+	}
+	version := retries.version(spoke.binding.ProjectID)
+	binding, err := r.DB.FederationBindingByProject(ctx, spoke.binding.ProjectID)
+	if err != nil {
+		return false
+	}
+	credential, _, err := credentialStore.FederationCredential(ctx, spoke.project.UID)
+	if err != nil {
+		return false
+	}
+	return retries.blockedFor(ctx, spoke.binding.ProjectID, binding, credential, r.refusalNow(), version)
+}
+
+type retryTurnIdentity struct {
+	full, target [32]byte
+}
+
+type hubPullRetriesContextKey struct{}
+
+// hubPullRetryContext scopes the shared hub pull/watch cooldown to direct
+// pull requests inside syncDirectSpoke so per-credential ingest or claim
+// throttles never pause unrelated pulls, and pull cooldowns never block claims
+// or pushes.
+type hubPullRetryContext struct {
+	retries     *SyncRetries
+	interval    time.Duration
+	now         func() time.Time
+	pullSkipped atomic.Bool
+}
+
+func withHubPullRetries(ctx context.Context, pull *hubPullRetryContext) context.Context {
+	if pull == nil || pull.retries == nil {
+		return ctx
+	}
+	return context.WithValue(ctx, hubPullRetriesContextKey{}, pull)
+}
+
+func hubPullRetriesFromContext(ctx context.Context) *hubPullRetryContext {
+	pull, _ := ctx.Value(hubPullRetriesContextKey{}).(*hubPullRetryContext)
+	return pull
+}
+
+func (c *hubPullRetryContext) currentNow() time.Time {
+	if c != nil && c.now != nil {
+		return c.now()
+	}
+	return time.Now()
+}
+
+func (c *hubPullRetryContext) acquire(hubURL string, timeout time.Duration) (func(), bool, time.Time, hubProbe) {
+	if c == nil || c.retries == nil {
+		return func() {}, true, time.Time{}, hubProbe{}
+	}
+	return c.retries.acquireHubProbe(hubURL, c.currentNow(), max(2*timeout, 30*time.Second))
+}
+
+func (c *hubPullRetryContext) clear(hubURL string, probe hubProbe) {
+	if c == nil || c.retries == nil {
+		return
+	}
+	c.retries.clearHubUnavailable(hubURL, probe)
+}
+
+func (c *hubPullRetryContext) recordUnavailable(hubURL string, started uint64, retryAfter time.Duration) {
+	if c == nil || c.retries == nil {
+		return
+	}
+	c.retries.recordHubUnavailable(hubURL, started, retryAfter, c.interval, c.currentNow())
+}
+
+func (c *hubPullRetryContext) markSkipped() {
+	if c != nil {
+		c.pullSkipped.Store(true)
+	}
+}
+
+// retryIdentityAfterTurn fingerprints a refused or throttled turn, so the next
+// pass can tell whether anything changed since. The binding is read as the
+// turn left it, because a turn can change it, for example by recording an
+// upstream relay revocation. runSpoke calls this while it still holds the
+// project's sync lock, so a rebind that waits on that lock lands after the
+// fingerprint. The credential is the one the turn sent: a join that stores a
+// new token without the lock, while a request with the old token is in flight,
+// still differs from it, and the next pass tries the new token at once.
+func (r *Runner) retryIdentityAfterTurn(
+	ctx context.Context,
+	spoke activeSpokeBinding,
+	credential config.FederationCredential,
+	turnErr error,
+) (retryTurnIdentity, error) {
+	if reason, _, _ := classifySyncRetry(turnErr); reason == "" {
+		return retryTurnIdentity{}, nil
+	}
+	binding, err := r.DB.FederationBindingByProject(ctx, spoke.binding.ProjectID)
+	if err != nil {
+		return retryTurnIdentity{}, fmt.Errorf("reload federation binding for retry: %w", err)
+	}
+	full, err := syncRetryIdentity(binding, credential)
+	if err != nil {
+		return retryTurnIdentity{}, err
+	}
+	target, err := heldRetryIdentity(binding, credential)
+	return retryTurnIdentity{full: full, target: target}, err
+}
+
 // runSpoke gives one spoke a sync turn and reports whether that turn stopped
-// at its budget with deliveries still pending.
+// at its budget with deliveries still pending. A turn that ends with a
+// retryable hub refusal also returns the retry identity it used, read while
+// the turn still holds the project's sync lock.
 func (r *Runner) runSpoke(
 	ctx context.Context,
 	spoke activeSpokeBinding,
 	credentialStore config.FederationCredentialStore,
 	validateLease func(context.Context) error,
 	drain *activity.Lease,
-) (bool, error) {
+) (remaining bool, identity retryTurnIdentity, resultErr error) {
 	if err := validateFederationRunnerLease(ctx, validateLease); err != nil {
-		return false, err
+		return false, identity, err
 	}
 	finishSync, err := federationcoord.BeginSync(ctx,
 		federationcoord.Key(r.DB.InstanceUID(), spoke.binding.ProjectID), r.DB, spoke.binding.ProjectID)
 	if err != nil {
-		return false, fmt.Errorf("coordinate federation sync: %w", err)
+		return false, identity, fmt.Errorf("coordinate federation sync: %w", err)
 	}
 	defer finishSync()
 	binding, err := r.DB.FederationBindingByProject(ctx, spoke.binding.ProjectID)
 	if err != nil {
-		return false, err
+		return false, identity, err
 	}
 	if !binding.Enabled || binding.Role != db.FederationRoleSpoke {
-		return false, nil
+		return false, identity, nil
 	}
+	// turnCredential is the stored credential this turn sends to the hub.
+	var turnCredential config.FederationCredential
+	defer func() {
+		// Fingerprint before the result hook so the schedule belongs to
+		// the turn, not to a change made after it.
+		var identityErr error
+		identity, identityErr = r.retryIdentityAfterTurn(ctx, spoke, turnCredential, resultErr)
+		if identityErr != nil {
+			resultErr = errors.Join(resultErr, identityErr)
+		}
+		pullCtx := hubPullRetriesFromContext(ctx)
+		pullSkipped := pullCtx != nil && pullCtx.pullSkipped.Load()
+		if r.OnSpokeResult != nil && (resultErr != nil || !pullSkipped) && (!remaining || resultErr != nil) && !errors.Is(resultErr, errFederationRunnerLeaseInvalid) {
+			r.OnSpokeResult(spoke.binding.ProjectID, resultErr)
+		}
+	}()
+
+	ctx = withHubLongPolls(ctx, r.longPolls)
 	cred, _, err := credentialStore.FederationCredential(ctx, spoke.project.UID)
 	if err != nil {
-		return false, errors.Join(err, r.DB.RecordFederationSyncError(ctx, binding.ProjectID, err, time.Now().UTC()))
+		return false, identity, errors.Join(err, r.DB.RecordFederationSyncError(ctx, binding.ProjectID, err, time.Now().UTC()))
 	}
+	turnCredential = cred
 	cred = config.FederationTransportCredential(
 		binding.HubURL, binding.HubProjectID, binding.AllowInsecure, cred,
 	)
@@ -967,7 +1731,11 @@ func (r *Runner) runSpoke(
 	var errs []error
 	if err := retryPendingClaimsOnceWithFence(ctx, r.DB, binding, cred, opts, validateLease); err != nil {
 		if errors.Is(err, context.Canceled) || errors.Is(err, errFederationRunnerLeaseInvalid) {
-			return false, err
+			return false, identity, err
+		}
+		if hubAskedToWait(err) {
+			// The hub asked this binding to wait; replication waits too.
+			return false, identity, err
 		}
 		errs = append(errs, err)
 	}
@@ -981,25 +1749,26 @@ func (r *Runner) runSpoke(
 			r.OnPulledEventsFrom(projectID, events, fork)
 		}
 	}
-	remaining, syncErr := syncFederationOnceWithFence(ctx, r.DB, binding, cred, opts, onPulledEvents, validateLease)
+	remaining, syncErr := syncFederationOnceWithFence(ctx, r.DB, binding, cred, binding.PushEnabled, opts, onPulledEvents, validateLease, credentialStore)
 	if r.OnSyncComplete != nil {
 		r.OnSyncComplete()
 	}
 	if err := syncErr; err != nil {
 		if errors.Is(err, context.Canceled) || errors.Is(err, errFederationRunnerLeaseInvalid) {
-			return false, err
+			return false, identity, err
 		}
 		errs = append(errs, err)
 	}
-	if len(errs) == 0 {
+	pullCtx := hubPullRetriesFromContext(ctx)
+	if len(errs) == 0 && (pullCtx == nil || !pullCtx.pullSkipped.Load()) {
 		if err := validateFederationRunnerLease(ctx, validateLease); err != nil {
-			return false, err
+			return false, identity, err
 		}
 		if err := r.DB.ClearFederationSyncError(ctx, binding.ProjectID); err != nil {
 			errs = append(errs, err)
 		}
 	}
-	return remaining, errors.Join(errs...)
+	return remaining, identity, errors.Join(errs...)
 }
 
 // RetryPendingClaimsOnce retries offline spoke claim requests against their
@@ -1095,6 +1864,10 @@ func retryPendingClaimsOnceWithFence(
 				return err
 			}
 			errs = append(errs, err)
+			if hubAskedToWait(err) {
+				// Leave the remaining claims queued for the next turn.
+				break
+			}
 		}
 	}
 	if err := errors.Join(errs...); err != nil {
@@ -1110,13 +1883,17 @@ func retryPendingClaimsOnceWithFence(
 }
 
 func recordFederationSyncError(ctx context.Context, store db.Storage, projectID int64, syncErr error) error {
+	return recordFederationSyncErrorAt(ctx, store, projectID, syncErr, time.Now().UTC())
+}
+
+func recordFederationSyncErrorAt(ctx context.Context, store db.Storage, projectID int64, syncErr error, at time.Time) error {
 	if syncErr == nil {
 		return nil
 	}
 	if errors.Is(syncErr, context.Canceled) || errors.Is(syncErr, errFederationRunnerLeaseInvalid) {
 		return syncErr
 	}
-	if err := store.RecordFederationSyncError(ctx, projectID, syncErr, time.Now().UTC()); err != nil {
+	if err := store.RecordFederationSyncError(ctx, projectID, syncErr, at); err != nil {
 		return errors.Join(syncErr, err)
 	}
 	return syncErr
@@ -1178,7 +1955,9 @@ func retryPendingClaim(
 			}
 		}
 		if markErr := store.MarkPendingClaimAttempt(ctx, pending.RequestUID, err.Error(), now); markErr != nil {
-			return markErr
+			// Keep the hub's answer so a throttled claim still ends the
+			// turn and its Retry-After still counts.
+			return errors.Join(err, markErr)
 		}
 		return err
 	}
@@ -1286,18 +2065,34 @@ func monitorFederationRunnerLease(
 }
 
 func (r *Runner) run(ctx context.Context, validateLease func(context.Context) error) error {
-	interval := r.Interval
-	if interval <= 0 {
-		interval = 30 * time.Second
+	interval := r.effectiveInterval()
+	retries := r.Retries
+	if retries == nil {
+		retries = NewSyncRetries()
 	}
+	retries.reset()
+	// A runner that stops, such as a PostgreSQL leader waiting to win the
+	// lease back, no longer owns these schedules, so status stops showing
+	// them.
+	defer retries.reset()
 	debounce := r.Debounce
 	if debounce <= 0 {
 		debounce = 50 * time.Millisecond
 	}
 	ticker := time.NewTicker(interval)
 	defer ticker.Stop()
+	credentials := r.Credentials
+	if credentials == nil {
+		credentials = config.DefaultFederationCredentialStore()
+	}
+	polls := newHubLongPolls(ctx, r.DB, credentials, r.clientOpts(), interval, r.DrainAdmission, r.OnError, retries, r.refusalNow)
+	r.longPolls = polls
+	defer func() {
+		polls.stopAll()
+		r.longPolls = nil
+	}()
 	// pending holds the spokes whose last turn stopped at its budget; the next
-	// pass serves only them until a tick or wake widens it to every spoke.
+	// pass serves only them until a tick or external wake widens it to every spoke.
 	var pending map[int64]bool
 	for {
 		if validateLease != nil {
@@ -1305,7 +2100,8 @@ func (r *Runner) run(ctx context.Context, validateLease func(context.Context) er
 				return err
 			}
 		}
-		retry, denied, remaining, err := r.runOnce(ctx, validateLease, pending)
+		retry, denied, remaining, err := r.runOnce(ctx, validateLease, pending, retries)
+		polls.passCompleted()
 		if err != nil {
 			if errors.Is(err, context.Canceled) || errors.Is(err, errFederationRunnerLeaseInvalid) {
 				return err
@@ -1329,13 +2125,15 @@ func (r *Runner) run(ctx context.Context, validateLease func(context.Context) er
 		pending = remaining
 		if len(pending) > 0 {
 			// A budgeted turn left deliveries pending. Serve those spokes again
-			// now instead of after an interval; a tick or wake that has already
-			// arrived widens the pass to every spoke.
+			// now instead of after an interval. A held-poll answer adds its
+			// spoke; a tick or external wake selects every spoke.
 			select {
 			case <-ctx.Done():
 				return ctx.Err()
 			case <-ticker.C:
 				pending = nil
+			case <-polls.changed:
+				pending = polls.takeChanged(pending)
 			case <-r.Wake:
 				pending = nil
 			default:
@@ -1346,14 +2144,176 @@ func (r *Runner) run(ctx context.Context, validateLease func(context.Context) er
 		case <-ctx.Done():
 			return ctx.Err()
 		case <-ticker.C:
+		case <-polls.changed:
+			pending = polls.takeChanged(nil)
 		case <-r.Wake:
-			timer := time.NewTimer(debounce)
+			timer := r.newDebounceTimer(debounce)
 			select {
 			case <-ctx.Done():
 				timer.Stop()
 				return ctx.Err()
-			case <-timer.C:
+			case <-timer.C():
 			}
 		}
 	}
+}
+
+// Supplemental proofs use joined credentials without crossing their configured
+// hub origins. Offline events and concurrent moves can encounter an ownership
+// change the sender has not pulled, so proofs include eligible same-hub projects.
+func federationMoveSourceTokens(ctx context.Context, store db.Storage, credentials config.FederationCredentialStore, destination db.FederationBinding, hubURL string, events []db.Event, opts clientpkg.Opts) (map[string]string, error) {
+	var tokens map[string]string
+	var projectUIDs []string
+	requiredSources := map[string]bool{}
+	issueWork := false
+	for _, event := range events {
+		if event.Type != "issue.moved" {
+			issueWork = issueWork || strings.HasPrefix(event.Type, "issue.")
+			if event.Type == "cron.run.observed" || event.Type == "cron.run.snapshot" {
+				issueUID, _ := db.StringValue(db.PayloadMap([]byte(event.Payload))["issue_uid"])
+				issueWork = issueWork || issueUID != ""
+			}
+			continue
+		}
+		issueWork = true
+		fromUID, _ := db.StringValue(db.PayloadMap([]byte(event.Payload))["from_project_uid"])
+		if fromUID == "" {
+			return nil, db.ErrFederationIngestValidation
+		}
+		projectUIDs = append(projectUIDs, fromUID)
+		requiredSources[fromUID] = true
+	}
+	destinationBase, err := httpurl.CanonicalHTTPBaseURL(hubURL)
+	if err != nil {
+		return nil, err
+	}
+	var linkProjects map[int64]bool
+	if issueWork {
+		bindings, err := store.ListFederationBindings(ctx)
+		if err != nil {
+			return nil, err
+		}
+		for _, binding := range bindings {
+			if binding.ProjectID == destination.ProjectID || binding.Role != db.FederationRoleSpoke || binding.RelayConfig != nil || !binding.Enabled || !binding.PushEnabled || binding.HubProjectUID == "" {
+				continue
+			}
+			base, err := httpurl.CanonicalHTTPBaseURL(binding.HubURL)
+			if err != nil || base != destinationBase {
+				continue
+			}
+			if binding.Actor != destination.Actor {
+				if linkProjects == nil {
+					linkProjects, err = directLinkProjects(ctx, store, events)
+					if err != nil {
+						return nil, err
+					}
+				}
+				if !linkProjects[binding.ProjectID] {
+					continue
+				}
+			}
+			project, err := store.ProjectByUID(ctx, binding.HubProjectUID)
+			if err != nil {
+				return nil, err
+			}
+			if project.DeletedAt == nil {
+				projectUIDs = append(projectUIDs, project.UID)
+			}
+		}
+	}
+	for _, fromUID := range projectUIDs {
+		if _, known := tokens[fromUID]; known {
+			continue
+		}
+		project, err := store.ProjectByUID(ctx, fromUID)
+		if err != nil {
+			return nil, err
+		}
+		source, err := store.FederationBindingByProject(ctx, project.ID)
+		if err != nil {
+			return nil, err
+		}
+		if project.DeletedAt != nil || source.Role != db.FederationRoleSpoke || !source.Enabled || !source.PushEnabled || source.HubProjectUID != fromUID || (source.Actor != destination.Actor && (requiredSources[fromUID] || source.RelayConfig != nil || !linkProjects[source.ProjectID])) {
+			return nil, db.ErrFederationMoveSourceUnauthorized
+		}
+		sourceURL, err := httpurl.CanonicalHTTPBaseURL(source.HubURL)
+		if err != nil || sourceURL != destinationBase {
+			return nil, errors.New("move source binding origin or path differs from destination")
+		}
+		credential, found, err := credentials.FederationCredential(ctx, fromUID)
+		if err != nil {
+			return nil, err
+		}
+		if !found || credential.Token == "" {
+			continue
+		}
+		if credential.LeavePending || credential.RelayEnrollmentPending {
+			if requiredSources[fromUID] {
+				return nil, db.ErrFederationMoveSourceUnauthorized
+			}
+			continue
+		}
+		if credential.HubProjectID != 0 && credential.HubProjectID != source.HubProjectID {
+			return nil, errors.New("move source credential project differs from binding")
+		}
+		if credential.Actor != "" && credential.Actor != source.Actor {
+			return nil, db.ErrFederationMoveSourceUnauthorized
+		}
+		credentialURL := credential.HubURL
+		if credentialURL == "" {
+			credentialURL = source.HubURL
+		}
+		credentialBase, err := httpurl.CanonicalHTTPBaseURL(credentialURL)
+		if err != nil {
+			return nil, errors.New("move source credential origin is invalid")
+		}
+		if credentialBase != sourceURL {
+			return nil, errors.New("move source credential origin or path differs from binding")
+		}
+		// Validate the source's own plaintext policy before including its token.
+		// The destination credential's opt-in does not authorize source transport.
+		sourceCredential := config.FederationTransportCredential(source.HubURL, source.HubProjectID, source.AllowInsecure, credential)
+		sourceClient, err := clientpkg.NewHTTPClientForTarget(ctx, sourceURL, clientpkg.TargetAuth{
+			Token: sourceCredential.Token, AllowInsecure: sourceCredential.AllowInsecure,
+			TrustPrivateNetwork: config.ResolvedBearerTrustPrivateNetwork(),
+		}, opts)
+		if err != nil {
+			return nil, err
+		}
+		if sourceCredential.Signing != nil {
+			if err := federationsigning.ConfigureClient(sourceClient, sourceURL, sourceCredential.Token, *sourceCredential.Signing); err != nil {
+				return nil, err
+			}
+		}
+		if tokens == nil {
+			tokens = map[string]string{}
+		}
+		tokens[fromUID] = credential.Token
+	}
+	return tokens, nil
+}
+
+// Only explicit link peers can use credentials with a different project actor.
+func directLinkProjects(ctx context.Context, store db.Storage, events []db.Event) (map[int64]bool, error) {
+	peers := map[string]bool{}
+	for _, event := range events {
+		additions, err := db.DirectLinkPeers(db.FoldEvent{Type: event.Type, UID: event.UID, IssueUID: db.EventIssueUID(event.IssueUID), Payload: []byte(event.Payload)})
+		if err != nil {
+			return nil, err
+		}
+		maps.Copy(peers, additions)
+	}
+	projects := map[int64]bool{}
+	for uid := range peers {
+		// Ingest checks the project of a retained issue even after a soft delete.
+		issue, err := store.IssueByUID(ctx, uid, db.IncludeDeletedYes)
+		if errors.Is(err, db.ErrNotFound) {
+			continue
+		}
+		if err != nil {
+			return nil, err
+		}
+		projects[issue.ProjectID] = true
+	}
+	return projects, nil
 }

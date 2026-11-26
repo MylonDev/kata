@@ -77,6 +77,7 @@ type ReconcilerConfig struct {
 	Clock            Clock
 	Wake             func()
 	ProjectEventSink func(db.Event)
+	ProjectResetSink func(projectID, cursor int64)
 	// ProjectEventSinkFrom takes precedence over ProjectEventSink when set.
 	// Its fork source is nil when the attempt has no parent activity lease.
 	ProjectEventSinkFrom func(db.Event, activity.Admission)
@@ -117,6 +118,7 @@ type Reconciler struct {
 	clock                Clock
 	wake                 func()
 	projectEventSink     func(db.Event)
+	projectResetSink     func(projectID, cursor int64)
 	projectEventSinkFrom func(db.Event, activity.Admission)
 	drainAdmission       activity.WaitableAdmission
 	logger               *log.Logger
@@ -142,6 +144,7 @@ func NewReconciler(cfg ReconcilerConfig) *Reconciler {
 		clock:                clock,
 		wake:                 cfg.Wake,
 		projectEventSink:     cfg.ProjectEventSink,
+		projectResetSink:     cfg.ProjectResetSink,
 		projectEventSinkFrom: cfg.ProjectEventSinkFrom,
 		drainAdmission:       cfg.DrainAdmission,
 		logger:               cfg.Logger,
@@ -292,7 +295,7 @@ func (r *Reconciler) reconcile(ctx context.Context, target Target, drain *activi
 	}
 	return reconcileMapping(
 		ctx, r.store, r.credentials, hub, target.Catalog, target.Mapping, r.wake,
-		projectEventSink,
+		projectEventSink, r.projectResetSink,
 	)
 }
 
@@ -423,10 +426,15 @@ func laterTime(current, candidate *time.Time) *time.Time {
 }
 
 func doubledDelay(delay time.Duration) time.Duration {
-	if delay >= maxRetryDelay/2 {
-		return maxRetryDelay
+	return doubledDelayTo(delay, maxRetryDelay)
+}
+
+// doubledDelayTo doubles delay without passing limit or overflowing.
+func doubledDelayTo(delay, limit time.Duration) time.Duration {
+	if delay >= limit/2 {
+		return limit
 	}
-	return min(delay*2, maxRetryDelay)
+	return min(delay*2, limit)
 }
 
 type wallClock struct{}
@@ -458,7 +466,7 @@ func ReconcileMapping(
 	mapping config.FederationProjectConfig,
 	wake func(),
 ) error {
-	return reconcileMapping(ctx, store, credentials, hub, catalog, mapping, wake, nil)
+	return reconcileMapping(ctx, store, credentials, hub, catalog, mapping, wake, nil, nil)
 }
 
 func reconcileMapping(
@@ -470,9 +478,10 @@ func reconcileMapping(
 	mapping config.FederationProjectConfig,
 	wake func(),
 	projectEventSink func(db.Event),
+	projectResetSink func(projectID, cursor int64),
 ) error {
 	if mapping.CredentialProvider != nil {
-		return reconcileProviderMapping(ctx, store, credentials, catalog, mapping, wake, projectEventSink)
+		return reconcileProviderMapping(ctx, store, credentials, catalog, mapping, wake, projectEventSink, projectResetSink)
 	}
 	if store == nil || credentials == nil || hub == nil ||
 		mapping.Hub != catalog.Name ||
@@ -550,7 +559,7 @@ func reconcileMapping(
 	}
 	reservationChanged, err := convergeLocalMapping(
 		ctx, store, credentials, wake, mapping, preflight, enrollment.credential,
-		projectEventSink,
+		projectEventSink, projectResetSink,
 	)
 	if !reservationChanged || err == nil {
 		return err
@@ -857,7 +866,32 @@ func preflightMapping(
 	preflight.allowInsecure = allowInsecure
 	preflight.capabilities = capabilities
 
-	localProject, createdEvent, err := resolveOrCreateLocalProject(ctx, store, mapping.SpokeProject)
+	localProject, err := store.ProjectByName(ctx, mapping.SpokeProject)
+	if err != nil && !errors.Is(err, db.ErrNotFound) {
+		return preflight, reconcileError(ErrLocalStorage, "resolve local federation project")
+	}
+	var resolvedHubProject HubProject
+	var resolveErr error
+	hubResolved := localProject.ID == 0
+	if hubResolved {
+		resolvedHubProject, resolveErr = hub.ResolveProject(ctx, mapping.HubProject)
+		if resolveErr != nil && !hubProjectNotFound(resolveErr) {
+			return preflight, safeHubError(resolveErr)
+		}
+		if resolveErr == nil {
+			if err := validateResolvedHubProject(resolvedHubProject); err != nil {
+				return preflight, err
+			}
+			localProject, err = retainedMappingProject(ctx, store, resolvedHubProject.UID, mapping.SpokeProject)
+			if err != nil {
+				return preflight, err
+			}
+		}
+	}
+	var createdEvent *db.Event
+	if localProject.ID == 0 {
+		localProject, createdEvent, err = resolveOrCreateLocalProject(ctx, store, mapping.SpokeProject)
+	}
 	if err != nil {
 		return preflight, err
 	}
@@ -886,13 +920,15 @@ func preflightMapping(
 	preflight.managedReservation = managedReservation
 	preflight.hasReservation = hasManagedReservation
 
-	resolvedHubProject, resolveErr := hub.ResolveProject(ctx, mapping.HubProject)
+	if !hubResolved {
+		resolvedHubProject, resolveErr = hub.ResolveProject(ctx, mapping.HubProject)
+	}
 	hubProjectExists := resolveErr == nil
-	var credentialState credentialLookup
-	credentialStateRead := false
 	if resolveErr != nil && !hubProjectNotFound(resolveErr) {
 		return preflight, safeHubError(resolveErr)
 	}
+	var credentialState credentialLookup
+	credentialStateRead := false
 	if !hubProjectExists {
 		if hasBinding {
 			return preflight,
@@ -1134,6 +1170,7 @@ func convergeLocalMapping(
 	preflight mappingPreflight,
 	credential config.FederationCredential,
 	projectEventSink func(db.Event),
+	projectResetSink func(projectID, cursor int64),
 ) (bool, error) {
 	if preflight.hasBinding &&
 		preflight.credential.credential.ManagedByConfig &&
@@ -1151,6 +1188,7 @@ func convergeLocalMapping(
 		PushEnabled:          true,
 		AdoptExisting:        true,
 		ProjectEventSink:     projectEventSink,
+		ProjectResetSink:     projectResetSink,
 	}
 	if preflight.credential.key != "" &&
 		preflight.credential.key != preflight.hubProject.UID {
@@ -1254,6 +1292,32 @@ func reserveManagedFederationCredential(
 	default:
 		return reconcileError(ErrLocalStorage, "reserve federation enrollment credential")
 	}
+}
+
+func retainedMappingProject(ctx context.Context, store db.Storage, uid, name string) (db.Project, error) {
+	named, err := store.ProjectByNameIncludingArchived(ctx, name)
+	if err == nil && named.UID != uid {
+		return db.Project{}, nil
+	}
+	if err != nil && !errors.Is(err, db.ErrNotFound) {
+		return db.Project{}, reconcileError(ErrLocalStorage, "resolve local federation project")
+	}
+	project, err := store.ProjectByUID(ctx, uid)
+	if errors.Is(err, db.ErrNotFound) {
+		return db.Project{}, nil
+	}
+	if err != nil {
+		return db.Project{}, reconcileError(ErrLocalStorage, "check local federation project UID ownership")
+	}
+	retained, err := store.IsFederationRetainedProject(ctx, uid)
+	if err != nil {
+		return db.Project{}, reconcileError(ErrLocalStorage, "check retained federation project")
+	}
+	// The marker stays until the placeholder is bound, so it may be restored.
+	if retained {
+		return project, nil
+	}
+	return db.Project{}, reconcileError(ErrBindingConflict, "hub project UID belongs to another local project")
 }
 
 func resolveOrCreateLocalProject(
