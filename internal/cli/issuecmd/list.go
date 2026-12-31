@@ -412,8 +412,8 @@ func resolveListParentUID(
 		response, callErr := apiClient.ShowIssueByUIDWithResponse(ctx, &generated.ShowIssueByUIDRequestOptions{
 			PathParams: &generated.ShowIssueByUIDPath{UID: parsed.ULID},
 		})
-		if err := cli.ExternalCLITransportError(response, callErr); err != nil {
-			return "", err
+		if response == nil {
+			return "", cli.ExternalCLITransportError(response, callErr)
 		}
 		if err := cli.ExternalCLIResponseError(response.StatusCode, response.Body, callErr); err != nil {
 			return "", err
