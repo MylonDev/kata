@@ -15,6 +15,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"go.kenn.io/kata/internal/db"
+	"go.kenn.io/kata/internal/teammate/selection"
 	"go.kenn.io/kata/internal/uid"
 )
 
@@ -71,6 +72,19 @@ func checkProjectAliases(t *testing.T, store db.Storage) error {
 	}
 	require.Len(t, secondAliases, 1)
 	assert.Equal(t, second.ID, secondAliases[0].ProjectID)
+
+	batched, err := store.BatchProjectAliases(ctx)
+	if err != nil {
+		return fmt.Errorf("batch project aliases: %w", err)
+	}
+	assert.Empty(t, batched[first.ID])
+	assert.Equal(t, secondAliases, batched[second.ID])
+
+	scopedAliases, err := store.BatchProjectAliases(db.WithAuthorizedProjects(ctx, []string{first.UID}))
+	if err != nil {
+		return fmt.Errorf("scoped batch project aliases: %w", err)
+	}
+	assert.Empty(t, scopedAliases)
 
 	_, err = store.AliasByID(ctx, alias.ID+100000)
 	assert.ErrorIs(t, err, db.ErrNotFound)
@@ -130,7 +144,7 @@ func checkInstanceCreatedAt(t *testing.T, store db.Storage) error {
 	// NewInstance keeps the target identity, so it keeps the target's creation time too.
 	sourceCreatedAt := "2020-01-02T03:04:05Z"
 	if err := store.ImportReplay(ctx, []db.ImportRecord{
-		&db.MetaKV{Key: "instance_uid", Value: replayInstanceUID},
+		&db.MetaKV{Key: "instance_uid", Value: ReplayInstanceUID},
 		&db.MetaKV{Key: db.MetaKeyInstanceCreatedAt, Value: sourceCreatedAt},
 	}, db.ImportOptions{NewInstance: true}); err != nil {
 		return fmt.Errorf("new-instance replay: %w", err)
@@ -143,12 +157,12 @@ func checkInstanceCreatedAt(t *testing.T, store db.Storage) error {
 
 	// A restored identity carries the source's creation time.
 	if err := store.ImportReplay(ctx, []db.ImportRecord{
-		&db.MetaKV{Key: "instance_uid", Value: replayInstanceUID},
+		&db.MetaKV{Key: "instance_uid", Value: ReplayInstanceUID},
 		&db.MetaKV{Key: db.MetaKeyInstanceCreatedAt, Value: sourceCreatedAt},
 	}, db.ImportOptions{}); err != nil {
 		return fmt.Errorf("restore replay: %w", err)
 	}
-	assert.Equal(t, replayInstanceUID, store.InstanceUID())
+	assert.Equal(t, ReplayInstanceUID, store.InstanceUID())
 	got, err = store.InstanceCreatedAt(ctx)
 	if err != nil {
 		return err
@@ -175,7 +189,7 @@ func checkInstanceCreatedAt(t *testing.T, store db.Storage) error {
 	// A target without a creation time keeps none when a new-instance replay
 	// supplies the source's.
 	if err := store.ImportReplay(ctx, []db.ImportRecord{
-		&db.MetaKV{Key: "instance_uid", Value: replayInstanceUID},
+		&db.MetaKV{Key: "instance_uid", Value: ReplayInstanceUID},
 		&db.MetaKV{Key: db.MetaKeyInstanceCreatedAt, Value: sourceCreatedAt},
 	}, db.ImportOptions{NewInstance: true}); err != nil {
 		return fmt.Errorf("legacy new-instance replay: %w", err)
@@ -463,6 +477,36 @@ func checkIdempotency(t *testing.T, store db.Storage) error {
 	assert.True(t, changed)
 	assert.Equal(t, "closed", closed.Status)
 	require.NotEmpty(t, closeEvents)
+	var closePayload map[string]any
+	require.NoError(t, json.Unmarshal([]byte(closeEvents[0].Payload), &closePayload))
+	assert.NotContains(t, closePayload, "actor_subject")
+	for _, tc := range []struct {
+		name, subject, want string
+	}{
+		{"valid", " subject / exact ", " subject / exact "},
+		{"invalid UTF-8", "bad\xff", ""},
+		{"NUL", "nul\x00x", ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			issue, _, err := store.CreateIssue(ctx, db.CreateIssueParams{
+				ProjectID: project.ID, Title: "close subject", Author: "conformance-agent",
+			})
+			require.NoError(t, err)
+			_, events, changed, err := store.CloseIssueGuarded(ctx, db.CloseIssueParams{
+				IssueID: issue.ID, Reason: "wontfix", Actor: "conformance-agent", ActorSubject: tc.subject,
+			})
+			require.NoError(t, err)
+			require.True(t, changed)
+			require.NotEmpty(t, events)
+			var payload map[string]any
+			require.NoError(t, json.Unmarshal([]byte(events[0].Payload), &payload))
+			if tc.want == "" {
+				assert.NotContains(t, payload, "actor_subject")
+			} else {
+				assert.Equal(t, tc.want, payload["actor_subject"])
+			}
+		})
+	}
 	closeMatch, err := store.LookupIssueMutationIdempotency(
 		ctx, project.ID, "issue.closed", "close-request-1", since)
 	if err != nil {
@@ -658,7 +702,7 @@ func checkPurgeReset(t *testing.T, store db.Storage) error {
 
 	_, err = store.IssueByUID(ctx, issue.UID, db.IncludeDeletedYes)
 	assert.ErrorIs(t, err, db.ErrNotFound)
-	purgeRecords, err := collectExport(store.ExportPurgeLog(ctx, db.ExportFilter{ProjectID: &project.ID}))
+	purgeRecords, err := CollectExport(store.ExportPurgeLog(ctx, db.ExportFilter{ProjectID: &project.ID}))
 	if err != nil {
 		return err
 	}
@@ -667,7 +711,7 @@ func checkPurgeReset(t *testing.T, store db.Storage) error {
 	assert.Equal(t, project.UID, *purgeRecords[0].ProjectUID)
 	assert.Equal(t, "purge me", purgeRecords[0].IssueTitle)
 	assert.Equal(t, "conformance-agent", purgeRecords[0].Actor)
-	if _, err := collectExport(store.ExportSequences(ctx)); err != nil {
+	if _, err := CollectExport(store.ExportSequences(ctx)); err != nil {
 		return err
 	}
 	return nil
@@ -772,7 +816,7 @@ func checkProjectLifecycle(t *testing.T, store db.Storage) error {
 	assert.Positive(t, reset)
 	_, err = store.ProjectByID(ctx, project.ID)
 	assert.ErrorIs(t, err, db.ErrNotFound)
-	projectPurgeRecords, err := collectExport(store.ExportProjectPurgeLog(ctx, db.ExportFilter{ProjectID: &project.ID}))
+	projectPurgeRecords, err := CollectExport(store.ExportProjectPurgeLog(ctx, db.ExportFilter{ProjectID: &project.ID}))
 	if err != nil {
 		return err
 	}
@@ -875,10 +919,10 @@ func checkIssueLifecycle(t *testing.T, store db.Storage) error {
 		time.Date(2050, 1, 1, 0, 0, 1, 0, time.UTC),
 		time.Date(2050, 1, 1, 0, 0, 0, 0, time.UTC),
 	} {
-		event := newRemoteEvent(t, project, &issue.UID, "issue.updated", "conformance-agent",
+		event := NewRemoteEvent(t, project, &issue.UID, "issue.updated", "conformance-agent",
 			originUID, createdAt.UnixMilli(), jsontext.Value(`{"title":"relayed title"}`))
 		event.CreatedAt = createdAt
-		event.ContentHash = remoteEventHash(t, event)
+		event.ContentHash = RemoteEventHash(t, event)
 		inserted, err := store.InsertRemoteEvent(ctx, project.ID, event)
 		require.NoError(t, err)
 		require.True(t, inserted)
@@ -904,13 +948,20 @@ func checkIssueLifecycle(t *testing.T, store db.Storage) error {
 	assert.Equal(t, "open", reopened.Status)
 	require.NotNil(t, reopenEvent)
 
-	deleted, deleteEvent, changed, err := store.SoftDeleteIssue(ctx, issue.ID, "conformance-agent")
+	deleted, deleteEvent, changed, err := store.SoftDeleteIssue(ctx, issue.ID, "conformance-agent", "duplicate of the import task")
 	if err != nil {
 		return fmt.Errorf("soft delete issue: %w", err)
 	}
 	assert.True(t, changed)
 	require.NotNil(t, deleted.DeletedAt)
 	require.NotNil(t, deleteEvent)
+	var deletePayload struct {
+		DeletedAt string `json:"deleted_at"`
+		Reason    string `json:"reason"`
+	}
+	require.NoError(t, json.Unmarshal([]byte(deleteEvent.Payload), &deletePayload))
+	assert.NotEmpty(t, deletePayload.DeletedAt)
+	assert.Equal(t, "duplicate of the import task", deletePayload.Reason)
 	_, err = store.IssueByShortID(ctx, project.ID, issue.ShortID, db.IncludeDeletedNo)
 	assert.ErrorIs(t, err, db.ErrNotFound)
 	for _, lookupCtx := range []context.Context{ctx, db.WithAuthorizedProjects(ctx, []string{project.UID})} {
@@ -1008,7 +1059,7 @@ func checkEventQueries(t *testing.T, store db.Storage) error {
 		return fmt.Errorf("create project: %w", err)
 	}
 	since := time.Now().Add(-time.Minute)
-	_, event, err := store.CreateIssue(ctx, db.CreateIssueParams{
+	issue, event, err := store.CreateIssue(ctx, db.CreateIssueParams{
 		ProjectID: project.ID, Title: "event query", Author: "conformance-agent",
 	})
 	if err != nil {
@@ -1053,6 +1104,44 @@ func checkEventQueries(t *testing.T, store db.Storage) error {
 		return fmt.Errorf("max baseline event id: %w", err)
 	}
 	assert.Zero(t, baselineMax)
+	target, err := store.CreateProject(ctx, "move-target")
+	require.NoError(t, err)
+	_, err = store.MoveIssueProject(ctx, db.MoveIssueProjectIn{
+		IssueID: issue.ID, FromProjectID: project.ID, ToProjectID: target.ID, IfMatchRev: issue.Revision, Actor: "conformance-agent",
+	})
+	require.NoError(t, err)
+	for _, tc := range []struct {
+		include, exclude []string
+		want             string
+	}{
+		{[]string{"issue.cr"}, nil, "issue.created"},
+		{[]string{"issue.", "project."}, []string{"project", "issue.c"}, "issue.moved"},
+		{nil, []string{"project.", "issue."}, ""},
+		{[]string{"issue_c", "issue%c", "ISSUE."}, nil, ""},
+	} {
+		filter := db.EventTypeFilter{Prefixes: tc.include, ExcludePrefixes: tc.exclude}
+		rows, err := store.EventsAfter(ctx, db.EventsAfterParams{ProjectID: project.ID, TypeFilter: filter, Limit: 1})
+		require.NoError(t, err)
+		if tc.want == "" {
+			require.Empty(t, rows)
+		} else {
+			require.Len(t, rows, 1)
+			require.Equal(t, tc.want, rows[0].Type)
+		}
+	}
+
+	origin, err := uid.New()
+	require.NoError(t, err)
+	reset := NewRemoteEvent(t, project, nil, db.ProjectScopeResetEventType, "conformance-agent", origin, 1, jsontext.Value(`{}`))
+	_, err = store.InsertRemoteEvent(ctx, project.ID, reset)
+	require.NoError(t, err)
+	rows, err := store.EventsAfter(ctx, db.EventsAfterParams{
+		ProjectID: project.ID, Limit: 1,
+		TypeFilter: db.EventTypeFilter{Prefixes: []string{"cron."}, ExcludePrefixes: []string{"sync."}},
+	})
+	require.NoError(t, err)
+	require.Len(t, rows, 1)
+	require.Equal(t, reset.EventUID, rows[0].UID)
 	return nil
 }
 
@@ -1151,6 +1240,27 @@ func checkIssueCreateEnvelope(t *testing.T, store db.Storage) error {
 	}
 	require.Len(t, metadataMatches, 1)
 	assert.Equal(t, stringMetadataIssue.ID, metadataMatches[0].ID)
+	closed := map[string]int64{}
+	for _, estimate := range []string{"3", "5"} {
+		issue, _, err := store.CreateIssue(ctx, db.CreateIssueParams{
+			ProjectID: project.ID, Title: "closed metadata " + estimate, Author: "conformance-agent",
+			Metadata: map[string]jsontext.Value{"estimate": jsontext.Value(`"` + estimate + `"`)},
+		})
+		require.NoError(t, err)
+		_, _, _, err = store.CloseIssue(ctx, issue.ID, "done", "conformance-agent", "", nil)
+		require.NoError(t, err)
+		closed[estimate] = issue.ID
+	}
+	// A closed issue keeps its metadata, and both filters apply together.
+	for status, want := range map[string]int64{"open": stringMetadataIssue.ID, "closed": closed["3"]} {
+		metadataMatches, err = store.ListIssues(ctx, db.ListIssuesParams{
+			ProjectID: project.ID, Status: status,
+			Meta: []db.MetaFilter{{Key: "estimate", Value: "3", HasValue: true}},
+		})
+		require.NoError(t, err)
+		require.Len(t, metadataMatches, 1, status)
+		assert.Equal(t, want, metadataMatches[0].ID, status)
+	}
 
 	before, err := store.MaxEventID(ctx)
 	if err != nil {
@@ -1465,12 +1575,13 @@ func checkExpiredAssignmentAttentionHandoff(t *testing.T, store db.Storage) erro
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			issue, claim := claimed(t, tc.name, tc.attention)
-			events, err := store.ExpireAssignments(ctx, db.ExpireAssignmentsParams{ProjectID: project.ID, Now: base.Add(2 * time.Minute)})
+			events, err := store.ExpireAssignments(selection.WithRequest(ctx, "worker-1"), db.ExpireAssignmentsParams{ProjectID: project.ID, Now: base.Add(2 * time.Minute)})
 			require.NoError(t, err)
 			if tc.flip {
 				require.Len(t, events, 2)
 				assert.Equal(t, "issue.metadata_updated", events[1].Type)
 				assert.Equal(t, "system", events[1].Actor)
+				assert.NotContains(t, events[1].Payload, "attributed_teammate")
 			} else {
 				require.Len(t, events, 1)
 			}

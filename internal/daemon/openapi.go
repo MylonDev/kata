@@ -3,23 +3,17 @@ package daemon
 import (
 	"encoding/json/jsontext"
 	"fmt"
-	"reflect"
 	"strconv"
 	"strings"
 
 	"github.com/danielgtaylor/huma/v2"
+	"go.kenn.io/kit/humaschema"
 
-	"go.kenn.io/kata/internal/api"
+	"go.kenn.io/kata/internal/daemon/httpd"
 )
 
-// APISchemaVersion is the version stamped into the daemon's OpenAPI document
-// (info.version). It tracks the HTTP API contract, not the build version, so
-// the committed schema artifact stays stable across builds and is bumped
-// deliberately when the wire contract changes.
-const APISchemaVersion = "0.71.0"
-
 // OpenAPIDocument builds the daemon's complete OpenAPI model by wiring every
-// route through NewServer with a zero ServerConfig. It binds no listener and
+// route through NewServer with a zero Config. It binds no listener and
 // needs no database: route handlers capture the config but are never invoked
 // here, so the registration alone is enough to materialize the schema. Because
 // it reuses NewServer, the emitted document reflects the daemon's real Huma
@@ -70,7 +64,7 @@ func allowEmptyFederationJoinClientStrings(doc *huma.OpenAPI) {
 }
 
 func baseOpenAPIDocument() *huma.OpenAPI {
-	doc := NewServer(ServerConfig{}).API().OpenAPI()
+	doc := NewServer(httpd.Config{}).API().OpenAPI()
 	applyDocumentPostProcessing(doc)
 	return doc
 }
@@ -188,7 +182,7 @@ func replaceStrictResponseAdditionalProperties(doc *huma.OpenAPI, replacement an
 		return
 	}
 	reg := doc.Components.Schemas
-	ops := documentOperations(doc)
+	ops := httpd.DocumentOperations(doc)
 	strict := requestReachableSchemas(ops, reg)
 	copies := map[*huma.Schema]*huma.Schema{}
 	refs := map[string]string{}
@@ -275,110 +269,20 @@ func replaceStrictResponseAdditionalProperties(doc *huma.OpenAPI, replacement an
 // response is never silently loosened. Relay transport shares request/response
 // types while retaining strict request validation.
 func requestReachableSchemas(ops []*huma.Operation, reg huma.Registry) map[*huma.Schema]struct{} {
-	strict := map[*huma.Schema]struct{}{}
-	seen := map[*huma.Schema]struct{}{}
+	var roots []*huma.Schema
 	for _, op := range ops {
 		if op.RequestBody == nil {
 			continue
 		}
-		for _, mt := range op.RequestBody.Content {
-			walkSchemaTree(mt.Schema, reg, seen, func(schema *huma.Schema) {
-				strict[schema] = struct{}{}
-			})
+		for _, media := range op.RequestBody.Content {
+			roots = append(roots, media.Schema)
 		}
 	}
+	strict := map[*huma.Schema]struct{}{}
+	humaschema.Walk(reg, roots, func(schema *huma.Schema) {
+		strict[schema] = struct{}{}
+	})
 	return strict
-}
-
-// documentOperations returns every operation defined across the document's paths.
-func documentOperations(doc *huma.OpenAPI) []*huma.Operation {
-	var ops []*huma.Operation
-	for _, item := range doc.Paths {
-		if item == nil {
-			continue
-		}
-		for _, op := range []*huma.Operation{
-			item.Get, item.Put, item.Post, item.Delete,
-			item.Options, item.Head, item.Patch, item.Trace,
-		} {
-			if op != nil {
-				ops = append(ops, op)
-			}
-		}
-	}
-	return ops
-}
-
-// applyErrorEnvelopeResponses replaces Huma's process-global default error
-// model in this API's document only. Runtime framework errors are converted by
-// api.TransformHumaError; keeping the same transformation local here preserves
-// the published wire contract without changing other Huma APIs in the process.
-func applyErrorEnvelopeResponses(doc *huma.OpenAPI) {
-	if doc == nil || doc.Components == nil || doc.Components.Schemas == nil {
-		return
-	}
-
-	registry := doc.Components.Schemas
-	errorSchema := registry.Schema(reflect.TypeFor[api.ErrorEnvelope](), true, "ErrorEnvelope")
-	for _, operation := range documentOperations(doc) {
-		for code, response := range operation.Responses {
-			status, err := strconv.Atoi(code)
-			if code != "default" && (err != nil || status < 400) {
-				continue
-			}
-			response.Content = map[string]*huma.MediaType{
-				"application/json": {Schema: errorSchema},
-			}
-		}
-	}
-
-	// These framework schemas are no longer referenced after every error
-	// response is rewritten. Do not leak unrelated Huma error components into
-	// Kata's committed API artifact.
-	delete(registry.Map(), "ErrorDetail")
-	delete(registry.Map(), "ErrorModel")
-}
-
-// walkSchemaTree visits schema and every schema reachable from it, resolving
-// component $refs through reg and guarding against cycles with seen.
-func walkSchemaTree(
-	schema *huma.Schema,
-	reg huma.Registry,
-	seen map[*huma.Schema]struct{},
-	visit func(*huma.Schema),
-) {
-	if schema == nil {
-		return
-	}
-	if schema.Ref != "" {
-		walkSchemaTree(reg.SchemaFromRef(schema.Ref), reg, seen, visit)
-		return
-	}
-	if _, ok := seen[schema]; ok {
-		return
-	}
-	seen[schema] = struct{}{}
-	visit(schema)
-	for _, child := range schemaChildren(schema) {
-		walkSchemaTree(child, reg, seen, visit)
-	}
-}
-
-// schemaChildren returns the subschemas directly nested in schema. Nil entries
-// (an absent items or not) are harmless: walkSchemaTree skips them.
-func schemaChildren(schema *huma.Schema) []*huma.Schema {
-	children := make([]*huma.Schema, 0, len(schema.Properties)+len(schema.OneOf)+len(schema.AnyOf)+len(schema.AllOf)+3)
-	for _, prop := range schema.Properties {
-		children = append(children, prop)
-	}
-	children = append(children, schema.Items, schema.Not)
-	if sub, ok := schema.AdditionalProperties.(*huma.Schema); ok {
-		children = append(children, sub)
-	}
-	children = append(children, schema.OneOf...)
-	children = append(children, schema.AnyOf...)
-	children = append(children, schema.AllOf...)
-	return children
 }
 
 func applyArrayQueryParamEncoding(doc *huma.OpenAPI) {

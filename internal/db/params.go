@@ -3,7 +3,10 @@ package db
 import (
 	"context"
 	"encoding/json/jsontext"
+	"slices"
+	"strings"
 	"time"
+	"unicode/utf8"
 
 	"go.kenn.io/kata/internal/pagination"
 	"go.kenn.io/kata/internal/tokenactor"
@@ -96,12 +99,20 @@ type CloseIssueParams struct {
 	ExpectedProjectID      int64
 	Reason                 string
 	Actor                  string
+	ActorSubject           string
 	Message                string
 	Evidence               []Evidence
 	Transcript             *transcript.Transcript
 	IfMatchRev             *int64
 	IdempotencyKey         string
 	IdempotencyFingerprint string
+	// VerificationFenceEventID, when set, rejects closure if project comment or
+	// lifecycle events landed after close verification read the comment graph.
+	VerificationFenceEventID *int64
+	// EvidenceChain holds the issues that the evidence leads to, as the caller read
+	// them when it ruled out a loop. The close fails with ErrEvidenceTargetChanged
+	// if one of them changed.
+	EvidenceChain []IssueRevision
 	// DisallowRecurrenceEffects rejects a done-close whose transaction would
 	// advance a recurrence or materialize another issue.
 	DisallowRecurrenceEffects bool
@@ -258,23 +269,43 @@ type EditIssueParams struct {
 // ClaimOwnerParams describes one atomic ownership claim. TTL zero preserves
 // the existing permanent-claim behavior. Now zero uses the store clock.
 type ClaimOwnerParams struct {
-	IssueID   int64
-	Actor     string
-	Force     bool
-	IfUnowned bool
-	TTL       time.Duration
-	Now       time.Time
+	IdempotencyKey, IdempotencyFingerprint string
+	IssueID                                int64
+	Actor                                  string
+	Force                                  bool
+	IfUnowned                              bool
+	TTL                                    time.Duration
+	Now                                    time.Time
+	// HandoffActor, when set, lets a claim replace an owner that this actor
+	// assigned to someone else, as long as no later event wrote the owner.
+	// PostgreSQL ignores it.
+	HandoffActor string
 }
 
-// ClaimResult contains the result of a ClaimOwner operation. Event is the
+// ClaimNextReadyParams selects unowned work in priority order at Now.
+// The store resolves keyed requests in the same transaction as selection.
+type ClaimNextReadyParams struct {
+	Actor                  string
+	Principal              ClaimPrincipal
+	TTL                    time.Duration
+	Now                    time.Time
+	Filter                 ReadyIssuesFilter
+	IdempotencyKey         string
+	IdempotencyFingerprint string
+}
+
+// ClaimResult contains the result of a ClaimOwner or ClaimNextReady operation. Event is the
 // final event for compatibility; Events preserves an expiry+assignment batch.
 type ClaimResult struct {
-	Issue         Issue
-	Event         *Event
-	Events        []Event
-	Changed       bool
-	PreviousOwner *string
-	CurrentOwner  *string // set when ErrAlreadyAssigned is returned
+	ReplayFingerprint string
+	ReplayActor       string
+	ReplayOrigin      string
+	Issue             Issue
+	Event             *Event
+	Events            []Event
+	Changed           bool
+	PreviousOwner     *string
+	CurrentOwner      *string // set when ErrAlreadyAssigned is returned
 }
 
 // ExpireAssignmentsParams bounds one project-local expiry pass. Now zero uses
@@ -304,14 +335,20 @@ type ReadyIssuesFilter struct {
 // status and label filters run inside the backend's SQL, before LIMIT, so a narrow
 // filter still fills the requested number of rows.
 type SearchFTSParams struct {
-	StableOrder bool // creation ascending, before candidate LIMIT
-	After       *pagination.Position
+	// SearchFTS with ProjectID zero searches active projects. Nil allows all,
+	// empty allows none. Omit nil to preserve single-project cursor hashes.
+	AllowedProjectIDs []int64 `json:",omitzero"`
+
+	CurrentProjectClosesOnly bool `json:",omitempty"`
+	StableOrder              bool // creation ascending, before candidate LIMIT
+	After                    *pagination.Position
 
 	Status          string // "open" | "closed" | "" (any)
 	ProjectID       int64
 	Query           string
 	TitleQuery      string // title prefix; opts into SQLite look-alike scoring
 	TitleBody       string // original body for look-alike scoring
+	TitleOnly       bool   // look-alike scoring compares titles alone; with TitleQuery, SQLite's large-store title lookup filters and ranks by title overlap
 	Limit           int
 	IncludeDeleted  bool
 	Labels          []string // issues must have ALL these labels (AND logic)
@@ -360,6 +397,11 @@ type EditIssueAtomicParams struct {
 	// identities inside the mutation transaction. Missing entries retain the
 	// legacy unrestricted behavior for non-scoped clients.
 	ExpectedLinkProjectUIDs map[int64]string
+
+	// IfMatchRev, when non-nil, must equal the issue's current revision inside
+	// the mutation transaction or nothing is written and *RevisionConflictError
+	// is returned. nil = unconditional.
+	IfMatchRev *int64
 
 	// ExpectedContentRevision, when non-nil, must equal the issue's current
 	// content_revision inside the mutation transaction or nothing is written
@@ -428,6 +470,7 @@ type LinkEventParams struct {
 	ToShortID    string // payload field; matches the OTHER endpoint's short_id
 	ToUID        string // payload field; canonical pointer to the other endpoint
 	Actor        string
+	IfMatchRev   *int64 // optional optimistic-concurrency check against EventIssueID's revision
 }
 
 // ReplaceParentAndEventsParams atomically swaps one existing parent link for
@@ -438,6 +481,7 @@ type ReplaceParentAndEventsParams struct {
 	Link                  CreateLinkParams
 	UnlinkEvent           LinkEventParams
 	LinkEvent             LinkEventParams
+	IfMatchRev            *int64
 }
 
 // LabelEventParams describes the event-emission side of a label mutation. The
@@ -445,17 +489,43 @@ type ReplaceParentAndEventsParams struct {
 // (label insert/delete) from the event metadata so the handler can emit the
 // matching issue.labeled / issue.unlabeled event without an extra round trip.
 type LabelEventParams struct {
-	EventType string // "issue.labeled" | "issue.unlabeled"
-	Label     string // the label being added/removed (used for both DB op and event payload)
-	Actor     string
+	EventType  string // "issue.labeled" | "issue.unlabeled"
+	Label      string // the label being added/removed (used for both DB op and event payload)
+	Actor      string
+	IfMatchRev *int64 // optional optimistic-concurrency check against issue.revision
 }
 
 // ChangeLabelsParams removes and adds labels on one issue in one transaction.
 // Callers pass disjoint Add and Remove lists.
 type ChangeLabelsParams struct {
-	Add    []string
-	Remove []string
-	Actor  string
+	Add        []string
+	Remove     []string
+	Actor      string
+	IfMatchRev *int64 // optional optimistic-concurrency check against issue.revision
+}
+
+// ReopenIssueParams carries inputs for ReopenIssueGuarded.
+type ReopenIssueParams struct {
+	IssueID    int64
+	Actor      string
+	IfMatchRev *int64
+}
+
+// UpdateOwnerParams carries inputs for UpdateOwnerGuarded (assign and unassign).
+type UpdateOwnerParams struct {
+	IssueID       int64
+	Owner         *string
+	Actor         string
+	ExpectedOwner *string
+	IfMatchRev    *int64
+}
+
+// UpdatePriorityParams carries inputs for UpdatePriorityGuarded.
+type UpdatePriorityParams struct {
+	IssueID    int64
+	Priority   *int64
+	Actor      string
+	IfMatchRev *int64
 }
 
 // AliasRow is the slim view of a project alias the hook resolver needs.
@@ -466,25 +536,64 @@ type AliasRow struct {
 	Kind     string
 }
 
+// EventTypeFilter selects literal prefixes for event readers. An exclusion
+// overrides any inclusion, but a reset must always reach the reader.
+type EventTypeFilter struct {
+	Prefixes, ExcludePrefixes []string
+}
+
+// Active reports whether the reader requested a type filter.
+func (f EventTypeFilter) Active() bool {
+	return len(f.Prefixes) != 0 || len(f.ExcludePrefixes) != 0
+}
+
+// Valid requires nonblank text that both databases can represent.
+func (f EventTypeFilter) Valid() bool {
+	invalid := func(prefix string) bool {
+		return strings.TrimSpace(prefix) == "" || !utf8.ValidString(prefix) || strings.ContainsRune(prefix, 0)
+	}
+	return !slices.ContainsFunc(f.Prefixes, invalid) && !slices.ContainsFunc(f.ExcludePrefixes, invalid)
+}
+
+// Matches applies the filter to ordinary events after handling resets.
+func (f EventTypeFilter) Matches(eventType string) bool {
+	matches := func(prefix string) bool { return strings.HasPrefix(eventType, prefix) }
+	return (len(f.Prefixes) == 0 || slices.ContainsFunc(f.Prefixes, matches)) &&
+		!slices.ContainsFunc(f.ExcludePrefixes, matches)
+}
+
+// Predicate builds the equivalent SQL for an active filter. Each store binds
+// an entire prefix list so repeated parameters cannot exhaust SQL expression depth.
+func (f EventTypeFilter) Predicate(matchesAny func([]string) string) string {
+	var terms []string
+	if len(f.Prefixes) > 0 {
+		terms = append(terms, matchesAny(f.Prefixes))
+	}
+	if len(f.ExcludePrefixes) > 0 {
+		terms = append(terms, "NOT "+matchesAny(f.ExcludePrefixes))
+	}
+	return "(e.type = '" + ProjectScopeResetEventType + "' OR (" + strings.Join(terms, " AND ") + "))"
+}
+
 // EventsAfterParams selects events with id strictly greater than AfterID,
 // optionally bounded above by ThroughID and filtered by ProjectID, IssueUID,
-// or event Types. Limit is applied verbatim; callers are responsible for
+// or event type. Limit is applied verbatim; callers are responsible for
 // clamping (the polling endpoint clamps to [1, 1000]; the SSE drain passes
 // 10001).
 type EventsAfterParams struct {
-	AfterID   int64
-	ProjectID int64 // 0 = cross-project; nonzero adds AND project_id = ?
-	ThroughID int64 // 0 = no upper bound; nonzero adds AND id <= ?
-	IssueUID  string
-	Types     []string
-	Limit     int
+	AfterID    int64
+	ProjectID  int64 // 0 = cross-project; nonzero adds AND project_id = ?
+	ThroughID  int64 // 0 = no upper bound; nonzero adds AND id <= ?
+	IssueUID   string
+	Types      []string // Exact names for internal consumers.
+	TypeFilter EventTypeFilter
+	Limit      int
 }
 
 // EventsInWindowParams selects events whose created_at lies in the closed
-// window [Since, Until]. ProjectID = 0 disables the project filter; an empty
-// Actors slice disables actor filtering. Results are ordered by id ASC so the
-// digest aggregator can rely on chronological ordering for per-issue
-// "actions" sequencing.
+// window [Since, Until]. Zero or empty filters place no restriction on
+// their field. Results are ordered by id ASC so the digest aggregator can
+// rely on chronological ordering for per-issue "actions" sequencing.
 //
 // Both bounds are inclusive. The storage contract persists created_at at
 // millisecond precision; an exclusive upper bound silently excludes events emitted in the
@@ -495,6 +604,8 @@ type EventsInWindowParams struct {
 	Since     string // string, inclusive lower bound on created_at
 	Until     string // string, inclusive upper bound on created_at
 	ProjectID int64  // 0 = cross-project
+	IssueUID  string
+	Types     []string
 	Actors    []string
 }
 
@@ -539,6 +650,10 @@ type MergeProjectsParams struct {
 	TargetProjectID int64
 	TargetName      *string
 	Actor           string
+	// Access is the caller's cron authority. When it enforces, the merge
+	// requires the target's grants for the source's executable definitions
+	// and run reports. The zero value checks nothing, as for other cron writes.
+	Access CronAccessCheck
 }
 
 // ShortIDExtension records a single source-side issue whose short_id was
@@ -562,6 +677,9 @@ type ProjectMergeResult struct {
 	PurgeLogsMoved    int64              `json:"purge_logs_moved"`
 	ShortIDExtensions []ShortIDExtension `json:"short_id_extensions,omitempty"`
 	Event             Event              `json:"-"`
+	// MetadataEvent records the metadata and cron discard cutoffs carried to the
+	// target, when any. It commits before Event, so publish it first.
+	MetadataEvent *Event `json:"-"`
 }
 
 // MoveIssueProjectIn carries inputs for MoveIssueProject.
@@ -834,6 +952,8 @@ type AdoptProjectIntoFederationParams struct {
 	ReplayHorizonEventID int64
 	Actor                string
 	AllowInsecure        bool
+	// HubEventFeatures is the destination advertisement for this adoption.
+	HubEventFeatures string
 	// RelayProtocolVersion records the authenticated negotiated adoption mode.
 	RelayProtocolVersion int
 	// EmptyOnly attaches an empty project without importing its local history.
@@ -884,9 +1004,22 @@ type FederationIngestParams struct {
 	SpokeInstanceUID                 string
 	BoundActor                       string
 	AllowSnapshotAuthorPreservation  bool
+	AllowPartialNotEnrolled          bool
 	AdoptionBaseline                 string
 	AdoptionBaselineEndSourceEventID int64
 	Events                           []FederationIngestEvent
+}
+
+// FederationIngestRefusedEvent describes one event withheld from a partial push
+// batch because an affected issue currently belongs to a project where the
+// spoke lacks push enrollment with the same actor (or because the event
+// causally depends on such a withheld event in the same batch).
+type FederationIngestRefusedEvent struct {
+	SourceEventID int64
+	EventUID      string
+	Code          string
+	IssueUID      string
+	Message       string
 }
 
 // Federation adoption baseline markers describe whether an ingest batch is a
@@ -914,6 +1047,9 @@ type FederationIngestResult struct {
 	// store because its project already holds the issue. The pushing spoke
 	// deletes them and takes the hub's state.
 	SupersededEventUIDs []string
+	// RefusedEvents lists events withheld from a partial push batch because an
+	// affected issue now belongs to an unenrolled project.
+	RefusedEvents []FederationIngestRefusedEvent
 }
 
 // CreateFederationEnrollmentParams carries the plaintext token at creation
@@ -968,6 +1104,7 @@ type APIToken struct {
 	CreatedAt  time.Time
 	LastUsedAt *time.Time
 	RevokedAt  *time.Time
+	Access     APITokenAccess
 }
 
 // CreateAPITokenParams carries the inputs for minting an API token.
@@ -980,6 +1117,7 @@ type CreateAPITokenParams struct {
 	AdminActor     string
 	Scope          *APITokenScope
 	ExpiresAt      *time.Time
+	Access         APITokenAccess
 }
 
 // ClaimViolationSummary is the display-ready shape for unresolved
@@ -995,4 +1133,12 @@ type ClaimViolationSummary struct {
 	Actor                      string    `json:"actor,omitempty"`
 	Reason                     string    `json:"reason,omitempty"`
 	At                         time.Time `json:"at"`
+}
+
+// CloseActorSubject omits subjects that cannot be stored as JSON text.
+func CloseActorSubject(subject string) string {
+	if !utf8.ValidString(subject) || strings.ContainsRune(subject, 0) {
+		return ""
+	}
+	return subject
 }

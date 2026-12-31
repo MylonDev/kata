@@ -1,7 +1,7 @@
 ---
 title: Issue attachments
 description: Attach files through Docbank and view images and videos in Kata.
-last_edited: 2026-11-20
+last_edited: 2026-12-23
 ---
 
 # Issue attachments
@@ -21,6 +21,39 @@ organize files; use separate vaults for different audiences.
 `kata docbank setup` turns attachments on for the current `KATA_HOME` and
 restarts its running daemons. Run it on each daemon that uploads or serves
 files.
+
+### Connect from the web UI
+
+When Docbank is installed on the daemon's machine, a daemon administrator can
+connect it without a terminal from **Settings › Attachments**. Kata shows the
+same shared-vault warning as setup, then runs `kata docbank setup --yes`, which
+starts Docbank if it isn't running, and restarts the daemon. Everyone using the
+daemon disconnects briefly, and anyone who signs in with a token enters it
+again.
+
+A task offers the same **Connect Docbank** button only after an upload,
+preview, or download in its **Attachments** section fails because this daemon
+has no Docbank. Tasks show those controls without a local Docbank only when the
+daemon has an enabled spoke. On a daemon with neither, tasks hide attachment
+controls, so use Settings.
+
+When Docbank isn't on the machine, Kata shows the setup command instead of
+**Connect Docbank**. When Docbank is there but the daemon can't restart itself,
+such as under socket activation, Kata shows this section to add to the daemon's
+`config.toml`:
+
+```toml
+[docbank]
+local = true
+```
+
+Then stop and start Kata the way you first started it, such as through its
+service manager.
+
+A task in a shared project stores its files on the project's hub, so its error
+names `kata docbank setup` for the hub and offers no button.
+
+### Connect from the terminal
 
 For a Docbank on the same machine, run:
 
@@ -55,6 +88,18 @@ kata docbank setup --url https://docbank.example --key-file /path/to/docbank-key
 Setup reads the key from `--key-file` (allowed only with `--url`), checks it
 with an authenticated read of the Docbank's root folder, and adds `[docbank]`
 with `url`, `api_key_file`, and `folder`.
+
+To use a Docbank over plain HTTP on a trusted private network, add
+`--trust-private-network` (allowed only with `--url`). Setup then also writes
+`trust_private_network = true`:
+
+```sh
+kata docbank setup --url http://192.168.1.5:8080 --key-file /path/to/docbank-key --trust-private-network
+```
+
+Plain HTTP sends the API key and file contents unencrypted across that network.
+Public IP addresses stay refused, but host names are not resolved, so the flag
+trusts any host name; use it only for a Docbank on a network you trust.
 
 Setup changes nothing while `KATA_DOCBANK_URL`, `KATA_DOCBANK_API_KEY_FILE`, `KATA_DOCBANK_FOLDER`, or `KATA_DOCBANK_TRUST_PRIVATE_NETWORK` is set, when `config.toml` already has a different `[docbank]` section, or when the Docbank check fails.
 
@@ -100,7 +145,7 @@ If the daemon cannot read its key, upload, content, and link requests return
 Docbank. Run `kata doctor` on the daemon host, or with a daemon-owner token, to
 see which key source failed and why.
 
-Without Docbank configured, references still appear in lists, and the web UI shows their names and details. Local upload and content requests return `docbank_not_configured`. A relayed project uses its origin's configuration instead. If a referenced version is absent from the selected Docbank, reads return `attachment_content_missing`.
+Without Docbank configured, references still appear in lists, and the web UI shows their names and details. Local upload and content requests return `docbank_not_configured`. A relayed project uses its origin's configuration instead, and returns `docbank_hub_not_configured` when the hub has none. If a referenced version is absent from the selected Docbank, reads return `attachment_content_missing`.
 
 ## Use attachments through project relays
 
@@ -137,6 +182,19 @@ reference never falls back to a different local vault: an unreachable upstream
 returns `federation_offline`; a missing or changed route is an explicit origin
 error; a missing version at a reachable origin remains
 `attachment_content_missing`.
+
+Uploads and Docbank links record the file's lowercase hex SHA-256 digest in
+`sha256` alongside `size`. Local origin reads require valid blob hash and size
+headers from Docbank; the root checks both against its immutable version catalog
+and the requested checksum, relays verify the checksum and stream while
+forwarding, and the serving daemon checks both against the saved reference
+before sending headers. Each hop verifies the hash and actual byte count while
+streaming, withholding the final chunk until both match. Invalid headers or a
+size or checksum disagreement return `attachment_content_invalid`. A failure
+after streaming starts aborts the response; it does not publish a complete
+successful file. Older upstream hubs or relays that omit `X-Docbank-Blob-*`
+headers continue streaming during mixed-version upgrades, and legacy unmarked
+references retain local resolution.
 
 Signed uploads use bounded temporary disk files for digest verification at
 each hop. The 256 MiB file limit remains. Transfer failures or a denied final
@@ -233,8 +291,8 @@ kata close abc4 --done -m "Delivered the report and checked its final contents."
 The close checks the reference inside the same transaction and needs no Docbank
 connection. A successful keyed retry accepts the original full ID even after
 its reference is removed; resolve suffixes before removal. `--docbank` cannot
-combine with `--dry`, `--if-match`, or `--idempotency-key`, and is available
-only for `done`.
+combine with `--dry-run` (or `--dry`), `--if-match`, or
+`--idempotency-key`, and is available only for `done`.
 
 `kata tui` offers the same citation in its close form. Press `V` on an issue in
 the list or detail view to open the form on any daemon. `x` closes at once and
@@ -252,6 +310,45 @@ Close history freezes the name, media type, size, and content version. The web
 UI links to the attachment panel only while the current reference still names
 that version. Removed or changed references keep their frozen description, and
 `kata show` displays these details for closed issues.
+
+## Use attachments in `kata tui`
+
+`kata tui` lists an issue's attachments and moves files in and out of them when
+the daemon offers attachments, the same condition that shows the attachment
+panel in the web UI. Without it, the issue detail has no Attachments section and
+the keys below do nothing.
+
+With valid attachment references, the issue detail shows an **Attachments**
+section between the body and the children, with each file's name, media type,
+and size. Press `tab` or `shift+tab` to focus it, and `j` and `k` to move the
+cursor.
+
+| Key | Where | Action |
+|---|---|---|
+| `U` | Anywhere in the issue detail | Opens a path prompt, then uploads that file. The attachment takes the file's base name. |
+| `w` | An attachment focused | Opens a path prompt, then saves the attachment's content to that path. |
+| `delete` / `backspace` | An attachment focused | Asks for `y` or `n`, then unlinks the attachment. |
+
+Paths accept a leading `~/`; a relative path starts from the directory where you
+ran `kata tui`. Uploads and saves stream the file, so size is limited only by
+the daemon's 256 MiB upload limit. Daemon errors, such as `attachment_too_large`
+or `docbank_unreachable`, appear in the prompt, which stays open for another
+path. Press `esc` while a transfer runs to cancel it; a cancelled save leaves no
+partial file. A transfer ends whenever its prompt closes, for example when the
+credential expires or the daemon stops offering attachments. A cancelled upload
+may already have reached the daemon, so Kata reports that the file may be
+attached and reloads the issue. `ctrl+c` and `q` still quit, and cancel the
+transfer first. A file that cannot be read locally sends nothing and keeps your
+undo history.
+
+Saving refuses a destination that already exists and leaves it untouched. Kata
+writes the content to a temporary file beside the destination, checks that its
+size matches the reference, and only then moves it into place.
+
+Unlinking clears the issue's reference, as `kata docbank attachments rm` does;
+the stored file stays in Docbank. It is guarded by the issue revision, so it
+fails if the issue changed since the detail loaded. Read-only issue-scoped
+credentials can save attachments, but cannot upload or unlink.
 
 ## Read references as metadata
 

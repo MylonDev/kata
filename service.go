@@ -20,9 +20,16 @@ import (
 	"sync"
 	"time"
 
+	"go.kenn.io/kit/embedlocal"
+
+	"go.kenn.io/kata/internal/api"
 	clientpkg "go.kenn.io/kata/internal/client"
 	"go.kenn.io/kata/internal/config"
 	"go.kenn.io/kata/internal/daemon"
+	"go.kenn.io/kata/internal/daemon/eventapi"
+	"go.kenn.io/kata/internal/daemon/httpd"
+	"go.kenn.io/kata/internal/daemon/search"
+	"go.kenn.io/kata/internal/daemon/sweep"
 	"go.kenn.io/kata/internal/db"
 	"go.kenn.io/kata/internal/db/pgstore"
 	"go.kenn.io/kata/internal/db/storeopen"
@@ -30,6 +37,7 @@ import (
 	"go.kenn.io/kata/internal/embedding"
 	"go.kenn.io/kata/internal/federation"
 	"go.kenn.io/kata/internal/githubsync"
+	"go.kenn.io/kata/internal/gitlabsync"
 	"go.kenn.io/kata/internal/hooks"
 	"go.kenn.io/kata/internal/issuesync"
 	"go.kenn.io/kata/internal/linearsync"
@@ -40,7 +48,6 @@ import (
 	"go.kenn.io/kata/internal/todoistsync"
 	"go.kenn.io/kata/internal/twentysync"
 	"go.kenn.io/kata/internal/vector"
-	"go.kenn.io/kit/embedlocal"
 )
 
 // PostgresSchemaMode controls how a PostgreSQL-backed service treats its
@@ -72,13 +79,29 @@ const (
 	EmbeddingProfileRestricted EmbeddingProfile = "restricted"
 )
 
-// PostgresConfig selects an isolated PostgreSQL schema and startup policy.
-// Empty fields use Kata's standalone defaults.
+// PostgresConfig selects an isolated PostgreSQL schema, startup policy, and
+// optional connection pool caps. Zero fields use Kata's standalone defaults.
 type PostgresConfig struct {
 	Schema                 string
 	SchemaMode             PostgresSchemaMode
 	SchemaOwner            string
 	AllowInsecureTransport bool
+	// MaxOpenConns caps the primary PostgreSQL pool. Zero uses the default
+	// (25). Serving services reserve primary connections for the serving lease
+	// and federation runner lease, so non-zero values must be at least 3, or
+	// at least 4 when Config.Embeddings is enabled for the semantic-search
+	// reconciler lease.
+	MaxOpenConns int
+	// MaxIdleConns caps idle connections in the primary pool. Zero uses
+	// min(5, effective MaxOpenConns). Values greater than the effective
+	// MaxOpenConns are rejected.
+	MaxIdleConns int
+	// FederationLockMaxOpenConns caps the federation advisory-lock coordinator
+	// pool and its matching slot capacity. Zero uses the default (25).
+	FederationLockMaxOpenConns int
+	// IdempotencyMaxOpenConns caps the idempotency coordinator pool. Zero uses
+	// the default (4).
+	IdempotencyMaxOpenConns int
 }
 
 // AuthConfig defines Kata-owned authentication for a mounted Service. Select
@@ -119,6 +142,11 @@ type TodoistSyncConfig struct{ APIOrigin, TokenEnv string }
 // TickTickSyncConfig selects the daemon-owned TickTick token environment variable.
 // Credentials are never accepted from binding config.
 type TickTickSyncConfig struct{ TokenEnv string }
+
+// GitLabSyncConfig selects the explicit GitLab token variable and the one host
+// allowed to receive it. Empty fields use KATA_GITLAB_TOKEN and gitlab.com;
+// other hosts fall back to the glab credential stored for that exact host.
+type GitLabSyncConfig struct{ TokenEnv, TokenHost string }
 
 // NotionSyncConfig selects the daemon-owned Notion token environment variable.
 // Empty TokenEnv uses KATA_NOTION_TOKEN; credentials are resolved only for runs.
@@ -201,8 +229,11 @@ type Config struct {
 	TwentySync   TwentySyncConfig
 	TodoistSync  TodoistSyncConfig
 	TickTickSync TickTickSyncConfig
+	GitLabSync   GitLabSyncConfig
 	Docbank      DocbankConfig
-	Embeddings   EmbeddingsConfig
+	// CronExecution is explicit local policy; services never read config.toml.
+	CronExecution CronExecutionConfig
+	Embeddings    EmbeddingsConfig
 	// EmbeddingProjectAllowed controls which project UIDs may use the embedding
 	// provider. Nil allows all projects. Errors abort the current attempt.
 	// Daemons sharing a PostgreSQL schema must return the same decision for each
@@ -253,6 +284,7 @@ type serviceDeps struct {
 	todoistSyncFetcherFactory  func(config.TodoistSyncConfig) todoistsync.Fetcher
 	tickTickSyncFetcher        tickticksync.Fetcher
 	tickTickSyncFetcherFactory func(config.TickTickSyncConfig) tickticksync.Fetcher
+	gitLabSyncFetcher          gitlabsync.Fetcher
 	// mcpEventsWebhook replaces the production webhook client in tests.
 	mcpEventsWebhook *mcpevents.WebhookClient
 }
@@ -260,11 +292,11 @@ type serviceDeps struct {
 // Service is a mountable Kata HTTP application and its owned lifecycle.
 type Service struct {
 	store                  db.Storage
-	embeddingReconciler    *daemon.Reconciler
-	server                 *daemon.Server
-	broadcaster            *daemon.EventBroadcaster
-	publish                daemon.EventPublisher
-	federationWake         chan struct{}
+	embeddingReconciler    *search.Reconciler
+	server                 *httpd.Server
+	broadcaster            *httpd.EventBroadcaster
+	publish                httpd.EventPublisher
+	federationWake         *federation.WakeQueue
 	federationRetries      *federation.SyncRetries
 	gitHubSyncWake         chan struct{}
 	gitHubSyncFetcher      githubsync.Fetcher
@@ -275,6 +307,9 @@ type Service struct {
 	tickTickSyncWake       chan struct{}
 	tickTickSyncFetcher    tickticksync.Fetcher
 	tickTickSyncProgress   *issuesync.ProgressTracker
+	gitLabSyncWake         chan struct{}
+	gitLabSyncFetcher      gitlabsync.Fetcher
+	gitLabSyncProgress     *issuesync.ProgressTracker
 	planeSyncWake          chan struct{}
 	twentySyncWake         chan struct{}
 	planeSyncFetcher       planesync.Fetcher
@@ -313,6 +348,9 @@ func New(ctx context.Context, cfg Config) (*Service, error) {
 }
 
 func newService(ctx context.Context, cfg Config, deps serviceDeps) (*Service, error) {
+	if err := cfg.CronExecution.Validate(); err != nil {
+		return nil, fmt.Errorf("kata: %w", err)
+	}
 	if strings.TrimSpace(cfg.DSN) == "" {
 		return nil, errors.New("kata: storage DSN is required")
 	}
@@ -325,6 +363,9 @@ func newService(ctx context.Context, cfg Config, deps serviceDeps) (*Service, er
 			return nil, fmt.Errorf("kata: default timezone %q is not a valid IANA timezone: %w", cfg.DefaultTimezone, err)
 		}
 	}
+	if cfg.Embeddings.Local && strings.TrimSpace(cfg.Embeddings.BaseURL) == "" && strings.TrimSpace(cfg.Embeddings.Model) == "" {
+		cfg.Embeddings.Model = embedlocal.Granite30MModel
+	}
 	if err := config.ValidateEmbeddings(cfg.Embeddings); err != nil {
 		return nil, fmt.Errorf("kata: embeddings: %w", err)
 	}
@@ -335,6 +376,16 @@ func newService(ctx context.Context, cfg Config, deps serviceDeps) (*Service, er
 		}
 		if backend != storeopen.BackendPostgres {
 			return nil, errors.New("kata: embeddings require Postgres")
+		}
+		// Serving lease, federation runner lease, and semantic-search
+		// reconciler lease each hold one primary connection, leaving at least
+		// one connection for ordinary queries.
+		const minEmbeddingsServingMaxOpenConns = 4
+		if cfg.Postgres.MaxOpenConns > 0 && cfg.Postgres.MaxOpenConns < minEmbeddingsServingMaxOpenConns {
+			return nil, fmt.Errorf(
+				"kata: invalid postgres max_open_conns %d: embeddings require at least %d connections",
+				cfg.Postgres.MaxOpenConns, minEmbeddingsServingMaxOpenConns,
+			)
 		}
 	}
 	usesAccess := cfg.Access != nil
@@ -382,6 +433,10 @@ func newService(ctx context.Context, cfg Config, deps serviceDeps) (*Service, er
 	if err != nil {
 		return nil, fmt.Errorf("kata: TickTick sync config: %w", err)
 	}
+	gitLabSyncConfig, err := config.NormalizeGitLabSyncConfig(config.GitLabSyncConfig{TokenEnv: cfg.GitLabSync.TokenEnv, TokenHost: cfg.GitLabSync.TokenHost})
+	if err != nil {
+		return nil, fmt.Errorf("kata: GitLab sync config: %w", err)
+	}
 	publicFederationCredentials := cfg.FederationCredentials
 	if publicFederationCredentials == nil {
 		publicFederationCredentials = newMemoryFederationCredentialStore()
@@ -393,7 +448,7 @@ func newService(ctx context.Context, cfg Config, deps serviceDeps) (*Service, er
 		ec := embedding.ClientConfig(cfg.Embeddings)
 		if cfg.Embeddings.UsesLocal() {
 			ec.Endpoint = func(ctx context.Context) (string, error) {
-				return embedding.ResolveLocal(ctx, embedlocal.Endpoint, embedlocal.Install, nil)
+				return embedding.ResolveLocal(ctx, ec.Model, embedlocal.Endpoint, embedlocal.Install, nil)
 			}
 		}
 		embedder, err = embedding.New(ec)
@@ -413,6 +468,10 @@ func newService(ctx context.Context, cfg Config, deps serviceDeps) (*Service, er
 		pgCfg.SchemaOwner,
 		pgCfg.AllowInsecureTransport,
 	)
+	openCfg.Postgres.MaxOpenConns = pgCfg.MaxOpenConns
+	openCfg.Postgres.MaxIdleConns = pgCfg.MaxIdleConns
+	openCfg.Postgres.FederationLockMaxOpenConns = pgCfg.FederationLockMaxOpenConns
+	openCfg.Postgres.IdempotencyMaxOpenConns = pgCfg.IdempotencyMaxOpenConns
 	store, err := storeopen.OpenWithConfig(ctx, cfg.DSN, openCfg, db.Serving())
 	if err != nil {
 		return nil, fmt.Errorf("kata: open storage: %w", err)
@@ -440,20 +499,14 @@ func newService(ctx context.Context, cfg Config, deps serviceDeps) (*Service, er
 	}
 	// The service outlives New's ctx; Close cancels this lifetime root.
 	lifetimeCtx, lifetimeCancel := context.WithCancel(context.Background())
-	broadcaster := daemon.NewEventBroadcaster()
+	broadcaster := httpd.NewEventBroadcaster()
 	hookSink := hooks.NewNoop()
-	publisher := daemon.NewEventPublisher(broadcaster, hookSink)
-	var reconciler *daemon.Reconciler
+	publisher := httpd.NewEventPublisher(broadcaster, hookSink)
+	var reconciler *search.Reconciler
 	if index != nil && embedder != nil {
-		reconciler = daemon.NewConfiguredEmbeddingReconciler(store, index, embedder, cfg.Embeddings, publisher, nil, federationCredentials, federation.EmbeddingProducerConnected, federation.EmbeddingProducerAuthorized, cfg.EmbeddingProjectAllowed)
+		reconciler = search.NewConfiguredEmbeddingReconciler(store, index, embedder, cfg.Embeddings, publisher, nil, federationCredentials, federation.EmbeddingProducerConnected, federation.EmbeddingProducerAuthorized, cfg.EmbeddingProjectAllowed)
 	}
-	federationWake := make(chan struct{}, 1)
-	wakeFederation := func() {
-		select {
-		case federationWake <- struct{}{}:
-		default:
-		}
-	}
+	federationWake := federation.NewWakeQueue()
 	gitHubSyncWake := make(chan struct{}, 1)
 	wakeGitHubSync := func() {
 		select {
@@ -552,27 +605,37 @@ func newService(ctx context.Context, cfg Config, deps serviceDeps) (*Service, er
 		tickTickSyncFetcher = factory(tickTickSyncConfig)
 	}
 	tickTickSyncProgress := issuesync.NewProgressTracker()
-	var hostAccess daemon.HostAccessController
+	gitLabSyncWake := make(chan struct{}, 1)
+	wakeGitLabSync := func() { signalWake(gitLabSyncWake) }
+	gitLabSyncFetcher := deps.gitLabSyncFetcher
+	if gitLabSyncFetcher == nil {
+		gitLabSyncFetcher = gitlabsync.NewHTTPFetcher(gitlabsync.HTTPFetcherConfig{Credentials: gitlabsync.NewCredentialResolver(gitLabSyncConfig, nil)})
+	}
+	gitLabSyncProgress := issuesync.NewProgressTracker()
+	var hostAccess httpd.HostAccessController
 	if cfg.Access != nil {
 		hostAccess = hostAccessControllerAdapter{controller: cfg.Access}
 	}
-	var hostFederationAccess daemon.HostFederationAccessController
+	var hostFederationAccess httpd.HostFederationAccessController
 	if cfg.FederationAccess != nil {
 		hostFederationAccess = hostFederationAccessControllerAdapter{
 			controller: cfg.FederationAccess,
 		}
 	}
 	federationRetries := federation.NewSyncRetries()
-	serverConfig := daemon.ServerConfig{
-		DB:       store,
-		Embedder: embedder, VectorIndex: index, EmbeddingUnavailableReason: unavailable,
-		Docbank:         docbankClient,
-		DocbankFolder:   docbankConfig.Folder,
-		WebHandler:      cfg.WebHandler,
-		DefaultTimezone: cfg.DefaultTimezone,
-		StartedAt:       startedAt,
-		Broadcaster:     broadcaster,
-		FederationWake:  wakeFederation,
+	serverConfig := httpd.Config{
+		DB:            store,
+		EmbeddingsOff: cfg.Embeddings.Off,
+		Embedder:      embedder, VectorIndex: index, EmbeddingUnavailableReason: unavailable,
+		Docbank:               docbankClient,
+		DocbankFolder:         docbankConfig.Folder,
+		WebHandler:            cfg.WebHandler,
+		DefaultTimezone:       cfg.DefaultTimezone,
+		CronExecution:         cfg.CronExecution,
+		StartedAt:             startedAt,
+		Broadcaster:           broadcaster,
+		FederationWake:        federationWake.WakeAll,
+		FederationWakeProject: federationWake.WakeProject,
 		FederationSyncOnce: func(ctx context.Context, binding db.FederationBinding, credential config.FederationCredential) error {
 			return federation.SyncFederationOnceWithPulledEvents(ctx, store, binding, credential, clientpkg.Opts{}, publisher.Events, federationCredentials)
 		},
@@ -580,7 +643,7 @@ func newService(ctx context.Context, cfg Config, deps serviceDeps) (*Service, er
 			return federation.SyncFederationPullOnlyOnceWithPulledEvents(ctx, store, binding, credential, clientpkg.Opts{}, publisher.Events, federationCredentials)
 		},
 		FederationCredentials:     federationCredentials,
-		FederationPushPending:     federation.DirectSpokePushPending(store),
+		FederationPushPending:     federation.DirectSpokePushPending(store, publisher.Events, federationCredentials),
 		FederationHubClient:       federation.CredentialHTTPClient,
 		FederationSyncRetry:       federationRetries.FederationSyncRetry,
 		DisableFederationRebind:   true,
@@ -597,6 +660,10 @@ func newService(ctx context.Context, cfg Config, deps serviceDeps) (*Service, er
 		TickTickSyncProgress:      tickTickSyncProgress,
 		TickTickSyncConfig:        tickTickSyncConfig,
 		TickTickSyncWake:          wakeTickTickSync,
+		GitLabSyncFetcher:         gitLabSyncFetcher,
+		GitLabSyncProgress:        gitLabSyncProgress,
+		GitLabSyncConfig:          gitLabSyncConfig,
+		GitLabSyncWake:            wakeGitLabSync,
 		PlaneSyncFetcher:          planeSyncFetcher,
 		TwentySyncFetcher:         twentySyncFetcher,
 		PlaneSyncProgress:         planeSyncProgress,
@@ -618,14 +685,14 @@ func newService(ctx context.Context, cfg Config, deps serviceDeps) (*Service, er
 		HostAccess:                hostAccess,
 		TrustCallerAuthentication: cfg.Auth.TrustCallerAuthentication,
 		HostFederationAccess:      hostFederationAccess,
-		EmbeddingProfile:          daemon.EmbeddingProfile(cfg.Profile),
+		EmbeddingProfile:          httpd.EmbeddingProfile(cfg.Profile),
 		Logger:                    logger,
 	}
 	if controller, ok := cfg.FederationAccess.(FederationReferenceAccessController); ok {
-		serverConfig.AuthorizeFederationReference = func(ctx context.Context, tx db.Transaction, route, peer daemon.HostFederationAccessRequest) error {
+		serverConfig.AuthorizeFederationReference = func(ctx context.Context, tx db.Transaction, route, peer httpd.HostFederationAccessRequest) error {
 			err := controller.AuthorizeFederationReference(ctx, tx, publicFederationRequest(route), publicFederationRequest(peer))
 			if errors.Is(err, ErrAccessDenied) {
-				return errors.Join(daemon.ErrHostAccessDenied, err)
+				return errors.Join(httpd.ErrHostAccessDenied, err)
 			}
 			return err
 		}
@@ -658,6 +725,9 @@ func newService(ctx context.Context, cfg Config, deps serviceDeps) (*Service, er
 		tickTickSyncWake:       tickTickSyncWake,
 		tickTickSyncFetcher:    tickTickSyncFetcher,
 		tickTickSyncProgress:   tickTickSyncProgress,
+		gitLabSyncWake:         gitLabSyncWake,
+		gitLabSyncFetcher:      gitLabSyncFetcher,
+		gitLabSyncProgress:     gitLabSyncProgress,
 		planeSyncWake:          planeSyncWake,
 		twentySyncWake:         twentySyncWake,
 		planeSyncFetcher:       planeSyncFetcher,
@@ -689,8 +759,8 @@ func newService(ctx context.Context, cfg Config, deps serviceDeps) (*Service, er
 func newMCPEventsService(
 	ctx context.Context,
 	cfg MCPEventsConfig,
-	server daemon.ServerConfig,
-	broadcaster *daemon.EventBroadcaster,
+	server httpd.Config,
+	broadcaster *httpd.EventBroadcaster,
 	webhook *mcpevents.WebhookClient,
 	logger *slog.Logger,
 ) *mcpevents.Service {
@@ -704,11 +774,11 @@ func newMCPEventsService(
 	service, err := mcpevents.NewService(ctx, mcpevents.ServiceConfig{
 		Store:          server.DB,
 		Keys:           keys,
-		Authority:      daemon.NewMCPEventsAuthority(server),
+		Authority:      eventapi.NewMCPEventsAuthority(server),
 		Webhook:        webhook,
 		MaxTTL:         cfg.MaxTTL,
 		RefuseNoExpiry: cfg.RefuseNoExpiry,
-		Broadcaster:    daemon.NewMCPEventsSubscriber(broadcaster),
+		Broadcaster:    eventapi.NewMCPEventsSubscriber(broadcaster),
 	})
 	if err != nil {
 		logger.Error("kata MCP Events disabled", "err", err)
@@ -799,15 +869,15 @@ func (s *Service) serveHTTP(w http.ResponseWriter, r *http.Request) {
 	s.mu.Unlock()
 	defer s.handlerWG.Done()
 
-	requestCtx, cancel := context.WithCancel(r.Context())
-	stopLifetimeCancel := context.AfterFunc(lifetimeCtx, cancel)
+	requestCtx, cancel := context.WithCancelCause(r.Context())
+	stopLifetimeCancel := context.AfterFunc(lifetimeCtx, func() { cancel(api.ErrShuttingDown) })
 	defer func() {
 		stopLifetimeCancel()
-		cancel()
+		cancel(nil)
 	}()
 	if principal, ok := principalFromContext(requestCtx); s.hostAccessEnabled && ok {
-		requestCtx = daemon.WithPrincipal(requestCtx, daemon.Principal{
-			Kind: daemon.PrincipalHost, Subject: principal.Subject, Actor: principal.Actor,
+		requestCtx = httpd.WithPrincipal(requestCtx, httpd.Principal{
+			Kind: httpd.PrincipalHost, Subject: principal.Subject, Actor: principal.Actor,
 		})
 	}
 	s.server.Handler().ServeHTTP(w, r.WithContext(requestCtx))
@@ -833,35 +903,35 @@ type hostFederationAccessControllerAdapter struct {
 
 func (a hostFederationAccessControllerAdapter) AuthorizeFederation(
 	ctx context.Context,
-	request daemon.HostFederationAccessRequest,
-) (daemon.HostFederationAccessDecision, error) {
+	request httpd.HostFederationAccessRequest,
+) (httpd.HostFederationAccessDecision, error) {
 	if a.controller == nil {
-		return daemon.HostFederationAccessDecision{}, nil
+		return httpd.HostFederationAccessDecision{}, nil
 	}
 	decision, err := a.controller.AuthorizeFederation(ctx, publicFederationRequest(request))
 	if errors.Is(err, ErrAccessDenied) {
-		return daemon.HostFederationAccessDecision{}, daemon.ErrHostAccessDenied
+		return httpd.HostFederationAccessDecision{}, httpd.ErrHostAccessDenied
 	}
 	if errors.Is(err, ErrFederationAdmissionLimited) {
-		return daemon.HostFederationAccessDecision{}, daemon.ErrHostFederationAdmissionLimited
+		return httpd.HostFederationAccessDecision{}, httpd.ErrHostFederationAdmissionLimited
 	}
 	if err != nil {
-		return daemon.HostFederationAccessDecision{}, err
+		return httpd.HostFederationAccessDecision{}, err
 	}
 	var transactionFence db.TransactionFence
 	if decision.TransactionFence != nil {
 		transactionFence = func(ctx context.Context, transaction db.Transaction) error {
 			err := decision.TransactionFence(ctx, transaction)
 			if errors.Is(err, ErrAccessDenied) {
-				return errors.Join(daemon.ErrHostAccessDenied, err)
+				return errors.Join(httpd.ErrHostAccessDenied, err)
 			}
 			return err
 		}
 	}
-	return daemon.HostFederationAccessDecision{TransactionFence: transactionFence}, nil
+	return httpd.HostFederationAccessDecision{TransactionFence: transactionFence}, nil
 }
 
-func publicFederationRequest(request daemon.HostFederationAccessRequest) FederationAccessRequest {
+func publicFederationRequest(request httpd.HostFederationAccessRequest) FederationAccessRequest {
 	return FederationAccessRequest{
 		Enrollment: publicFederationEnrollment(request.Enrollment, request.EnrollmentProjectUID),
 		Project:    publicProject(request.Project),
@@ -874,10 +944,10 @@ func publicFederationRequest(request daemon.HostFederationAccessRequest) Federat
 
 func (a hostAccessControllerAdapter) Authorize(
 	ctx context.Context,
-	request daemon.HostAccessRequest,
-) (daemon.HostAccessDecision, error) {
+	request httpd.HostAccessRequest,
+) (httpd.HostAccessDecision, error) {
 	if a.controller == nil {
-		return daemon.HostAccessDecision{}, nil
+		return httpd.HostAccessDecision{}, nil
 	}
 	decision, err := a.controller.Authorize(ctx, AccessRequest{
 		Principal: Principal{Subject: request.Subject, Actor: request.Actor},
@@ -896,17 +966,17 @@ func (a hostAccessControllerAdapter) Authorize(
 		},
 	})
 	if errors.Is(err, ErrAccessDenied) {
-		return daemon.HostAccessDecision{}, daemon.ErrHostAccessDenied
+		return httpd.HostAccessDecision{}, httpd.ErrHostAccessDenied
 	}
 	if err != nil {
-		return daemon.HostAccessDecision{}, err
+		return httpd.HostAccessDecision{}, err
 	}
 	var revalidate func(context.Context) error
 	if decision.Lease != nil {
 		revalidate = func(ctx context.Context) error {
 			err := decision.Lease.Revalidate(ctx)
 			if errors.Is(err, ErrAccessDenied) {
-				return errors.Join(daemon.ErrHostAccessDenied, err)
+				return errors.Join(httpd.ErrHostAccessDenied, err)
 			}
 			return err
 		}
@@ -916,12 +986,12 @@ func (a hostAccessControllerAdapter) Authorize(
 		transactionFence = func(ctx context.Context, transaction db.Transaction) error {
 			err := decision.TransactionFence(ctx, transaction)
 			if errors.Is(err, ErrAccessDenied) {
-				return errors.Join(daemon.ErrHostAccessDenied, err)
+				return errors.Join(httpd.ErrHostAccessDenied, err)
 			}
 			return err
 		}
 	}
-	return daemon.HostAccessDecision{
+	return httpd.HostAccessDecision{
 		Revalidate: revalidate, TransactionFence: transactionFence,
 	}, nil
 }
@@ -991,23 +1061,26 @@ func (s *Service) runWorkers(ctx context.Context, selection workerSelection) err
 		close(done)
 		s.mu.Unlock()
 	}()
-	federationSub := s.broadcaster.Subscribe(daemon.SubFilter{})
+	forwardFederationWakes := httpd.SubscribeFederationWakes(s.broadcaster, s.store, s.federationWake.WakeProject, s.federationWake.WakeAll)
 	federationWakeDone := make(chan struct{})
 	go func() {
 		defer close(federationWakeDone)
+		forwardFederationWakes(runCtx)
+	}()
+	embeddingSub := s.broadcaster.Subscribe(httpd.SubFilter{})
+	embeddingWakeDone := make(chan struct{})
+	go func() {
+		defer close(embeddingWakeDone)
 		for {
 			select {
 			case <-runCtx.Done():
 				return
-			case msg, ok := <-federationSub.Ch:
+			case msg, ok := <-embeddingSub.Ch:
 				if !ok {
 					return
 				}
-				if msg.Kind == daemon.StreamKindEvent {
-					signalWake(s.federationWake)
-					if s.embeddingReconciler != nil {
-						s.embeddingReconciler.Wake()
-					}
+				if msg.Kind == httpd.StreamKindEvent && s.embeddingReconciler != nil {
+					s.embeddingReconciler.Wake()
 				}
 			}
 		}
@@ -1015,7 +1088,8 @@ func (s *Service) runWorkers(ctx context.Context, selection workerSelection) err
 	defer func() {
 		cancel()
 		<-federationWakeDone
-		federationSub.Unsub()
+		<-embeddingWakeDone
+		embeddingSub.Unsub()
 	}()
 
 	var workers []namedWorker
@@ -1158,15 +1232,27 @@ func (s *Service) serviceWorkers() []namedWorker {
 			return nil
 		},
 	})
-	sweeper := daemon.NewTimedClaimSweeper(s.store, s.publish)
+	gitLabSyncRunner := gitlabsync.NewRunner(gitlabsync.RunnerConfig{
+		Progress: s.gitLabSyncProgress,
+		Store:    s.store,
+		Fetcher:  s.gitLabSyncFetcher,
+		Logger:   s.logger,
+		Interval: 30 * time.Second,
+		Wake:     s.gitLabSyncWake,
+		EventSink: func(_ context.Context, projectID int64, events []db.Event) error {
+			s.publishWorkerEvents(projectID, events)
+			return nil
+		},
+	})
+	sweeper := sweep.NewTimedClaimSweeper(s.store, s.publish)
 	sweeper.OnError = func(err error) {
 		s.logger.Error("kata timed-claim worker", "err", err)
 	}
-	dueNotificationSweeper := daemon.NewDueNotificationSweeper(s.store, s.publish, s.defaultTimezone)
+	dueNotificationSweeper := sweep.NewDueNotificationSweeper(s.store, s.publish, s.defaultTimezone)
 	dueNotificationSweeper.OnError = func(err error) {
 		s.logger.Error("kata due-notification worker", "err", err)
 	}
-	assignmentSweeper := daemon.NewAssignmentSweeper(s.store, s.publish)
+	assignmentSweeper := sweep.NewAssignmentSweeper(s.store, s.publish)
 	assignmentSweeper.OnError = func(err error) {
 		s.logger.Error("kata assignment-expiry worker", "err", err)
 	}
@@ -1179,6 +1265,7 @@ func (s *Service) serviceWorkers() []namedWorker {
 		{name: "twenty-sync", run: twentySyncRunner.Run},
 		{name: "todoist-sync", run: todoistSyncRunner.Run},
 		{name: "ticktick-sync", run: tickTickSyncRunner.Run},
+		{name: "gitlab-sync", run: gitLabSyncRunner.Run},
 		{name: "timed-claim", run: sweeper.Run},
 		{name: "due-notification", run: dueNotificationSweeper.Run},
 		{name: "assignment-expiry", run: assignmentSweeper.Run},

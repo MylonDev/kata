@@ -15,6 +15,9 @@ import (
 	"github.com/modelcontextprotocol/go-sdk/jsonrpc"
 	sdkmcp "github.com/modelcontextprotocol/go-sdk/mcp"
 	"github.com/stretchr/testify/require"
+
+	"go.kenn.io/kata/internal/db"
+	"go.kenn.io/kata/internal/testfix"
 )
 
 const (
@@ -249,7 +252,7 @@ func TestStdioConnectionReplacesOversizeResponseWithCorrelatedError(t *testing.T
 	const maximum = 256
 	var output bytes.Buffer
 	transport := NewStdioTransport(io.NopCloser(strings.NewReader("")), &output)
-	transport.maxMessageBytes = maximum
+	transport.maxResponseBytes = maximum
 	conn, err := transport.Connect(t.Context())
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = conn.Close() })
@@ -264,6 +267,32 @@ func TestStdioConnectionReplacesOversizeResponseWithCorrelatedError(t *testing.T
 	require.Equal(t, int64(jsonrpc.CodeInternalError), response.Error.Code)
 	require.Equal(t, "response exceeds maximum message size", response.Error.Message)
 	require.LessOrEqual(t, len(strings.TrimSuffix(output.String(), "\n")), maximum)
+}
+
+func TestStdioConnectionAllowsResponsesAboveInputCap(t *testing.T) {
+	// Default response limit must accommodate two base64 copies of a full
+	// 16 MiB file evidence response while input stays capped at 8 MiB.
+	require.Greater(t, defaultMaxResponseBytes, 2*((db.MaxFileEvidenceBytes+2)/3)*4)
+	require.Equal(t, 8<<20, defaultMaxMessageBytes)
+
+	var output bytes.Buffer
+	transport := NewStdioTransport(io.NopCloser(strings.NewReader(strings.Repeat("x", 256)+"\n")), &output)
+	transport.maxMessageBytes = 128
+	transport.maxResponseBytes = 512
+	conn, err := transport.Connect(t.Context())
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = conn.Close() })
+
+	// Outbound response larger than maxMessageBytes succeeds within maxResponseBytes.
+	payload := strings.Repeat("a", 256)
+	require.NoError(t, conn.Write(t.Context(), testResponse(t, 19, map[string]any{"body": payload})))
+	response := decodeResponse(t, output.String())
+	require.Nil(t, response.Error)
+	require.Contains(t, string(response.Result), payload)
+
+	// Inbound request remains bounded by maxMessageBytes.
+	_, err = conn.Read(t.Context())
+	require.ErrorContains(t, err, "token too long")
 }
 
 func TestStdioConnectionReportsShortWrites(t *testing.T) {
@@ -325,7 +354,7 @@ func TestStdioConnectionCloseUnblocksWrite(t *testing.T) {
 }
 
 func TestStdioConnectionSerializesConcurrentWrites(t *testing.T) {
-	var output lockedBuffer
+	var output testfix.SyncBuffer
 	conn := connectStdio(t, "", &output)
 	const count = 32
 	var group sync.WaitGroup
@@ -401,11 +430,6 @@ func testResponse(t *testing.T, idValue int, result any) *jsonrpc.Response {
 	return &jsonrpc.Response{ID: id, Result: encoded}
 }
 
-type lockedBuffer struct {
-	mu  sync.Mutex
-	buf bytes.Buffer
-}
-
 type shortWriter struct{}
 
 func (shortWriter) Write(data []byte) (int, error) {
@@ -434,16 +458,4 @@ func (w *blockingWriter) Close() error {
 		close(w.unblock)
 	}
 	return nil
-}
-
-func (b *lockedBuffer) Write(data []byte) (int, error) {
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	return b.buf.Write(data)
-}
-
-func (b *lockedBuffer) String() string {
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	return b.buf.String()
 }

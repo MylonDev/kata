@@ -104,6 +104,13 @@ describe('IssueDetail', () => {
     },
   )
 
+  it('shows a whole first character in a comment avatar', () => {
+    const comments = [{ id: '1', author: '𠮷野', body: 'Comment', createdAt: '2026-08-01T13:00:00Z' }]
+    const { container } = render(IssueDetail, { props: { detail: { ...detail, comments } } })
+
+    expect(container.querySelector('.kit-avatar__initials')?.textContent).toBe('𠮷')
+  })
+
   it('renders the complete read-only issue presentation', async () => {
     render(IssueDetail, { props: { detail } })
 
@@ -124,6 +131,28 @@ describe('IssueDetail', () => {
     expect(within(region).queryByRole('button', { name: /edit/i })).toBeNull()
     expect(within(region).queryByText(/recurrence/i)).toBeNull()
     expect(within(region).queryByText(/history/i)).toBeNull()
+  })
+
+  it('renders the retained contributor separately from routing', () => {
+    render(IssueDetail, {
+      props: {
+        detail: {
+          ...detail,
+          comments: [
+            {
+              id: '7',
+              author: 'actor',
+              teammate: 'route',
+              attributedTeammate: 'writer',
+              body: 'Evidence',
+              createdAt: '2026-09-13T12:00:00Z',
+            },
+          ],
+        },
+      },
+    })
+    expect(screen.getByText('actor / writer')).toBeTruthy()
+    expect(screen.queryByText('actor / route')).toBeNull()
   })
 
   it('shows the teammate beside the accountable author', () => {
@@ -217,6 +246,8 @@ it('opens a comment endpoint and starts a typed reply from its canonical UID', a
           handle: 'abcd:abc123',
           kind: 'reply',
           author: 'finder',
+          teammate: 'target-route',
+          attributed_teammate: 'finder-display',
           target_edited: true,
         },
         backlinks: [
@@ -225,6 +256,9 @@ it('opens a comment endpoint and starts a typed reply from its canonical UID', a
             issue_uid: 'third-issue',
             handle: 'efgh:ghi789',
             kind: 'confirm',
+            author: 'reviewer',
+            teammate: 'review-route',
+            attributed_teammate: 'checker',
           },
         ],
       },
@@ -241,7 +275,11 @@ it('opens a comment endpoint and starts a typed reply from its canonical UID', a
     issueUID: '01TASK',
     commentUID: 'reply-comment',
   })
+  expect(screen.getByRole('button', { name: /Replies to abcd:abc123/ }).textContent).toContain(
+    'finder / finder-display',
+  )
   await fireEvent.click(screen.getByRole('button', { name: 'Show 1 confirmation reply' }))
+  expect(screen.getByText('reviewer / checker')).toBeDefined()
   await fireEvent.click(screen.getByRole('button', { name: 'Open efgh:ghi789' }))
   expect(onOpenComment).toHaveBeenCalledWith('third-issue', 'backlink-comment', {
     issueUID: '01TASK',

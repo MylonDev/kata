@@ -5,9 +5,11 @@ import (
 	"encoding/json/v2"
 	"errors"
 	"fmt"
-	"regexp"
+	"slices"
 	"time"
 	_ "time/tzdata" // embed IANA tz database so LoadLocation works without system tzdata
+
+	"go.kenn.io/kata/internal/lazyre"
 )
 
 // ErrInvalidValue is returned when a value fails type-specific validation
@@ -15,20 +17,22 @@ import (
 var ErrInvalidValue = errors.New("invalid value")
 
 // reULID matches a 26-character Crockford base32 ULID.
-var reULID = regexp.MustCompile(`^[0-9A-HJKMNP-TV-Z]{26}$`)
+var reULID = lazyre.New(`^[0-9A-HJKMNP-TV-Z]{26}$`)
 
 // ValidateCreateValue validates raw as a metadata value supplied at creation
 // time. Unlike Validate — which accepts a JSON null as "clear this key" — an
 // empty or null value is rejected here: at creation there is nothing to clear,
 // so a null value is a caller error. The rejection error wraps ErrInvalidValue
 // (as every validation error does) so callers can map it to a 400. Non-null
-// values delegate to Validate. Callers add their own framing/context; the
-// returned error carries only the "null values are not allowed at creation"
-// phrasing, no per-key prefix.
+// values delegate to Validate. Enumerated work keys name the accepted values
+// even when the caller supplies null.
 func ValidateCreateValue(registry map[string]Entry, key string, raw jsontext.Value) error {
 	if len(raw) == 0 || string(raw) == "null" {
-		if registry[key].Type == TypeAttention {
+		switch registry[key].Type {
+		case TypeAttention:
 			return validateAttention(raw)
+		case TypePRState:
+			return validatePRState(raw)
 		}
 		return fmt.Errorf("%w: null values are not allowed at creation", ErrInvalidValue)
 	}
@@ -58,13 +62,16 @@ func Validate(registry map[string]Entry, key string, raw jsontext.Value) error {
 	case TypeString:
 		return validateString(raw)
 	case TypeChecklist:
-		return validateChecklist(raw)
+		_, err := ParseChecklist(raw)
+		return err
 	case TypeTimezoneIANA:
 		return validateTimezoneIANA(raw)
 	case TypeSchedule:
-		return validateSchedule(raw)
+		return validateSchedule(key, raw)
 	case TypeAttention:
 		return validateAttention(raw)
+	case TypePRState:
+		return validatePRState(raw)
 	default:
 		return fmt.Errorf("no validator for type %d", entry.Type)
 	}
@@ -73,20 +80,31 @@ func Validate(registry map[string]Entry, key string, raw jsontext.Value) error {
 // AttentionValuesMessage names the accepted work.attention values.
 const AttentionValuesMessage = "work.attention must be one of ok, needs-human, stuck"
 
+// PRStateValuesMessage names the accepted work.pr_state values.
+const PRStateValuesMessage = "work.pr_state must be one of open, merged, closed"
+
 func validateAttention(raw jsontext.Value) error {
-	var value string
-	if err := json.Unmarshal(raw, &value); err == nil && (value == "ok" || value == "needs-human" || value == "stuck") {
-		return nil
-	}
-	return fmt.Errorf("%w: %s", ErrInvalidValue, AttentionValuesMessage)
+	return validateEnum(raw, AttentionValuesMessage, "ok", "needs-human", "stuck")
 }
 
-func validateSchedule(raw jsontext.Value) error {
+func validatePRState(raw jsontext.Value) error {
+	return validateEnum(raw, PRStateValuesMessage, "open", "merged", "closed")
+}
+
+func validateEnum(raw jsontext.Value, message string, allowed ...string) error {
+	var value string
+	if err := json.Unmarshal(raw, &value); err != nil || !slices.Contains(allowed, value) {
+		return fmt.Errorf("%w: %s", ErrInvalidValue, message)
+	}
+	return nil
+}
+
+func validateSchedule(key string, raw jsontext.Value) error {
 	var s string
 	if err := json.Unmarshal(raw, &s); err != nil {
 		return fmt.Errorf("%w: schedule must be a JSON string: %v", ErrInvalidValue, err)
 	}
-	if _, _, _, err := classifyScheduledOn(s); err != nil {
+	if _, _, _, err := classifyScheduledOn(key, s); err != nil {
 		return fmt.Errorf("%w: %v", ErrInvalidValue, err)
 	}
 	return nil
@@ -119,31 +137,34 @@ func validateString(raw jsontext.Value) error {
 	return nil
 }
 
-// checklistItem is one entry in a TypeChecklist array.
-type checklistItem struct {
-	ID   string  `json:"id"`
-	Text *string `json:"text"`
-	Done *bool   `json:"done"`
+// ChecklistItem is one entry in a TypeChecklist array. ParseChecklist
+// requires both pointers, distinguishing missing fields from "" and false.
+type ChecklistItem struct {
+	ID    string         `json:"id"`
+	Text  *string        `json:"text"`
+	Done  *bool          `json:"done"`
+	Extra jsontext.Value `json:",embed"`
 }
 
-func validateChecklist(raw jsontext.Value) error {
-	var items []checklistItem
+// ParseChecklist validates the reserved array and retains unrecognized item fields.
+func ParseChecklist(raw jsontext.Value) ([]ChecklistItem, error) {
+	items := []ChecklistItem{}
 	if err := json.Unmarshal(raw, &items); err != nil {
-		return fmt.Errorf("%w: checklist must be an array of items: %v", ErrInvalidValue, err)
+		return nil, fmt.Errorf("%w: checklist must be an array of items: %v", ErrInvalidValue, err)
 	}
 	for i, it := range items {
 		if !reULID.MatchString(it.ID) {
-			return fmt.Errorf("%w: item[%d].id must be a 26-char ULID, got %q",
+			return nil, fmt.Errorf("%w: item[%d].id must be a 26-char ULID, got %q",
 				ErrInvalidValue, i, it.ID)
 		}
 		if it.Text == nil {
-			return fmt.Errorf("%w: item[%d].text required", ErrInvalidValue, i)
+			return nil, fmt.Errorf("%w: item[%d].text required", ErrInvalidValue, i)
 		}
 		if it.Done == nil {
-			return fmt.Errorf("%w: item[%d].done required", ErrInvalidValue, i)
+			return nil, fmt.Errorf("%w: item[%d].done required", ErrInvalidValue, i)
 		}
 	}
-	return nil
+	return items, nil
 }
 
 func validateTimezoneIANA(raw jsontext.Value) error {

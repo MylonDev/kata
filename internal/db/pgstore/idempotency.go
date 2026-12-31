@@ -41,16 +41,37 @@ func (s *Store) LookupIssueMutationIdempotencyByIssue(
 	return s.lookupIssueMutationIdempotency(ctx, "e.issue_uid", issueUID, eventType, key, since)
 }
 
+// issueMutationIdempotencyQuery selects the newest keyed receipt of one event
+// type within a scope. scopeColumn is supplied only by the two fixed internal
+// wrappers above. The event type is written into the statement rather than
+// bound, so a generic prepared plan can still prove the partial-index
+// predicate. The project-scoped form reads idx_events_idempotency for
+// issue.created and idx_events_close_idempotency for issue.closed, so a new key
+// does not read the project's whole history. The close index holds the key's
+// first 256 characters, which bounds its entries whatever the key length
+// without depending on a digest function a FIPS build may disable; the full
+// equality keeps the match exact.
+func issueMutationIdempotencyQuery(scopeColumn, eventType string) (string, error) {
+	typeLiteral, err := db.IdempotentMutationTypeLiteral(eventType)
+	if err != nil {
+		return "", err
+	}
+	return eventSelect + ` WHERE e.type = ` + typeLiteral + `
+	      AND ` + scopeColumn + ` = $1
+	      AND left(e.payload::jsonb ->> 'idempotency_key', 256) = left($2::text, 256)
+	      AND e.payload::jsonb ->> 'idempotency_key' = $2
+	      AND e.created_at >= $3
+	      ORDER BY e.id DESC LIMIT 1`, nil
+}
+
 func (s *Store) lookupIssueMutationIdempotency(
 	ctx context.Context, scopeColumn string, scopeValue any, eventType, key string, since time.Time,
 ) (*db.IdempotencyMatch, error) {
-	// scopeColumn is supplied only by the two fixed internal wrappers above.
-	query := eventSelect + ` WHERE e.type = $1
-	      AND ` + scopeColumn + ` = $2
-	      AND e.payload::jsonb ->> 'idempotency_key' = $3
-	      AND e.created_at >= $4
-	      ORDER BY e.id DESC LIMIT 1`
-	event, err := scanEvent(s.QueryRowContext(ctx, query, eventType, scopeValue, key, formatStoredTime(since)))
+	query, err := issueMutationIdempotencyQuery(scopeColumn, eventType)
+	if err != nil {
+		return nil, err
+	}
+	event, err := scanEvent(s.QueryRowContext(ctx, query, scopeValue, key, formatStoredTime(since)))
 	if errors.Is(err, db.ErrNotFound) {
 		return nil, nil
 	}
@@ -84,12 +105,17 @@ func (s *Store) LookupCommentIdempotency(
 	key string,
 	since time.Time,
 ) (*db.CommentIdempotencyMatch, error) {
+	tx, err := s.BeginTx(ctx, &sql.TxOptions{ReadOnly: true, Isolation: sql.LevelRepeatableRead})
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = tx.Rollback() }()
 	query := eventSelect + ` WHERE e.type = 'issue.commented'
       AND e.issue_uid = $1
       AND e.payload::jsonb ->> 'idempotency_key' = $2
       AND e.created_at >= $3
       ORDER BY e.id DESC LIMIT 1`
-	event, err := scanEvent(s.QueryRowContext(ctx, query, issueUID, key, formatStoredTime(since)))
+	event, err := scanEvent(tx.QueryRowContext(ctx, query, issueUID, key, formatStoredTime(since)))
 	if errors.Is(err, db.ErrNotFound) {
 		return nil, nil
 	}
@@ -106,10 +132,16 @@ func (s *Store) LookupCommentIdempotency(
 	if err := json.Unmarshal([]byte(event.Payload), &payload); err != nil {
 		return nil, fmt.Errorf("decode comment idempotency payload: %w", err)
 	}
-	comment, err := scanComment(s.QueryRowContext(ctx,
+	comment, err := scanComment(tx.QueryRowContext(ctx,
 		commentSelect+` WHERE issue_id = $1 AND uid = $2`, *event.IssueID, payload.CommentUID))
 	if err != nil {
 		return nil, fmt.Errorf("comment idempotency match comment: %w", err)
+	}
+	if err := db.HydrateCommentDisplays(ctx, tx.QueryContext, []*db.Comment{&comment}, dollarPlaceholder, db.PostgresCommentUIDExpr); err != nil {
+		return nil, err
+	}
+	if err := tx.Commit(); err != nil {
+		return nil, err
 	}
 	return &db.CommentIdempotencyMatch{
 		Comment: comment, IssueUID: *event.IssueUID,

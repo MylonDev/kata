@@ -9,7 +9,6 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/google/jsonschema-go/jsonschema"
 	sdkmcp "github.com/modelcontextprotocol/go-sdk/mcp"
 	"github.com/stretchr/testify/require"
 	"go.kenn.io/kata/internal/agentguide"
@@ -28,18 +27,18 @@ func TestNativeSetupBoundary(t *testing.T) {
 	session := connectRawTestServerWithOptions(t, Options{Client: inertTestClient(t), ProjectID: 42, ProjectName: "spoke-project", Actor: "example-agent", Version: "test"})
 	listed, err := session.ListTools(t.Context(), nil)
 	require.NoError(t, err)
-	require.Contains(t, toolNames(listed.Tools), "kata.skills")
-	out := callWorkflowTool(t, session, "kata.skills", map[string]any{"name": "setup"})
+	require.Contains(t, toolNames(listed.Tools), "kata_skills")
+	out := callWorkflowTool(t, session, "kata_skills", map[string]any{"name": "setup"})
 	want, err := agentguide.ManagedBlock("mcp")
 	require.NoError(t, err)
 	require.Equal(t, want, out["managed_block"])
-	result, err := session.CallTool(t.Context(), &sdkmcp.CallToolParams{Name: "kata.skills", Arguments: map[string]any{"name": "setup"}})
+	result, err := session.CallTool(t.Context(), &sdkmcp.CallToolParams{Name: "kata_skills", Arguments: map[string]any{"name": "setup"}})
 	require.NoError(t, err)
 	require.False(t, result.IsError)
 	text := result.Content[0].(*sdkmcp.TextContent).Text
 	require.Contains(t, text, want)
 	for _, field := range []string{"path", "content", "workspace", "agent_mode"} {
-		result, err := session.CallTool(t.Context(), &sdkmcp.CallToolParams{Name: "kata.skills", Arguments: map[string]any{"name": "setup", field: path}})
+		result, err := session.CallTool(t.Context(), &sdkmcp.CallToolParams{Name: "kata_skills", Arguments: map[string]any{"name": "setup", field: path}})
 		require.NoError(t, err)
 		require.True(t, result.IsError, field)
 	}
@@ -88,10 +87,7 @@ func TestNativeGuideExamplesMatchCatalog(t *testing.T) {
 			for _, example := range examples {
 				tool := byName[example.Tool]
 				require.NotNil(t, tool, example.Tool)
-				var schema jsonschema.Schema
-				require.NoError(t, json.Unmarshal(mustJSON(t, tool.InputSchema), &schema))
-				resolved, err := schema.Resolve(nil)
-				require.NoError(t, err)
+				resolved := resolveToolInputSchema(t, tool.InputSchema)
 				require.NoError(t, resolved.Validate(example.Arguments), "%s: %s", example.Tool, mustJSON(t, example.Arguments))
 			}
 		})
@@ -99,19 +95,34 @@ func TestNativeGuideExamplesMatchCatalog(t *testing.T) {
 	md, _ := SkillMarkdown("workflow")
 	require.Contains(t, md, agentguide.MCPContract)
 	require.LessOrEqual(t, len(agentguide.MCPContract), 2000)
+	require.Contains(t, agentguide.MCPContract, "returned web_url")
+
+	checkBrief := func(name, text, claim string) {
+		t.Run(name+"/brief-before-claim", func(t *testing.T) {
+			before, _, found := strings.Cut(text, claim)
+			require.True(t, found, "missing %q", claim)
+			require.Contains(t, before, agentguide.MCPBriefRule)
+		})
+	}
+	checkBrief("MCPContract", agentguide.MCPContract, agentguide.MCPClaimRules)
+	for _, name := range []string{"quickstart", "claiming"} {
+		guide, ok := SkillMarkdown(name)
+		require.True(t, ok, name)
+		checkBrief(name, guide, `"tool":"kata_claim"`)
+	}
 }
 
 // An MCP-only client follows the published quickstart using fixture state.
 // It has no subprocess runner, so every step goes through MCP tools.
 func TestNativeQuickstartNoShell(t *testing.T) {
 	env := testenv.New(t)
-	project, err := env.DB.CreateProject(t.Context(), "spoke-project")
+	_, err := env.DB.CreateProject(t.Context(), "spoke-project")
 	require.NoError(t, err)
 	client, err := kataclient.NewWithHTTPClient(env.URL, env.HTTP)
 	require.NoError(t, err)
 	// Multi-project scope requires an explicit create project and qualified refs.
-	session := connectRawTestServerWithOptions(t, Options{Client: client, Scope: NewAllScope(), Actor: "example-agent", Version: "test"})
-	callWorkflowTool(t, session, "kata.skills", map[string]any{"name": "workflow"})
+	session := connectRawTestServerWithOptions(t, Options{Client: client, Scope: NewAllScope(), Actor: "example-agent", Version: "test", StartupSections: ServeStartupSections()})
+	callWorkflowTool(t, session, "kata_skills", map[string]any{"name": "workflow"})
 	ref := ""
 	examples := nativeExamples(t, "quickstart")
 	require.NotEmpty(t, examples)
@@ -123,26 +134,26 @@ func TestNativeQuickstartNoShell(t *testing.T) {
 		require.NoError(t, json.Unmarshal(args, &input))
 		out := callWorkflowTool(t, session, example.Tool, input)
 		called = append(called, example.Tool)
-		if strings.HasPrefix(example.Tool, "kata.load_") {
+		if strings.HasPrefix(example.Tool, "kata_load_") {
 			_, err := session.ListTools(t.Context(), nil)
 			require.NoError(t, err)
 		}
-		if example.Tool == "kata.create" {
+		if example.Tool == "kata_create" {
 			issue := out["issue"].(map[string]any)
-			ref = project.Name + "#" + issue["ref"].(string)
+			ref = issue["ref"].(string)
 			// A transport retry reuses the same operation key and issue.
 			again := callWorkflowTool(t, session, example.Tool, input)
 			require.Equal(t, issue["uid"], again["issue"].(map[string]any)["uid"])
 		}
-		if example.Tool == "kata.comment" {
+		if example.Tool == "kata_comment" {
 			again := callWorkflowTool(t, session, example.Tool, input)
 			require.Equal(t, out["comment"].(map[string]any)["uid"], again["comment"].(map[string]any)["uid"])
 		}
 	}
-	for _, name := range []string{"kata.search", "kata.create", "kata.claim", "kata.set_metadata", "kata.comment", "kata.close"} {
+	for _, name := range []string{"kata_search", "kata_create", "kata_claim", "kata_set_metadata", "kata_comment", "kata_close"} {
 		require.Contains(t, called, name)
 	}
-	final := callWorkflowTool(t, session, "kata.show", map[string]any{"ref": ref})["issue"].(map[string]any)
+	final := callWorkflowTool(t, session, "kata_show", map[string]any{"ref": ref})["issue"].(map[string]any)
 	require.Equal(t, "closed", final["status"])
 	require.Equal(t, "example-agent", final["owner"])
 }
@@ -158,22 +169,24 @@ func TestNativeGuidesSayCommentsCarryFindings(t *testing.T) {
 		descriptions[tool.Name] = tool.Description
 	}
 	require.NotRegexp(t, `\bprogress\b`, session.InitializeResult().Instructions)
-	require.Contains(t, descriptions["kata.comment"], "finding")
-	require.Contains(t, descriptions["kata.edit_comment"], "correct")
-	require.Contains(t, descriptions["kata.close"], "not merged")
-	for _, name := range []string{"kata.comment", "kata.edit_comment", "kata.close"} {
+	require.Contains(t, descriptions["kata_comment"], "finding")
+	require.Contains(t, descriptions["kata_edit_comment"], "correct")
+	require.Contains(t, descriptions["kata_close"], "not merged")
+	for _, name := range []string{"kata_comment", "kata_edit_comment", "kata_close"} {
 		require.NotRegexp(t, `\bprogress\b`, descriptions[name], name)
 	}
 	for _, guide := range skillGuides {
 		md, ok := SkillMarkdown(guide.name)
 		require.True(t, ok, guide.name)
 		if guide.name == "workflow" {
-			require.Contains(t, md, "except work.pr_url")
+			require.Contains(t, md, "except work.pr_url and work.pr_state")
 		}
 		require.NotRegexp(t, `\bprogress\b`, md, guide.name)
-		for _, text := range []string{"update work.attention and work.attention_msg", "kata.edit_comment", "not merged", "needs-review", "work.pr_url", "pr evidence"} {
+		for _, text := range []string{"work.attention_msg", "kata_edit_comment", "needs-review", "work.pr_url", "pr evidence"} {
 			require.Contains(t, md, text, guide.name)
 		}
+		require.Regexp(t, `update (work\.attention and work\.attention_msg|both attention fields)`, md, guide.name)
+		require.Regexp(t, `not merged|unmerged`, md, guide.name)
 		if guide.name == "quickstart" {
 			unfinished := regexp.MustCompile(`(?s)If unfinished,.*?\n\n`).FindString(md + "\n\n")
 			require.Regexp(t, `\bwork\.attention\b`, unfinished)
@@ -191,7 +204,7 @@ func TestNativeGuidesSayClaimsHaveTTL(t *testing.T) {
 	for _, tool := range listed.Tools {
 		descriptions[tool.Name] = tool.Description
 	}
-	for _, text := range []string{session.InitializeResult().Instructions, descriptions["kata.claim"]} {
+	for _, text := range []string{session.InitializeResult().Instructions, descriptions["kata_claim"]} {
 		require.Contains(t, text, "ttl_seconds")
 		require.Contains(t, text, "without if_unowned")
 	}
@@ -204,7 +217,7 @@ func TestNativeGuidesSayClaimsHaveTTL(t *testing.T) {
 		}
 		if guide.name == "quickstart" || guide.name == "claiming" {
 			for _, example := range nativeExamples(t, guide.name) {
-				if example.Tool == "kata.claim" {
+				if example.Tool == "kata_claim" {
 					require.Contains(t, example.Arguments, "ttl_seconds", guide.name)
 				}
 			}

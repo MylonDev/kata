@@ -28,17 +28,20 @@ type FoldClock struct {
 
 // FoldProjection is the folded state derived from a set of portable events.
 type FoldProjection struct {
-	CronRuns        map[string]FoldCronRun
-	CronJobs        map[string]FoldCronJob
-	CronWorkflows   map[string]FoldCronWorkflow
-	Issues          map[string]FoldIssue
-	Comments        map[string]FoldComment
-	Labels          map[FoldLabelKey]FoldElementState
-	Links           map[FoldLinkKey]FoldElementState
-	IssueMetadata   map[string]jsontext.Value
-	ProjectMetadata map[string]jsontext.Value
-	Warnings        []string
-	cronAuthors     map[string]foldCronAuthorCandidate
+	CronRuns            map[string]FoldCronRun
+	CronJobs            map[string]FoldCronJob
+	CronWorkflows       map[string]FoldCronWorkflow
+	Issues              map[string]FoldIssue
+	Comments            map[string]FoldComment
+	Labels              map[FoldLabelKey]FoldElementState
+	Links               map[FoldLinkKey]FoldElementState
+	IssueMetadata       map[string]jsontext.Value
+	ProjectMetadata     map[string]jsontext.Value
+	Warnings            []string
+	CronBlockedProjects map[string]error
+	cronAuthors         map[string]foldCronAuthorCandidate
+	// setLink and clearOlderParents maintain this index of live parent links during a fold; Links retains tombstones.
+	parentsByChild map[string]map[string]struct{}
 }
 
 // FoldCronJob retains project identity alongside the winning job document.
@@ -83,16 +86,17 @@ type FoldIssue struct {
 
 // FoldComment is the replayed comment state keyed by stable comment UID.
 type FoldComment struct {
-	ReplyToUID string
-	ReplyKind  string
-	EditedAt   string
-	UID        string
-	IssueUID   string
-	Author     string
-	Teammate   string
-	Body       string
-	CreatedAt  string
-	Clock      FoldClock
+	AttributedTeammate string
+	ReplyToUID         string
+	ReplyKind          string
+	EditedAt           string
+	UID                string
+	IssueUID           string
+	Author             string
+	Teammate           string
+	Body               string
+	CreatedAt          string
+	Clock              FoldClock
 }
 
 // FoldLabelKey identifies one issue-label edge.

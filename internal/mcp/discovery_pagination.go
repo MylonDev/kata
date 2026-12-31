@@ -11,12 +11,16 @@ import (
 )
 
 func (h toolHandlers) requireDiscoveryAPI(ctx context.Context) error {
-	supported, err := h.daemonSupportsAPIVersion(ctx, "0.27.0")
+	return h.requireDaemonAPI(ctx, "0.27.0", "paginated discovery")
+}
+
+func (h toolHandlers) requireDaemonAPI(ctx context.Context, minimum, feature string) error {
+	supported, err := h.daemonSupportsAPIVersion(ctx, minimum)
 	if err != nil {
 		return err
 	}
 	if !supported {
-		return errors.New("paginated discovery requires daemon API 0.27.0 or newer")
+		return fmt.Errorf("%s requires daemon API %s or newer", feature, minimum)
 	}
 	return nil
 }
@@ -66,7 +70,7 @@ func (h toolHandlers) list(ctx context.Context, _ *sdkmcp.CallToolRequest, input
 		return nil, IssueListOutput{}, err
 	}
 	project, outputProjects := outputProjectScope(projects)
-	out := IssueListOutput{Project: project, Projects: outputProjects, Issues: make([]IssueSummary, 0), Complete: true}
+	out := IssueListOutput{Project: project, Projects: outputProjects, Issues: make([]IssueReadSummary, 0), Complete: true}
 	if len(projects) == 0 {
 		if input.Cursor != "" {
 			return nil, IssueListOutput{}, errors.New("cursor scope changed; restart without a cursor")
@@ -86,7 +90,8 @@ func (h toolHandlers) list(ctx context.Context, _ *sdkmcp.CallToolRequest, input
 		out.NextCursor = response.NextCursor
 		out.Total = response.Total
 		for _, issue := range response.Issues {
-			out.Issues = append(out.Issues, h.summaryFromIssueOut(projects[0], issue))
+			summary := h.summaryFromIssueOut(projects[0], issue)
+			out.Issues = append(out.Issues, IssueReadSummary{IssueSummary: summary, ClosedReason: issue.ClosedReason, Successor: successorSummary(h.options.Scope.Mode(), issue.Successor)})
 		}
 	} else {
 		var projectIDs []int64
@@ -110,7 +115,7 @@ func (h toolHandlers) list(ctx context.Context, _ *sdkmcp.CallToolRequest, input
 		allowed := projectIDSet(projects)
 		for _, issue := range response.Issues {
 			if _, ok := allowed[issue.ProjectID]; ok {
-				out.Issues = append(out.Issues, summaryFromGlobalIssue(issue))
+				out.Issues = append(out.Issues, IssueReadSummary{IssueSummary: summaryFromGlobalIssue(h.options.Scope.Mode(), issue), ClosedReason: issue.ClosedReason, Successor: successorSummary(h.options.Scope.Mode(), issue.Successor)})
 			}
 		}
 	}

@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json/jsontext"
+	"errors"
 	"fmt"
 	"strings"
 	"sync"
@@ -44,12 +45,6 @@ func TestStorageConformance(t *testing.T) {
 		},
 		InstallRelayHistoryFullScanObserver: func(store db.Storage, observe func()) func() {
 			return pgstore.InstallRelayHistoryFullScanObserverForTest(store.(*pgstore.Store), observe)
-		},
-		OpenWithRelayCheckpointCapacity: func(t *testing.T, capacity int64) db.Storage {
-			t.Helper()
-			store, _ := openConformanceStore(t, db.WithRelayCheckpointCapacity(capacity))
-			t.Cleanup(func() { _ = store.Close() })
-			return store
 		},
 		BackdateCommentCreated: backdateCommentCreated,
 		SeedLegacyPendingClaim: func(ctx context.Context, store db.Storage, requestUID string) error {
@@ -149,8 +144,24 @@ hlc_physical_ms,hlc_counter,content_hash
 			}
 			return &expiry.String, nil
 		},
-		InstallRelayAckRowCounter: installRelayAckRowCounter,
-		ExpectedFailures:          pgstore.ExpectedConformanceFailures(),
+		LegacyAPITokenLookup: func(ctx context.Context, store db.Storage, plainDigest string) (int64, bool, error) {
+			var id int64
+			err := store.(*pgstore.Store).QueryRowContext(ctx,
+				`SELECT id FROM api_tokens WHERE token_hash = $1 AND revoked_at IS NULL
+				AND (expires_at IS NULL OR expires_at > $2)`,
+				plainDigest, time.Now().UTC().Format("2006-01-02T15:04:05.000Z")).Scan(&id)
+			if errors.Is(err, sql.ErrNoRows) {
+				return 0, false, nil
+			}
+			return id, err == nil, err
+		},
+		SetAPITokenHash: func(ctx context.Context, store db.Storage, id int64, hash string) error {
+			_, err := store.(*pgstore.Store).ExecContext(ctx, `UPDATE api_tokens SET token_hash = $1 WHERE id = $2`, hash, id)
+			return err
+		},
+		InstallRelayAckRowCounter:         installRelayAckRowCounter,
+		InstallImportMappingUpdateCounter: installImportMappingUpdateCounter,
+		ExpectedFailures:                  pgstore.ExpectedConformanceFailures(),
 	})
 }
 
@@ -212,7 +223,7 @@ func conformanceConfig() pgstore.Config {
 
 // openConformanceStore opens a store on its own clone of the conformance
 // template and returns the clone's DSN for reopening.
-func openConformanceStore(t *testing.T, opts ...db.OpenOption) (*pgstore.Store, string) {
+func openConformanceStore(t testing.TB, opts ...db.OpenOption) (*pgstore.Store, string) {
 	t.Helper()
 	dsn, cleanup := conformanceTemplate.NewDatabase(t, t.Context())
 	t.Cleanup(cleanup)
@@ -227,4 +238,39 @@ func backdateCommentCreated(ctx context.Context, store db.Storage, commentID int
 		`UPDATE comments SET created_at=$1 WHERE id=$2`,
 		createdAt.UTC(), commentID)
 	return err
+}
+
+func installImportMappingUpdateCounter(ctx context.Context, store db.Storage) (func(context.Context, string) (int64, error), func() error, error) {
+	sqlStore := store.(*pgstore.Store)
+	for _, stmt := range []string{
+		`CREATE TABLE import_mapping_update_counts (object_type TEXT NOT NULL)`,
+		`CREATE FUNCTION count_import_mapping_updates() RETURNS trigger LANGUAGE plpgsql AS $$
+        BEGIN
+            INSERT INTO import_mapping_update_counts(object_type) VALUES(NEW.object_type);
+            RETURN NULL;
+        END $$`,
+		`CREATE TRIGGER count_import_mapping_updates AFTER UPDATE ON import_mappings FOR EACH ROW EXECUTE FUNCTION count_import_mapping_updates()`,
+	} {
+		if _, err := sqlStore.ExecContext(ctx, stmt); err != nil {
+			return nil, nil, err
+		}
+	}
+	count := func(ctx context.Context, objectType string) (int64, error) {
+		var n int64
+		err := sqlStore.QueryRowContext(ctx, `SELECT COUNT(*) FROM import_mapping_update_counts WHERE object_type = $1`, objectType).Scan(&n)
+		return n, err
+	}
+	remove := func() error {
+		for _, stmt := range []string{
+			`DROP TRIGGER IF EXISTS count_import_mapping_updates ON import_mappings`,
+			`DROP FUNCTION IF EXISTS count_import_mapping_updates()`,
+			`DROP TABLE IF EXISTS import_mapping_update_counts`,
+		} {
+			if _, err := sqlStore.ExecContext(context.Background(), stmt); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
+	return count, remove, nil
 }

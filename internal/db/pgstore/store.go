@@ -48,9 +48,11 @@ type Store struct {
 	pollWakeCtx                  context.Context
 	stopPollWake                 context.CancelFunc
 	idempotencyDB                *sql.DB
+	eventClockDB                 *sql.DB
 	exportQ                      exportQueryer
 	rotationStage                func(context.Context) error
 	uiReadStage                  func(context.Context) error
+	closeAfterLockStage          func(context.Context) error
 	uiProjectStatsRead           func()
 	uiLinkDetailRead             func()
 	externalRootNow              func() time.Time
@@ -76,6 +78,11 @@ func (s *Store) Close() error {
 		idempotencyErr = s.idempotencyDB.Close()
 		s.idempotencyDB = nil
 	}
+	var eventClockErr error
+	if s.eventClockDB != nil {
+		eventClockErr = s.eventClockDB.Close()
+		s.eventClockDB = nil
+	}
 	var federationLockErr error
 	if s.federationLockDB != nil {
 		federationLockErr = s.federationLockDB.Close()
@@ -89,10 +96,19 @@ func (s *Store) Close() error {
 	return errors.Join(
 		leaseErr,
 		idempotencyErr,
+		eventClockErr,
 		federationLockErr,
 		pollWakeErr,
 		s.DB.Close(),
 	)
+}
+
+// exportQueryFunc adapts exportQueryContext, which reads through the export
+// snapshot when one is pinned, to a query surface for shared export helpers.
+type exportQueryFunc func(context.Context, string, ...any) (*sql.Rows, error)
+
+func (f exportQueryFunc) QueryContext(ctx context.Context, query string, args ...any) (*sql.Rows, error) {
+	return f(ctx, query, args...)
 }
 
 type exportQueryer interface {
@@ -211,6 +227,27 @@ func PeekSchemaVersionWithConfig(ctx context.Context, dsn string, pgConfig Confi
 	}
 	defer func() { _ = s.Close() }()
 	return s.currentVersion(ctx)
+}
+
+// MigrationLockHeldWithConfig probes PostgreSQL's schema migration advisory
+// lock non-blockingly and reports whether another session holds it.
+func MigrationLockHeldWithConfig(ctx context.Context, dsn string, pgConfig Config) (bool, error) {
+	pgConfig.SchemaMode = SchemaModeValidate
+	if err := pgConfig.Validate(); err != nil {
+		return false, err
+	}
+	s, err := openInternal(ctx, dsn, pgConfig, true, false, true)
+	if err != nil {
+		return false, err
+	}
+	defer func() { _ = s.Close() }()
+	var acquired bool
+	if err := s.QueryRowContext(ctx,
+		`SELECT pg_try_advisory_xact_lock_shared(hashtextextended($1, 0))`,
+		schemaMigrationLockKey).Scan(&acquired); err != nil {
+		return false, fmt.Errorf("probe postgres migration lock: %w", err)
+	}
+	return !acquired, nil
 }
 
 // currentVersion returns 0 when the meta table is absent or schema_version is

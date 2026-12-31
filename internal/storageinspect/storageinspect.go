@@ -24,7 +24,7 @@ type Inspector struct{}
 // ReadProfileIdentity reads the instance UID and schema version recorded in
 // the profile's existing storage. A schema read failure still reports the UID.
 func (Inspector) ReadProfileIdentity(ctx context.Context, profile config.LocalProfileConfig) (string, int, error) {
-	if isPostgres(profile.DSN) {
+	if config.IsPostgresDSN(profile.DSN) {
 		pg := profile.Config.Storage.Postgres
 		return pgstore.InspectMetadataWithConfig(ctx, profile.DSN, pgstore.ConfigFromValues(pg.Schema, pg.Mode, pg.SchemaOwner, pg.AllowInsecure))
 	}
@@ -76,10 +76,30 @@ func (Inspector) PeekCurrentSchema(ctx context.Context) (int, bool, error) {
 // CurrentSchemaVersion is the schema version this binary's daemon serves.
 func (Inspector) CurrentSchemaVersion() int { return db.CurrentSchemaVersion() }
 
+// PostgresMigrationLocked reports whether another process holds PostgreSQL's
+// schema migration advisory lock for the current home's storage.
+func (Inspector) PostgresMigrationLocked(ctx context.Context) (bool, error) {
+	dsn, err := config.KataDSN(ctx)
+	if err != nil || !config.IsPostgresDSN(dsn) {
+		return false, err
+	}
+	return storeopen.PostgresMigrationLockHeld(ctx, dsn)
+}
+
+// ProfilePostgresMigrationLocked reports whether another process holds
+// PostgreSQL's schema migration advisory lock for profile's storage.
+func (Inspector) ProfilePostgresMigrationLocked(ctx context.Context, profile config.LocalProfileConfig) (bool, error) {
+	if !config.IsPostgresDSN(profile.DSN) {
+		return false, nil
+	}
+	pg := profile.Config.Storage.Postgres
+	return pgstore.MigrationLockHeldWithConfig(ctx, profile.DSN, pgstore.ConfigFromValues(pg.Schema, pg.Mode, pg.SchemaOwner, pg.AllowInsecure))
+}
+
 // OpenProfileReadOnly opens a selected profile's existing storage without
 // preparation.
 func OpenProfileReadOnly(ctx context.Context, profile config.LocalProfileConfig) (db.Storage, error) {
-	if !isPostgres(profile.DSN) {
+	if !config.IsPostgresDSN(profile.DSN) {
 		sqlite := profile.Config.Storage.SQLite
 		busyTimeout, err := sqlite.BusyTimeoutDuration()
 		if err != nil {
@@ -92,8 +112,4 @@ func OpenProfileReadOnly(ctx context.Context, profile config.LocalProfileConfig)
 	// bootstrap it. OpenReadOnly's default PostgreSQL dispatch uses current-home
 	// configuration, so it is deliberately not used for a selected PG profile.
 	return storeopen.OpenWithConfig(ctx, profile.DSN, storeopen.Config{Postgres: pgstore.ConfigFromValues(pg.Schema, pg.Mode, pg.SchemaOwner, pg.AllowInsecure)}, db.ReadOnly())
-}
-
-func isPostgres(dsn string) bool {
-	return strings.HasPrefix(dsn, "postgres://") || strings.HasPrefix(dsn, "postgresql://")
 }

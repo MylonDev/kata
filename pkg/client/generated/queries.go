@@ -16,12 +16,94 @@ type AuditClosesQuery struct {
 
 	// Until RFC3339 timestamp (default: now)
 	Until *string `json:"until,omitempty"`
+
+	// Actor Filter by the actor who closed the issue
 	Actor *string `json:"actor,omitempty"`
+
+	// Issue Issue reference in the audited project
+	Issue *string `json:"issue,omitempty"`
+
+	// Session Exact session_id recorded on the close
+	Session *string `json:"session,omitempty"`
 
 	// Parent filter to closes of children of parent <ref>
 	Parent     *string `json:"parent,omitempty"`
 	Reason     *string `json:"reason,omitempty"`
 	NoEvidence *bool   `json:"no_evidence,omitempty"`
+}
+
+type ListAllCronJobsQuery struct {
+	ProjectIds []int64 `json:"project_ids,omitempty"`
+
+	// Status List only jobs whose latest run has any of these statuses, or never_ran for jobs without runs; repeat the parameter for several
+	Status         []ListAllCronJobsQueryStatus `json:"status,omitempty"`
+	IncludeDeleted *bool                        `json:"include_deleted,omitempty"`
+}
+
+func (l ListAllCronJobsQuery) Validate() error {
+	var errors runtime.ValidationErrors
+	if len(l.Status) > 7 {
+		errors = errors.Add("Status", fmt.Sprintf("must have at most 7 items, got %d", len(l.Status)))
+	}
+	for i, item := range l.Status {
+		if v, ok := any(item).(runtime.Validator); ok {
+			if err := v.Validate(); err != nil {
+				errors = errors.Append(fmt.Sprintf("Status[%d]", i), err)
+			}
+		}
+	}
+	if len(errors) == 0 {
+		return nil
+	}
+	return errors
+}
+
+type ListAllCronRunsQuery struct {
+	ProjectIds []int64 `json:"project_ids,omitempty"`
+
+	// Reason Structured reason code, or an exact legacy reason first line
+	Reason    *string `json:"reason,omitempty"`
+	JobUID    *string `json:"job_uid,omitempty"`
+	Limit     *int64  `json:"limit,omitempty" validate:"omitempty,gte=0,lte=100"`
+	BeforeUID *string `json:"before_uid,omitempty"`
+
+	// Status List only runs with any of these statuses; repeat the parameter for several
+	Status []ListAllCronRunsQueryStatus `json:"status,omitempty"`
+
+	// IssueUID Repeatable; matches any listed issue UID
+	IssueUID []string `json:"issue_uid,omitempty"`
+
+	// ExecutorLabel Repeatable; matches any listed executor label
+	ExecutorLabel []string `json:"executor_label,omitempty"`
+
+	// Teammate Repeatable; matches any listed teammate
+	Teammate []string `json:"teammate,omitempty"`
+
+	// Since Inclusive recording time (created_at) as an RFC 3339 instant; when repeated, the latest applies
+	Since []string `json:"since,omitempty"`
+}
+
+func (l ListAllCronRunsQuery) Validate() error {
+	var errors runtime.ValidationErrors
+	if l.Limit != nil {
+		if err := typesValidator.Var(l.Limit, "omitempty,gte=0,lte=100"); err != nil {
+			errors = errors.Append("Limit", err)
+		}
+	}
+	if len(l.Status) > 6 {
+		errors = errors.Add("Status", fmt.Sprintf("must have at most 6 items, got %d", len(l.Status)))
+	}
+	for i, item := range l.Status {
+		if v, ok := any(item).(runtime.Validator); ok {
+			if err := v.Validate(); err != nil {
+				errors = errors.Append(fmt.Sprintf("Status[%d]", i), err)
+			}
+		}
+	}
+	if len(errors) == 0 {
+		return nil
+	}
+	return errors
 }
 
 type DigestGlobalQuery struct {
@@ -35,8 +117,13 @@ func (d DigestGlobalQuery) Validate() error {
 }
 
 type PollEventsQuery struct {
-	AfterID *int64 `json:"after_id,omitempty"`
-	Limit   *int64 `json:"limit,omitempty"`
+	// Type Include event types starting with any of these literal, case-sensitive prefixes. Repeat for multiple prefixes.
+	Type []string `json:"type,omitempty"`
+
+	// ExcludeType Exclude event types starting with any of these literal, case-sensitive prefixes. Exclusions win. Reset signals always pass.
+	ExcludeType []string `json:"exclude_type,omitempty"`
+	AfterID     *int64   `json:"after_id,omitempty"`
+	Limit       *int64   `json:"limit,omitempty"`
 }
 
 type StreamEventsQuery struct {
@@ -45,6 +132,12 @@ type StreamEventsQuery struct {
 
 	// ProjectID Optional project ID filter. Omit to stream all visible project events.
 	ProjectID *int64 `json:"project_id,omitempty"`
+
+	// Type Include event types starting with any of these literal, case-sensitive prefixes. Repeat for multiple prefixes.
+	Type []string `json:"type,omitempty"`
+
+	// ExcludeType Exclude event types starting with any of these literal, case-sensitive prefixes. Exclusions win. Reset signals always pass.
+	ExcludeType []string `json:"exclude_type,omitempty"`
 }
 
 type GetFederationStatusQuery struct {
@@ -62,7 +155,10 @@ type ListAllIssuesQuery struct {
 	IncludeTotal *bool `json:"include_total,omitempty"`
 
 	// Compact Leave out issue bodies and keep only the metadata keys meta filters name, so a large issue cannot make the page too large to read
-	Compact   *bool                     `json:"compact,omitempty"`
+	Compact *bool `json:"compact,omitempty"`
+
+	// OmitBody Leave out issue bodies while keeping metadata whole
+	OmitBody  *bool                     `json:"omit_body,omitempty"`
 	ProjectID *int64                    `json:"project_id,omitempty"`
 	Status    *ListAllIssuesQueryStatus `json:"status,omitempty"`
 
@@ -160,20 +256,148 @@ func (d DetachProjectAliasQuery) Validate() error {
 
 type ListCronJobsQuery struct {
 	IncludeDeleted *bool `json:"include_deleted,omitempty"`
+
+	// Status List only jobs whose latest run has any of these statuses, or never_ran for jobs without runs; repeat the parameter for several
+	Status  []ListCronJobsQueryStatus `json:"status,omitempty"`
+	Include *string                   `json:"include,omitempty"`
+}
+
+func (l ListCronJobsQuery) Validate() error {
+	var errors runtime.ValidationErrors
+	if len(l.Status) > 7 {
+		errors = errors.Add("Status", fmt.Sprintf("must have at most 7 items, got %d", len(l.Status)))
+	}
+	for i, item := range l.Status {
+		if v, ok := any(item).(runtime.Validator); ok {
+			if err := v.Validate(); err != nil {
+				errors = errors.Append(fmt.Sprintf("Status[%d]", i), err)
+			}
+		}
+	}
+	if len(errors) == 0 {
+		return nil
+	}
+	return errors
+}
+
+type ValidateCronJobQuery struct {
+	// From RFC3339 preview start; defaults to daemon now.
+	From *string `json:"from,omitempty"`
+
+	// Count Number of next fires, from 1 through 100; defaults to 5.
+	Count *int64 `json:"count,omitempty" validate:"omitempty,gte=1,lte=100"`
+}
+
+func (v ValidateCronJobQuery) Validate() error {
+	return runtime.ConvertValidatorError(typesValidator.Struct(v))
+}
+
+type ShowCronJobQuery struct {
+	Include *string `json:"include,omitempty"`
+}
+
+type ListCronJobVersionsQuery struct {
+	Limit          *int64  `json:"limit,omitempty" validate:"omitempty,gte=0,lte=100"`
+	BeforeEventUID *string `json:"before_event_uid,omitempty"`
+}
+
+func (l ListCronJobVersionsQuery) Validate() error {
+	return runtime.ConvertValidatorError(typesValidator.Struct(l))
+}
+
+type ResumeCronProjectQuery struct {
+	DiscardMissed *bool `json:"discard_missed,omitempty"`
+}
+
+type PauseCronProjectQuery struct {
+	DiscardMissed *bool `json:"discard_missed,omitempty"`
+}
+
+type ListCronRequestsQuery struct {
+	State *ListCronRequestsQueryState `json:"state,omitempty"`
+}
+
+func (l ListCronRequestsQuery) Validate() error {
+	var errors runtime.ValidationErrors
+	if l.State != nil {
+		if v, ok := any(l.State).(runtime.Validator); ok {
+			if err := v.Validate(); err != nil {
+				errors = errors.Append("State", err)
+			}
+		}
+	}
+	if len(errors) == 0 {
+		return nil
+	}
+	return errors
 }
 
 type ListCronRunsQuery struct {
+	// Reason Structured reason code, or an exact legacy reason first line
+	Reason    *string `json:"reason,omitempty"`
 	JobUID    *string `json:"job_uid,omitempty"`
 	Limit     *int64  `json:"limit,omitempty" validate:"omitempty,gte=0,lte=100"`
 	BeforeUID *string `json:"before_uid,omitempty"`
+
+	// Status List only runs with any of these statuses; repeat the parameter for several
+	Status []ListCronRunsQueryStatus `json:"status,omitempty"`
+
+	// IssueUID Repeatable; matches any listed issue UID
+	IssueUID []string `json:"issue_uid,omitempty"`
+
+	// ExecutorLabel Repeatable; matches any listed executor label
+	ExecutorLabel []string `json:"executor_label,omitempty"`
+
+	// Teammate Repeatable; matches any listed teammate
+	Teammate []string `json:"teammate,omitempty"`
+
+	// Since Inclusive recording time (created_at) as an RFC 3339 instant; when repeated, the latest applies
+	Since []string `json:"since,omitempty"`
 }
 
 func (l ListCronRunsQuery) Validate() error {
-	return runtime.ConvertValidatorError(typesValidator.Struct(l))
+	var errors runtime.ValidationErrors
+	if l.Limit != nil {
+		if err := typesValidator.Var(l.Limit, "omitempty,gte=0,lte=100"); err != nil {
+			errors = errors.Append("Limit", err)
+		}
+	}
+	if len(l.Status) > 6 {
+		errors = errors.Add("Status", fmt.Sprintf("must have at most 6 items, got %d", len(l.Status)))
+	}
+	for i, item := range l.Status {
+		if v, ok := any(item).(runtime.Validator); ok {
+			if err := v.Validate(); err != nil {
+				errors = errors.Append(fmt.Sprintf("Status[%d]", i), err)
+			}
+		}
+	}
+	if len(errors) == 0 {
+		return nil
+	}
+	return errors
+}
+
+type GetCronRunStatsQuery struct {
+	JobUID      *string `json:"job_uid,omitempty"`
+	WorkflowUID *string `json:"workflow_uid,omitempty"`
+	Since       *string `json:"since,omitempty"`
+	Until       *string `json:"until,omitempty"`
+	Bucket      *string `json:"bucket,omitempty"`
+	Timezone    *string `json:"timezone,omitempty"`
 }
 
 type ListCronWorkflowsQuery struct {
 	IncludeDeleted *bool `json:"include_deleted,omitempty"`
+}
+
+type ListCronWorkflowVersionsQuery struct {
+	Limit          *int64  `json:"limit,omitempty" validate:"omitempty,gte=0,lte=100"`
+	BeforeEventUID *string `json:"before_event_uid,omitempty"`
+}
+
+func (l ListCronWorkflowVersionsQuery) Validate() error {
+	return runtime.ConvertValidatorError(typesValidator.Struct(l))
 }
 
 type DigestProjectQuery struct {
@@ -187,6 +411,12 @@ func (d DigestProjectQuery) Validate() error {
 }
 
 type PollProjectEventsQuery struct {
+	// Type Include event types starting with any of these literal, case-sensitive prefixes. Repeat for multiple prefixes.
+	Type []string `json:"type,omitempty"`
+
+	// ExcludeType Exclude event types starting with any of these literal, case-sensitive prefixes. Exclusions win. Reset signals always pass.
+	ExcludeType []string `json:"exclude_type,omitempty"`
+
 	// Issue Filter subject history by issue short ID, qualified ref, or UID.
 	Issue   *string `json:"issue,omitempty"`
 	AfterID *int64  `json:"after_id,omitempty"`
@@ -237,8 +467,9 @@ func (u UploadFederatedDocbankQuery) Validate() error {
 }
 
 type FederatedDocbankContentQuery struct {
-	ProjectUID string `json:"project_uid" validate:"required"`
-	Origin     string `json:"origin" validate:"required"`
+	ProjectUID string  `json:"project_uid" validate:"required"`
+	Origin     string  `json:"origin" validate:"required"`
+	Sha256     *string `json:"sha256,omitempty"`
 }
 
 func (f FederatedDocbankContentQuery) Validate() error {
@@ -254,6 +485,11 @@ type PollFederationProjectEventsQuery struct {
 
 	// Wait Seconds the hub may hold a caught-up project poll until an event commits. The hub caps it at the value in X-Kata-Federation-Poll-Wait-Max and answers at once when it cannot hold the request.
 	Wait *int64 `json:"wait,omitempty"`
+}
+
+type IngestFederationProjectEventsQuery struct {
+	// PartialNotEnrolled When true on a non-adoption push batch, accept authorized events and return refused_events for events touching issues in unenrolled projects instead of rejecting the entire batch with 403.
+	PartialNotEnrolled *bool `json:"partial_not_enrolled,omitempty"`
 }
 
 type WatchFederationProjectEventsQuery struct {
@@ -294,6 +530,14 @@ func (o OfferRelayDeliveriesQuery) Validate() error {
 		return nil
 	}
 	return errors
+}
+
+type GetRelayResetQuery struct {
+	Epoch *int64 `json:"epoch,omitempty" validate:"omitempty,gte=0"`
+}
+
+func (g GetRelayResetQuery) Validate() error {
+	return runtime.ConvertValidatorError(typesValidator.Struct(g))
 }
 
 type SearchFederationProjectQuery struct {
@@ -341,8 +585,11 @@ type ListIssuesQuery struct {
 	IncludeTotal *bool `json:"include_total,omitempty"`
 
 	// Compact Leave out issue bodies and keep only the metadata keys meta filters name, so a large issue cannot make the page too large to read
-	Compact *bool                  `json:"compact,omitempty"`
-	Status  *ListIssuesQueryStatus `json:"status,omitempty"`
+	Compact *bool `json:"compact,omitempty"`
+
+	// OmitBody Leave out issue bodies while keeping metadata whole
+	OmitBody *bool                  `json:"omit_body,omitempty"`
+	Status   *ListIssuesQueryStatus `json:"status,omitempty"`
 
 	// Priority exact priority filter (0..4 or none for unset); empty = no filter
 	Priority *string `json:"priority,omitempty"`
@@ -423,6 +670,16 @@ type GetExternalRootBridgeQuery struct {
 	Actor *string `json:"actor,omitempty"`
 }
 
+type ReadFileEvidenceQuery struct {
+	EventUID *string `json:"event_uid,omitempty"`
+	Index    *int64  `json:"index,omitempty" validate:"omitempty,gte=0"`
+	Content  *bool   `json:"content,omitempty"`
+}
+
+func (r ReadFileEvidenceQuery) Validate() error {
+	return runtime.ConvertValidatorError(typesValidator.Struct(r))
+}
+
 type ReachableIssueGraphQuery struct {
 	// Depth full or a bounded hop count such as 1, 2, or 3
 	Depth    *string `json:"depth,omitempty"`
@@ -462,6 +719,10 @@ func (i IssuePlanningDatesQuery) Validate() error {
 		return nil
 	}
 	return errors
+}
+
+type GetProjectNotificationActorQuery struct {
+	RequestedActor *string `json:"requested_actor,omitempty"`
 }
 
 type ReadyIssuesQuery struct {
@@ -575,6 +836,49 @@ func (r ReadyIssuesGlobalQuery) Validate() error {
 	return errors
 }
 
+type SearchAllIssuesQuery struct {
+	Q    string                   `json:"q" validate:"required"`
+	Mode SearchAllIssuesQueryMode `json:"mode" validate:"required"`
+
+	// ProjectIds Restrict to these positive project IDs
+	ProjectIds []int64 `json:"project_ids,omitempty"`
+	Cursor     *string `json:"cursor,omitempty"`
+
+	// Limit Maximum results per page, default 20
+	Limit          *int64                      `json:"limit,omitempty"`
+	Status         *SearchAllIssuesQueryStatus `json:"status,omitempty"`
+	IncludeDeleted *bool                       `json:"include_deleted,omitempty"`
+	Label          []string                    `json:"label,omitempty"`
+	ExcludeLabel   []string                    `json:"exclude_label,omitempty"`
+}
+
+func (s SearchAllIssuesQuery) Validate() error {
+	var errors runtime.ValidationErrors
+	if err := typesValidator.Var(s.Q, "required"); err != nil {
+		errors = errors.Append("Q", err)
+	}
+	if v, ok := any(s.Mode).(runtime.Validator); ok {
+		if err := v.Validate(); err != nil {
+			errors = errors.Append("Mode", err)
+		}
+	}
+	if s.Status != nil {
+		if v, ok := any(s.Status).(runtime.Validator); ok {
+			if err := v.Validate(); err != nil {
+				errors = errors.Append("Status", err)
+			}
+		}
+	}
+	if len(errors) == 0 {
+		return nil
+	}
+	return errors
+}
+
+type ListUIFoldersQuery struct {
+	Path *string `json:"path,omitempty"`
+}
+
 type ResolveUIIssueReferenceQuery struct {
 	ProjectID *int64  `json:"project_id,omitempty"`
 	Project   *string `json:"project,omitempty"`
@@ -594,13 +898,33 @@ func (r ReadUILaunchTargetQuery) Validate() error {
 }
 
 type ReadUIReferencesQuery struct {
-	Q          *string  `json:"q,omitempty"`
-	ProjectUID *string  `json:"project_uid,omitempty"`
-	IssueUID   []string `json:"issue_uid,omitempty"`
-	Limit      *int64   `json:"limit,omitempty"`
+	Q *string `json:"q,omitempty"`
+
+	// Status Issue status; omit to search open and closed issues
+	Status     *ReadUIReferencesQueryStatus `json:"status,omitempty"`
+	ProjectUID *string                      `json:"project_uid,omitempty"`
+	IssueUID   []string                     `json:"issue_uid,omitempty"`
+	Limit      *int64                       `json:"limit,omitempty"`
+}
+
+func (r ReadUIReferencesQuery) Validate() error {
+	var errors runtime.ValidationErrors
+	if r.Status != nil {
+		if v, ok := any(r.Status).(runtime.Validator); ok {
+			if err := v.Validate(); err != nil {
+				errors = errors.Append("Status", err)
+			}
+		}
+	}
+	if len(errors) == 0 {
+		return nil
+	}
+	return errors
 }
 
 type ReadUISnapshotQuery struct {
+	// ListVersion Version of the list held by the browser when selecting an issue.
+	ListVersion      *string                           `json:"list_version,omitempty"`
 	View             *string                           `json:"view,omitempty"`
 	ProjectUID       *string                           `json:"project_uid,omitempty"`
 	Status           []string                          `json:"status,omitempty"`
@@ -611,9 +935,15 @@ type ReadUISnapshotQuery struct {
 	SelectedIssueUID *string                           `json:"selected_issue_uid,omitempty"`
 	IncludeGraph     *bool                             `json:"include_graph,omitempty"`
 	IncludeHistory   *bool                             `json:"include_history,omitempty"`
-	LocalDate        *string                           `json:"local_date,omitempty"`
-	TimeZone         *string                           `json:"time_zone,omitempty"`
-	Limit            *int64                            `json:"limit,omitempty"`
+
+	// IncludeDescendants When true, descendants holds every issue below a collection issue through parent links, at any depth and in any project the principal can read, whatever the view and filters. Issues already in collection are left out.
+	IncludeDescendants *bool   `json:"include_descendants,omitempty"`
+	LocalDate          *string `json:"local_date,omitempty"`
+	TimeZone           *string `json:"time_zone,omitempty"`
+	Limit              *int64  `json:"limit,omitempty"`
+
+	// ClosedLimit When set (1-1000), collection holds every matching open issue but only this many of the most recently closed matching issues, and closed_total counts every matching closed issue. Not accepted for the today, upcoming, deadlines, and delegated views.
+	ClosedLimit *int64 `json:"closed_limit,omitempty"`
 }
 
 func (r ReadUISnapshotQuery) Validate() error {

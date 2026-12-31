@@ -318,6 +318,7 @@ func TestStatusListsOnlyTheCallersSubscriptionsWithoutDestinations(t *testing.T)
 		require.NoError(t, err)
 		require.Len(t, list.Events, 1)
 		assert.Equal(t, mcpevents.EventName, list.Events[0].Name)
+		assert.Contains(t, list.Events[0].Description, "kata_inbox")
 		assert.Equal(t, []string{"webhook"}, list.Events[0].Delivery)
 	})
 }
@@ -328,7 +329,9 @@ func TestTerminatedBodyMessageIsTheWireName(t *testing.T) {
 		message string
 	}{
 		"principal_revoked": {mcpevents.CodeForbidden, "Forbidden"},
+		"scope_removed":     {mcpevents.CodeForbidden, "Forbidden"},
 		"event_removed":     {mcpevents.CodeNotFound, "NotFound"},
+		"endpoint_dead":     {mcpevents.CodeCallbackEndpoint, "CallbackEndpointError"},
 	} {
 		body, _, err := mcpevents.TerminatedBody(reason)
 		require.NoError(t, err)

@@ -1,6 +1,7 @@
 // @vitest-environment jsdom
 import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/svelte'
-import { afterEach, beforeEach, expect, it, vi } from 'vitest'
+import { createRawSnippet } from 'svelte'
+import { afterEach, beforeEach, expect, it, vi, type Mock } from 'vitest'
 import IssueAttachments from './src/components/IssueAttachments.svelte'
 
 const id = '01JB3Z6V2K8M4Q9T1X5W7Y0RNA'
@@ -10,17 +11,16 @@ const entry = {
   size: 12,
   docbank_version: '6f1c2e8a-2222-4222-8222-222222222222',
 }
+let createObjectURL: Mock<typeof URL.createObjectURL>
+let revokeObjectURL: Mock<typeof URL.revokeObjectURL>
 beforeEach(() => {
-  vi.stubGlobal(
-    'URL',
-    Object.assign(URL, {
-      createObjectURL: vi.fn(() => 'blob:preview'),
-      revokeObjectURL: vi.fn(),
-    }),
-  )
+  createObjectURL = vi.fn(() => 'blob:preview')
+  revokeObjectURL = vi.fn()
+  vi.stubGlobal('URL', Object.assign(URL, { createObjectURL, revokeObjectURL }))
 })
 afterEach(() => {
   cleanup()
+  vi.unstubAllGlobals()
   vi.restoreAllMocks()
 })
 it('loads image previews through the host fetch and revokes URLs on unmount', async () => {
@@ -47,7 +47,7 @@ it('loads image previews through the host fetch and revokes URLs on unmount', as
     expect(screen.getByAltText('screen.png').getAttribute('src')).toBe('blob:preview'),
   )
   result.unmount()
-  expect(URL.revokeObjectURL).toHaveBeenCalledWith('blob:preview')
+  expect(revokeObjectURL).toHaveBeenCalledWith('blob:preview')
 })
 
 it('discards an open preview when only its origin changes', async () => {
@@ -60,12 +60,12 @@ it('discards an open preview when only its origin changes', async () => {
   await fireEvent.click(screen.getByRole('button', { name: 'Preview screen.png' }))
   await waitFor(() => expect(screen.getByAltText('screen.png')).toBeTruthy())
   await rerender({ attachments: { [id]: { ...entry, origin: 'spoke-two' } } })
-  await waitFor(() => expect(URL.revokeObjectURL).toHaveBeenCalledWith('blob:preview'))
+  await waitFor(() => expect(revokeObjectURL).toHaveBeenCalledWith('blob:preview'))
   expect(screen.queryByAltText('screen.png')).toBeNull()
 })
 
 it('revokes previews when attachments become unavailable', async () => {
-  vi.mocked(URL.createObjectURL).mockReturnValueOnce('blob:new-origin')
+  createObjectURL.mockReturnValueOnce('blob:new-origin')
   const { rerender } = render(IssueAttachments, {
     attachmentsEnabled: true,
     attachments: { [id]: entry },
@@ -75,7 +75,7 @@ it('revokes previews when attachments become unavailable', async () => {
   await fireEvent.click(screen.getByRole('button', { name: 'Preview screen.png' }))
   await waitFor(() => expect(screen.getByAltText('screen.png').getAttribute('src')).toBe('blob:new-origin'))
   await rerender({ attachmentsEnabled: false })
-  await waitFor(() => expect(URL.revokeObjectURL).toHaveBeenCalledWith('blob:new-origin'))
+  await waitFor(() => expect(revokeObjectURL).toHaveBeenCalledWith('blob:new-origin'))
   expect(screen.queryByAltText('screen.png')).toBeNull()
   await rerender({ attachmentsEnabled: true })
   expect(screen.getByRole('button', { name: 'Preview screen.png' })).toBeTruthy()
@@ -97,27 +97,36 @@ it.each([
       actionsDisabled: true,
       fetchAttachment,
     })
-    const button = screen.getByRole('button', { name: `${action} ${name}` }) as HTMLButtonElement
+    const button = screen.getByRole<HTMLButtonElement>('button', { name: `${action} ${name}` })
     expect(button.disabled).toBe(false)
     await fireEvent.click(button)
     await waitFor(() => expect(fetchAttachment).toHaveBeenCalledWith(`/attachments/${id}/content`))
   },
 )
-it('caps image previews at 20 MiB and shows the CLI hint above 100 MiB', () => {
-  render(IssueAttachments, {
+it('caps image previews at 20 MiB and copies the CLI command above 100 MiB', async () => {
+  const writeText = vi.fn().mockResolvedValue(undefined)
+  vi.stubGlobal('navigator', { ...navigator, clipboard: { writeText } })
+  const view = render(IssueAttachments, {
     attachmentsEnabled: true,
     attachments: {
       [id.slice(0, -1) + 'B']: { ...entry, size: 21 << 20 },
       [id.slice(0, -1) + 'C']: { ...entry, name: 'large.png', size: 101 << 20 },
     },
     baseURL: '/attachments',
-    issueRef: 'example-project#abcd',
+    issueRef: 'example project#abcd',
     fetchAttachment: vi.fn(),
   })
   expect(screen.queryByRole('button', { name: /Preview/ })).toBeNull()
-  expect(
-    screen.getByText(`kata docbank attachments get example-project#abcd ${id.slice(0, -1)}C`),
-  ).toBeTruthy()
+  const command = `kata docbank attachments get 'example project#abcd' ${id.slice(0, -1)}C`
+  await fireEvent.click(screen.getByRole('button', { name: `Copy download command for large.png: ${command}` }))
+  expect(writeText).toHaveBeenCalledWith(command)
+
+  for (const [daemonName, argument] of [["O'Brien", `'O'"'"'Brien'`], ['O’Brien', `'O'"’"'Brien'`], ['@team', '@team'], ['#team', "'#team'"]] as const) {
+    await view.rerender({ daemonName })
+    const remoteCommand = `kata --daemon=${argument} docbank attachments get 'example project#abcd' ${id.slice(0, -1)}C`
+    await fireEvent.click(screen.getByRole('button', { name: `Copy download command for large.png: ${remoteCommand}` }))
+    expect(writeText).toHaveBeenLastCalledWith(remoteCommand)
+  }
 })
 it('shows an unavailable state while preserving name, type and size', async () => {
   render(IssueAttachments, {
@@ -129,7 +138,7 @@ it('shows an unavailable state while preserving name, type and size', async () =
     },
   })
   await fireEvent.click(screen.getByRole('button', { name: 'Preview screen.png' }))
-  await waitFor(() => expect(screen.getByText('docbank_not_configured')).toBeTruthy())
+  await waitFor(() => expect(screen.getByText("Kata isn't connected to Docbank.")).toBeTruthy())
   expect(screen.getByText('screen.png')).toBeTruthy()
   expect(screen.getByText('12 B · PNG image')).toBeTruthy()
 })
@@ -166,7 +175,7 @@ it('uploads the selected batch through a refresh and shows per-file progress and
   expect(uploadAttachment).toHaveBeenNthCalledWith(1, files[0])
   expect(uploadAttachment).toHaveBeenNthCalledWith(2, files[1])
   await waitFor(() =>
-    expect(screen.getByRole('status').textContent).toBe('clip.mp4 attachment_too_large'),
+    expect(screen.getByRole('alert').textContent).toContain('clip.mp4 attachment_too_large'),
   )
   expect(screen.getByRole('button', { name: 'Attach files' }).hasAttribute('disabled')).toBe(false)
 })
@@ -191,10 +200,10 @@ it('plays a video with a typed blob and revokes it when context changes', async 
   const video = container.querySelector('video')!
   expect(screen.getByRole('button', { name: 'Open video in expanded view' })).toBeTruthy()
   expect(video.preload).toBe('metadata')
-  const blob = vi.mocked(URL.createObjectURL).mock.calls[0]![0] as Blob
+  const blob = createObjectURL.mock.calls[0]![0] as Blob
   expect(blob.type).toBe(media_type)
   await rerender({ baseURL: '/other-issue/attachments' })
-  expect(URL.revokeObjectURL).toHaveBeenCalledWith('blob:preview')
+  expect(revokeObjectURL).toHaveBeenCalledWith('blob:preview')
   expect(container.querySelector('video')).toBeNull()
 })
 it('keeps file details without actions when Docbank is unavailable', () => {
@@ -211,7 +220,7 @@ it('keeps file details without actions when Docbank is unavailable', () => {
 })
 
 it('keeps an open video when another attachment changes and revokes removed or replaced references', async () => {
-  vi.mocked(URL.createObjectURL)
+  createObjectURL
     .mockReturnValueOnce('blob:video')
     .mockReturnValueOnce('blob:download')
     .mockReturnValueOnce('blob:image')
@@ -242,31 +251,31 @@ it('keeps an open video when another attachment changes and revokes removed or r
   await waitFor(() => expect(fetchAttachment).toHaveBeenCalledTimes(2))
   await view.rerender({ attachments: { [id]: { ...videoEntry } } })
   expect(view.container.querySelector('video')).toBe(video)
-  expect(URL.revokeObjectURL).not.toHaveBeenCalled()
+  expect(revokeObjectURL).not.toHaveBeenCalled()
   finishDownload(new Blob(['download']))
   await waitFor(() => expect(click).toHaveBeenCalledOnce())
   expect(click.mock.instances[0]).toHaveProperty('download', 'clip.mp4')
   expect(click.mock.instances[0]).toHaveProperty('href', 'blob:download')
-  await waitFor(() => expect(URL.revokeObjectURL).toHaveBeenCalledWith('blob:download'))
-  vi.mocked(URL.revokeObjectURL).mockClear()
+  await waitFor(() => expect(revokeObjectURL).toHaveBeenCalledWith('blob:download'))
+  revokeObjectURL.mockClear()
   const reordered = { ...videoEntry }
   await view.rerender({ attachments: { [id]: reordered, [otherID]: entry } })
   expect(view.container.querySelector('video')).toBe(video)
-  expect(URL.revokeObjectURL).not.toHaveBeenCalled()
+  expect(revokeObjectURL).not.toHaveBeenCalled()
   await fireEvent.click(screen.getByRole('button', { name: 'Preview screen.png' }))
   await waitFor(() => expect(screen.getByAltText('screen.png')).toBeTruthy())
   await view.rerender({
     attachments: { [id]: videoEntry },
   })
   expect(view.container.querySelector('video')).toBe(video)
-  expect(URL.revokeObjectURL).toHaveBeenCalledTimes(1)
-  expect(URL.revokeObjectURL).toHaveBeenCalledWith('blob:image')
-  expect(URL.revokeObjectURL).not.toHaveBeenCalledWith('blob:video')
+  expect(revokeObjectURL).toHaveBeenCalledTimes(1)
+  expect(revokeObjectURL).toHaveBeenCalledWith('blob:image')
+  expect(revokeObjectURL).not.toHaveBeenCalledWith('blob:video')
   expect(screen.queryByAltText('screen.png')).toBeNull()
   await view.rerender({ attachments: { [id]: { ...videoEntry, size: 13 } } })
   expect(view.container.querySelector('video')).toBeNull()
-  expect(URL.revokeObjectURL).toHaveBeenCalledTimes(2)
-  expect(URL.revokeObjectURL).toHaveBeenCalledWith('blob:video')
+  expect(revokeObjectURL).toHaveBeenCalledTimes(2)
+  expect(revokeObjectURL).toHaveBeenCalledWith('blob:video')
 })
 
 it('offers downloads for types outside the inline list', () => {
@@ -285,4 +294,132 @@ it('offers downloads for types outside the inline list', () => {
 it('gives each reference a stable history anchor', () => {
   const { container } = render(IssueAttachments, { attachments: { [id]: entry }, baseURL: '/attachments' })
   expect(container.querySelector(`[id="kata-attachment-${id}"]`)?.textContent).toContain('screen.png')
+})
+
+const docbankMissing = createRawSnippet(() => ({
+  render: () => '<span>Connect here</span>',
+}))
+
+it('keeps Connect for a failed batch until that file is chosen again', async () => {
+  const uploadAttachment = vi
+    .fn()
+    .mockRejectedValueOnce(new Error('docbank_not_configured: run kata docbank setup'))
+    .mockRejectedValueOnce(new Error('attachment_invalid: name has a control character'))
+    .mockResolvedValueOnce(undefined)
+  const view = render(IssueAttachments, {
+    attachmentsEnabled: true,
+    baseURL: '/attachments',
+    uploadAttachment,
+    docbankMissing,
+  })
+  const input = view.container.querySelector('input[type="file"]')!
+  expect(screen.queryByText('Connect here')).toBeNull()
+  await fireEvent.change(input, {
+    target: { files: [new File(['a'], 'a.txt'), new File(['b'], 'b\tc.txt')] },
+  })
+  await waitFor(() => expect(screen.getByText(/attachment_invalid/)).toBeTruthy())
+  expect(screen.getByText('Connect here')).toBeTruthy()
+  await fireEvent.change(input, {
+    target: { files: [new File(['a'], 'a.txt')] },
+  })
+  await waitFor(() => expect(uploadAttachment).toHaveBeenCalledTimes(3))
+  await waitFor(() => expect(screen.queryByText('Connect here')).toBeNull())
+})
+
+it('shows Docbank setup guidance and places Connect beside the failed upload', async () => {
+  let finish = () => {}
+  const uploadAttachment = vi
+    .fn()
+    .mockRejectedValueOnce(
+      new Error('docbank_not_configured: run `kata docbank setup` on the Kata server'),
+    )
+    .mockImplementationOnce(() => new Promise<void>((resolve) => (finish = resolve)))
+  const view = render(IssueAttachments, {
+    attachmentsEnabled: true,
+    attachments: { [id]: entry },
+    baseURL: '/attachments',
+    uploadAttachment,
+    fetchAttachment: async () => {
+      throw new Error(
+        "docbank_hub_not_configured: run `kata docbank setup` on the project's root hub",
+      )
+    },
+  })
+  await fireEvent.change(view.container.querySelector('input[type="file"]')!, {
+    target: { files: [new File(['a'], 'a.txt'), new File(['c'], 'c.txt')] },
+  })
+  await fireEvent.click(screen.getByRole('button', { name: 'Preview screen.png' }))
+  await waitFor(() => expect(screen.getAllByRole('alert')).toHaveLength(2))
+  const [local, hub] = screen
+    .getAllByRole('alert')
+    .map((node) => node.querySelector('.kit-notice__message')!)
+  expect(local!.textContent).toBe(
+    "a.txt: Kata isn't connected to Docbank. Run kata docbank setup on the Kata server.",
+  )
+  expect(local!.querySelector('code')?.textContent).toBe('kata docbank setup')
+  expect(hub!.textContent).toBe(
+    "The project's hub isn't connected to Docbank. Run kata docbank setup on the project's root hub.",
+  )
+  expect(hub!.querySelector('code')?.textContent).toBe('kata docbank setup')
+  expect(view.container.textContent).not.toMatch(/docbank_|`/)
+  expect(screen.getAllByRole('status').map((node) => node.textContent?.trim())).toContain(
+    'c.txt uploading',
+  )
+  finish()
+  await view.rerender({ docbankMissing })
+  const alerts = screen.getAllByRole('alert')
+  expect(screen.getByText('Connect here')).toBeTruthy()
+  expect(alerts[1]!.parentElement?.textContent).not.toContain('Connect here')
+})
+
+it('offers Connect under the file whose preview found no Docbank', async () => {
+  const view = render(IssueAttachments, {
+    attachmentsEnabled: true,
+    attachments: { [id]: entry },
+    baseURL: '/attachments',
+    fetchAttachment: async () => {
+      throw new Error('docbank_not_configured: run `kata docbank setup` on the Kata server')
+    },
+    docbankMissing,
+  })
+  await fireEvent.click(screen.getByRole('button', { name: 'Preview screen.png' }))
+  const connect = await screen.findByText('Connect here')
+  const row = view.container.querySelector(`[id="kata-attachment-${id}"]`)!
+  expect(row.contains(connect)).toBe(true)
+  const failure = screen.getByText(/isn't connected to Docbank/)
+  expect(failure.compareDocumentPosition(connect) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy()
+})
+
+it('replaces Docbank failures once Connect reports Docbank connected', async () => {
+  const connectable = createRawSnippet((connected: () => () => void) => ({
+    render: () => '<button>Connect here</button>',
+    setup: (node) => {
+      node.addEventListener('click', () => connected()())
+    },
+  }))
+  const uploadAttachment = vi
+    .fn()
+    .mockRejectedValueOnce(
+      new Error('docbank_not_configured: run `kata docbank setup` on the Kata server'),
+    )
+  const view = render(IssueAttachments, {
+    attachmentsEnabled: true,
+    attachments: { [id]: entry },
+    baseURL: '/attachments',
+    uploadAttachment,
+    fetchAttachment: async () => {
+      throw new Error('docbank_not_configured: run `kata docbank setup` on the Kata server')
+    },
+    docbankMissing: connectable,
+  })
+  await fireEvent.change(view.container.querySelector('input[type="file"]')!, {
+    target: { files: [new File(['a'], 'a.txt')] },
+  })
+  await fireEvent.click(screen.getByRole('button', { name: 'Preview screen.png' }))
+  await waitFor(() => expect(screen.getAllByText(/isn't connected to Docbank/)).toHaveLength(2))
+  await fireEvent.click(screen.getByRole('button', { name: 'Connect here' }))
+  await waitFor(() => expect(screen.queryByText(/isn't connected to Docbank/)).toBeNull())
+  expect(screen.getByText('a.txt: Docbank is connected. Choose the file again.')).toBeTruthy()
+  expect(screen.getByText('Docbank is connected. Try again.')).toBeTruthy()
+  expect(screen.queryByRole('button', { name: 'Connect here' })).toBeNull()
 })

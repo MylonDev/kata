@@ -3,6 +3,7 @@ package sqlitestore_test
 import (
 	"context"
 	"encoding/json/jsontext"
+	"encoding/json/v2"
 	"errors"
 	"fmt"
 	"strconv"
@@ -13,7 +14,6 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"go.kenn.io/kata/internal/db"
-	"go.kenn.io/kata/internal/db/dbtest"
 	"go.kenn.io/kata/internal/db/sqlitestore"
 	katauid "go.kenn.io/kata/internal/uid"
 )
@@ -626,12 +626,6 @@ func TestResetFederatedProjectIfNoPendingPushRejectsPendingLocalEvents(t *testin
 	assert.Equal(t, evt.ID, events[1].ID)
 }
 
-func TestResetFederatedProjectIgnoresRejectedPendingClaims(t *testing.T) {
-	t.Parallel()
-	d := openTestDB(t)
-	dbtest.RunFederationResetIgnoresRejectedPendingClaims(t, d)
-}
-
 func TestResetFederatedProjectIfNoPendingPushIgnoresUnsupportedLocalEvents(t *testing.T) {
 	t.Parallel()
 	d, ctx, p := setupTestProject(t)
@@ -737,7 +731,7 @@ func TestResetFederatedProjectIfNoPendingPushAllowsAckedLocalEvents(t *testing.T
 	assert.ErrorIs(t, err, db.ErrNotFound)
 }
 
-func TestResetFederatedProjectClearsClaimProjectionState(t *testing.T) {
+func TestResetFederatedProjectPreservesPendingClaims(t *testing.T) {
 	t.Parallel()
 	d, ctx, p := setupTestProject(t)
 	other, err := d.CreateProject(ctx, "other")
@@ -759,15 +753,15 @@ func TestResetFederatedProjectClearsClaimProjectionState(t *testing.T) {
 	err = d.ResetFederatedProject(ctx, p.ID, 20, 19)
 
 	require.NoError(t, err)
-	assertClaimProjectionCounts(ctx, t, d, p.ID, 0, 0)
+	assertClaimProjectionCounts(ctx, t, d, p.ID, 0, 1)
 	assertClaimProjectionCounts(ctx, t, d, other.ID, 1, 1)
 	_, err = d.IssueByUID(ctx, targetIssue.UID, db.IncludeDeletedYes)
-	assert.ErrorIs(t, err, db.ErrNotFound)
+	require.NoError(t, err)
 	_, err = d.IssueByUID(ctx, otherIssue.UID, db.IncludeDeletedYes)
 	require.NoError(t, err)
 }
 
-func TestResetFederatedProjectIfNoPendingPushClearsClaimProjectionState(t *testing.T) {
+func TestResetFederatedProjectIfNoPendingPushPreservesPendingClaims(t *testing.T) {
 	t.Parallel()
 	d, ctx, p := setupTestProject(t)
 	other, err := d.CreateProject(ctx, "other")
@@ -798,10 +792,10 @@ func TestResetFederatedProjectIfNoPendingPushClearsClaimProjectionState(t *testi
 	err = d.ResetFederatedProjectIfNoPendingPush(ctx, p.ID, 20, 19, d.InstanceUID(), evt.ID)
 
 	require.NoError(t, err)
-	assertClaimProjectionCounts(ctx, t, d, p.ID, 0, 0)
+	assertClaimProjectionCounts(ctx, t, d, p.ID, 0, 1)
 	assertClaimProjectionCounts(ctx, t, d, other.ID, 1, 1)
 	_, err = d.IssueByUID(ctx, targetIssue.UID, db.IncludeDeletedYes)
-	assert.ErrorIs(t, err, db.ErrNotFound)
+	require.NoError(t, err)
 	_, err = d.IssueByUID(ctx, otherIssue.UID, db.IncludeDeletedYes)
 	require.NoError(t, err)
 }
@@ -1623,7 +1617,7 @@ func TestEnableProjectFederationEmitsBaselineSnapshotsAtHorizon(t *testing.T) {
 	})
 	require.NoError(t, err)
 	p = projectMetaOut.Project
-	deleted, _, _, err = d.SoftDeleteIssue(ctx, deleted.ID, "bob")
+	deleted, _, _, err = d.SoftDeleteIssue(ctx, deleted.ID, "bob", "")
 	require.NoError(t, err)
 
 	binding, err := d.EnableProjectFederation(ctx, p.ID, "federation")
@@ -2329,107 +2323,193 @@ func TestEnableProjectFederationReconcilesDeferredGroupLinks(t *testing.T) {
 		firstIssue.UID, secondIssue.UID)
 }
 
+func TestEnableProjectFederationPreservesLinkCreatedAtAndIssueRevisions(t *testing.T) {
+	t.Parallel()
+	d := openTestDB(t)
+	ctx := t.Context()
+	project := createProject(ctx, t, d, "spoke-project")
+
+	root, _, err := d.CreateIssue(ctx, db.CreateIssueParams{
+		ProjectID: project.ID, Title: "root", Author: "worker",
+	})
+	require.NoError(t, err)
+	child, _, err := d.CreateIssue(ctx, db.CreateIssueParams{
+		ProjectID: project.ID, Title: "child", Author: "worker",
+		Links: []db.InitialLink{{Type: "parent", ToNumber: root.ID}},
+	})
+	require.NoError(t, err)
+	peer, _, err := d.CreateIssue(ctx, db.CreateIssueParams{
+		ProjectID: project.ID, Title: "peer", Author: "worker",
+		Links: []db.InitialLink{
+			{Type: "blocks", ToNumber: root.ID},
+			{Type: "related", ToNumber: child.ID},
+		},
+	})
+	require.NoError(t, err)
+
+	// Trailing-zero milliseconds (.120Z, .000Z) are produced by SQLite's
+	// strftime('%Y-%m-%dT%H:%M:%fZ','now') default on 10% of rows; nanoseconds
+	// come from historical imports/snapshots.
+	wantDates := map[string]string{
+		"parent":  "2026-05-23T12:00:00.120Z",
+		"blocks":  "2026-05-23T12:00:00.000Z",
+		"related": "2026-04-01T09:10:11.123456789Z",
+	}
+	for typ, ts := range wantDates {
+		res, execErr := d.ExecContext(ctx, `UPDATE links SET created_at = ? WHERE type = ?`, ts, typ)
+		require.NoError(t, execErr)
+		affected, affErr := res.RowsAffected()
+		require.NoError(t, affErr)
+		require.Equal(t, int64(1), affected)
+	}
+
+	rootBefore, err := d.IssueByID(ctx, root.ID)
+	require.NoError(t, err)
+	childBefore, err := d.IssueByID(ctx, child.ID)
+	require.NoError(t, err)
+	peerBefore, err := d.IssueByID(ctx, peer.ID)
+	require.NoError(t, err)
+
+	binding, err := d.EnableProjectFederation(ctx, project.ID, "worker")
+	require.NoError(t, err)
+
+	rootAfter, err := d.IssueByID(ctx, root.ID)
+	require.NoError(t, err)
+	childAfter, err := d.IssueByID(ctx, child.ID)
+	require.NoError(t, err)
+	peerAfter, err := d.IssueByID(ctx, peer.ID)
+	require.NoError(t, err)
+	assert.Equal(t, rootBefore.Revision, rootAfter.Revision, "EnableProjectFederation must not bump root revision")
+	assert.Equal(t, childBefore.Revision, childAfter.Revision, "EnableProjectFederation must not bump child revision")
+	assert.Equal(t, peerBefore.Revision, peerAfter.Revision, "EnableProjectFederation must not bump peer revision")
+
+	// Stored links.created_at text and snapshot link created_at must remain exact.
+	for typ, want := range wantDates {
+		var stored string
+		require.NoError(t, d.QueryRowContext(ctx, `SELECT CAST(created_at AS TEXT) FROM links WHERE type = ?`, typ).Scan(&stored))
+		assert.Equal(t, want, stored, "stored %s link created_at", typ)
+	}
+	events, err := d.EventsAfter(ctx, db.EventsAfterParams{
+		ProjectID: project.ID, AfterID: binding.ReplayHorizonEventID, Limit: 100,
+	})
+	require.NoError(t, err)
+	gotSnapshotDates := map[string]string{}
+	for _, ev := range events {
+		if ev.Type != "issue.snapshot" {
+			continue
+		}
+		var doc db.IssueDocumentPayload
+		require.NoError(t, json.Unmarshal([]byte(ev.Payload), &doc))
+		for _, lk := range doc.Links {
+			gotSnapshotDates[lk.Type] = lk.CreatedAt
+		}
+	}
+	assert.Equal(t, wantDates, gotSnapshotDates, "snapshot links must preserve exact created_at text")
+
+	// Re-enabling and materializing must also leave revisions untouched.
+	_, err = d.EnableProjectFederation(ctx, project.ID, "worker")
+	require.NoError(t, err)
+	require.NoError(t, d.MaterializeFederatedProject(ctx, project.ID))
+	rootFinal, err := d.IssueByID(ctx, root.ID)
+	require.NoError(t, err)
+	assert.Equal(t, rootBefore.Revision, rootFinal.Revision)
+}
+
+func TestEnableProjectFederationRejectsUnparseableLinkCreatedAt(t *testing.T) {
+	t.Parallel()
+	d := openTestDB(t)
+	ctx := t.Context()
+	project := createProject(ctx, t, d, "spoke-project")
+	root, _, err := d.CreateIssue(ctx, db.CreateIssueParams{
+		ProjectID: project.ID, Title: "root", Author: "worker",
+	})
+	require.NoError(t, err)
+	_, _, err = d.CreateIssue(ctx, db.CreateIssueParams{
+		ProjectID: project.ID, Title: "child", Author: "worker",
+		Links: []db.InitialLink{{Type: "parent", ToNumber: root.ID}},
+	})
+	require.NoError(t, err)
+	_, err = d.ExecContext(ctx, `UPDATE links SET created_at = 'garbage' WHERE type = 'parent'`)
+	require.NoError(t, err)
+
+	_, err = d.EnableProjectFederation(ctx, project.ID, "worker")
+	require.ErrorContains(t, err, `"garbage"`)
+}
+
 func TestFederationMembershipDestinationFirstPreservesIncomingLink(t *testing.T) {
 	t.Parallel()
-	t.Run("hub enable", func(t *testing.T) {
-		d := openTestDB(t)
-		ctx := t.Context()
-		firstProject := createProject(ctx, t, d, "spoke-project")
-		secondProject := createProject(ctx, t, d, "peer-project")
-		firstIssue, _, err := d.CreateIssue(ctx, db.CreateIssueParams{
-			ProjectID: firstProject.ID,
-			Title:     "first",
-			Author:    "tester",
-		})
-		require.NoError(t, err)
-		secondIssue, _, err := d.CreateIssue(ctx, db.CreateIssueParams{
-			ProjectID: secondProject.ID,
-			Title:     "second",
-			Author:    "tester",
-		})
-		require.NoError(t, err)
-		_, _, err = d.CreateLinkAndEvent(ctx, db.CreateLinkParams{
-			FromIssueID: firstIssue.ID,
-			ToIssueID:   secondIssue.ID,
-			Type:        "blocks",
-			Author:      "tester",
-		}, db.LinkEventParams{
-			EventType:    "issue.linked",
-			EventIssueID: firstIssue.ID,
-			FromShortID:  firstIssue.ShortID,
-			FromUID:      firstIssue.UID,
-			ToShortID:    secondIssue.ShortID,
-			ToUID:        secondIssue.UID,
-			Actor:        "tester",
-		})
-		require.NoError(t, err)
+	for _, mode := range []string{"hub enable", "spoke adoption"} {
+		for _, kind := range []string{"blocks", "parent"} {
+			t.Run(mode+"/"+kind, func(t *testing.T) {
+				d := openTestDB(t)
+				ctx := t.Context()
+				firstProject := createProject(ctx, t, d, "spoke-project")
+				secondProject := createProject(ctx, t, d, "peer-project")
+				firstIssue, _, err := d.CreateIssue(ctx, db.CreateIssueParams{
+					ProjectID: firstProject.ID,
+					Title:     "first",
+					Author:    "tester",
+				})
+				require.NoError(t, err)
+				secondIssue, _, err := d.CreateIssue(ctx, db.CreateIssueParams{
+					ProjectID: secondProject.ID,
+					Title:     "second",
+					Author:    "tester",
+				})
+				require.NoError(t, err)
+				_, _, err = d.CreateLinkAndEvent(ctx, db.CreateLinkParams{
+					FromIssueID: firstIssue.ID,
+					ToIssueID:   secondIssue.ID,
+					Type:        kind,
+					Author:      "tester",
+				}, db.LinkEventParams{
+					EventType:    "issue.linked",
+					EventIssueID: firstIssue.ID,
+					FromShortID:  firstIssue.ShortID,
+					FromUID:      firstIssue.UID,
+					ToShortID:    secondIssue.ShortID,
+					ToUID:        secondIssue.UID,
+					Actor:        "tester",
+				})
+				require.NoError(t, err)
 
-		_, err = d.EnableProjectFederation(ctx, secondProject.ID, "tester")
-		require.NoError(t, err)
-		_, err = d.EnableProjectFederation(ctx, firstProject.ID, "tester")
-		require.NoError(t, err)
-		assertRowCount(ctx, t, d, 1, "source enrollment restores incoming snapshot link",
-			`SELECT count(*) FROM links
-			  WHERE from_issue_uid = ? AND to_issue_uid = ? AND type = 'blocks'`,
-			firstIssue.UID, secondIssue.UID)
-	})
+				enroll := func(project db.Project, hubProjectID int64) {
+					t.Helper()
+					if mode == "hub enable" {
+						_, err := d.EnableProjectFederation(ctx, project.ID, "tester")
+						require.NoError(t, err)
+						return
+					}
+					_, err := d.AdoptProjectIntoFederation(ctx, db.AdoptProjectIntoFederationParams{
+						ProjectID:            project.ID,
+						HubURL:               "https://hub.example",
+						HubProjectID:         hubProjectID,
+						HubProjectUID:        newTestUID(t),
+						ReplayHorizonEventID: 10,
+						Actor:                "bound-agent",
+					})
+					require.NoError(t, err)
+				}
 
-	t.Run("spoke adoption", func(t *testing.T) {
-		d := openTestDB(t)
-		ctx := t.Context()
-		firstProject := createProject(ctx, t, d, "spoke-project")
-		secondProject := createProject(ctx, t, d, "peer-project")
-		firstIssue, _, err := d.CreateIssue(ctx, db.CreateIssueParams{
-			ProjectID: firstProject.ID,
-			Title:     "first",
-			Author:    "tester",
-		})
-		require.NoError(t, err)
-		secondIssue, _, err := d.CreateIssue(ctx, db.CreateIssueParams{
-			ProjectID: secondProject.ID,
-			Title:     "second",
-			Author:    "tester",
-		})
-		require.NoError(t, err)
-		_, _, err = d.CreateLinkAndEvent(ctx, db.CreateLinkParams{
-			FromIssueID: firstIssue.ID,
-			ToIssueID:   secondIssue.ID,
-			Type:        "blocks",
-			Author:      "tester",
-		}, db.LinkEventParams{
-			EventType:    "issue.linked",
-			EventIssueID: firstIssue.ID,
-			FromShortID:  firstIssue.ShortID,
-			FromUID:      firstIssue.UID,
-			ToShortID:    secondIssue.ShortID,
-			ToUID:        secondIssue.UID,
-			Actor:        "tester",
-		})
-		require.NoError(t, err)
-
-		_, err = d.AdoptProjectIntoFederation(ctx, db.AdoptProjectIntoFederationParams{
-			ProjectID:            secondProject.ID,
-			HubURL:               "https://hub.example/projects/second",
-			HubProjectID:         42,
-			HubProjectUID:        newTestUID(t),
-			ReplayHorizonEventID: 10,
-			Actor:                "bound-agent",
-		})
-		require.NoError(t, err)
-		_, err = d.AdoptProjectIntoFederation(ctx, db.AdoptProjectIntoFederationParams{
-			ProjectID:            firstProject.ID,
-			HubURL:               "https://hub.example/projects/first",
-			HubProjectID:         41,
-			HubProjectUID:        newTestUID(t),
-			ReplayHorizonEventID: 10,
-			Actor:                "bound-agent",
-		})
-		require.NoError(t, err)
-		assertRowCount(ctx, t, d, 1, "source adoption restores incoming snapshot link",
-			`SELECT count(*) FROM links
-			  WHERE from_issue_uid = ? AND to_issue_uid = ? AND type = 'blocks'`,
-			firstIssue.UID, secondIssue.UID)
-	})
+				enroll(secondProject, 42)
+				if kind == "parent" {
+					want := 0
+					if mode == "hub enable" {
+						want = 1
+					}
+					assertRowCount(ctx, t, d, want, "incoming parent link in the destination snapshot",
+						`SELECT count(*) FROM events, json_each(events.payload, '$.links') AS link
+				  WHERE events.type = 'issue.snapshot' AND events.issue_uid = ?
+				    AND json_extract(link.value, '$.type') = 'parent'`, secondIssue.UID)
+				}
+				enroll(firstProject, 41)
+				assertRowCount(ctx, t, d, 1, "source enrollment preserves the link",
+					`SELECT count(*) FROM links
+					  WHERE from_issue_uid = ? AND to_issue_uid = ? AND type = ?`,
+					firstIssue.UID, secondIssue.UID, kind)
+			})
+		}
+	}
 }
 
 func TestFederationMembershipDifferentOriginsRemoveLocalBoundaryLink(t *testing.T) {
@@ -4968,7 +5048,7 @@ func TestFederatedSpokeWriteGatePushDisabledRejectsAndPushEnabledPermits(t *test
 			return err
 		},
 		"soft delete": func(ctx context.Context, d *sqlitestore.Store, _ db.Project, issue, _ db.Issue) error {
-			_, _, _, err := d.SoftDeleteIssue(ctx, issue.ID, "tester")
+			_, _, _, err := d.SoftDeleteIssue(ctx, issue.ID, "tester", "")
 			return err
 		},
 		"issue metadata": func(ctx context.Context, d *sqlitestore.Store, _ db.Project, issue, _ db.Issue) error {
@@ -5063,6 +5143,29 @@ func TestFederatedSpokeWriteGatePushDisabledRejectsAndPushEnabledPermits(t *test
 	})
 }
 
+func TestFederatedSpokeRestartStoppedRecurrence(t *testing.T) {
+	t.Parallel()
+	d, ctx, p := setupTestProject(t)
+	issue, _, err := d.CreateIssue(ctx, db.CreateIssueParams{ProjectID: p.ID, Title: "review", Author: "tester"})
+	require.NoError(t, err)
+	in := db.CreateRecurrenceForIssueIn{
+		IssueID: issue.ID,
+		Recurrence: db.CreateRecurrenceIn{
+			ProjectID: p.ID, Actor: "tester", Rule: "FREQ=WEEKLY", DTStart: "2027-02-01", Timezone: "UTC",
+			Template: db.RecurrenceTemplate{Title: issue.Title},
+		},
+	}
+	out, err := d.CreateRecurrenceForIssue(ctx, in)
+	require.NoError(t, err)
+	upsertTestSpokeFederationBindingWithPush(ctx, t, d, p, true, true)
+	_, err = d.SoftDeleteRecurrence(ctx, db.SoftDeleteRecurrenceIn{
+		RecurrenceID: out.Recurrence.ID, IfMatchRev: out.Recurrence.Revision, Actor: "tester",
+	})
+	require.NoError(t, err)
+	_, err = d.CreateRecurrenceForIssue(ctx, in)
+	require.ErrorIs(t, err, db.ErrFederatedSpokeUnsupported)
+}
+
 func TestFederatedSpokeRejectsRecurrence(t *testing.T) {
 	t.Parallel()
 	cases := map[string]func(context.Context, *sqlitestore.Store, db.Project, db.Recurrence) error{
@@ -5101,6 +5204,7 @@ func TestFederatedSpokeRejectsRecurrence(t *testing.T) {
 		},
 	}
 
+	cases["patch pull-only recurrence"] = cases["patch recurrence"]
 	for name, run := range cases {
 		t.Run(name, func(t *testing.T) {
 			d, ctx, p := setupTestProject(t)
@@ -5119,13 +5223,14 @@ func TestFederatedSpokeRejectsRecurrence(t *testing.T) {
 				})
 				require.NoError(t, err)
 			}
-			upsertTestSpokeFederationBindingWithPush(ctx, t, d, p, true, true)
+			unsupported := name == "create recurrence" || name == "patch recurrence"
+			upsertTestSpokeFederationBindingWithPush(ctx, t, d, p, true, unsupported)
 
 			err = run(ctx, d, p, rec)
 
 			require.Error(t, err)
 			assert.ErrorIs(t, err, db.ErrFederatedReadOnly)
-			assert.ErrorIs(t, err, db.ErrFederatedSpokeUnsupported)
+			assert.Equal(t, unsupported, errors.Is(err, db.ErrFederatedSpokeUnsupported))
 		})
 	}
 }
@@ -5891,5 +5996,61 @@ func remoteEventFromStored(event db.Event) db.RemoteEvent {
 		ContentHash:       event.ContentHash,
 		Payload:           jsontext.Value(event.Payload),
 		CreatedAt:         event.CreatedAt,
+	}
+}
+
+func TestIngestLegacySnapshotRequiresOrdinaryChildAuthority(t *testing.T) {
+	for _, childActor := range []string{"spoke", "child-worker"} {
+		t.Run(childActor, func(t *testing.T) {
+			d, ctx, project, spokeUID := setupFederationIngestHub(t)
+			childProject, err := d.CreateProject(ctx, "child-project")
+			require.NoError(t, err)
+			_, err = d.EnableProjectFederation(ctx, childProject.ID, "tester")
+			require.NoError(t, err)
+			child, _, err := d.CreateIssue(ctx, db.CreateIssueParams{ProjectID: childProject.ID, Title: "Child", Author: childActor})
+			require.NoError(t, err)
+			parentGrant, err := d.CreateFederationEnrollment(ctx, db.CreateFederationEnrollmentParams{
+				Token: "parent-snapshot-enrollment", SpokeInstanceUID: spokeUID, ProjectID: &project.ID,
+				Capabilities: "pull,push", Actor: "spoke", AllowAdoptionSnapshotAuthors: true,
+			})
+			require.NoError(t, err)
+			childGrant, err := d.CreateFederationEnrollment(ctx, db.CreateFederationEnrollmentParams{
+				Token: "child-snapshot-enrollment", SpokeInstanceUID: spokeUID, ProjectID: &childProject.ID,
+				Capabilities: "pull,push", Actor: childActor,
+			})
+			require.NoError(t, err)
+
+			parentUID := newTestUID(t)
+			payload := db.IssueDocumentPayload{
+				UID: parentUID, ShortID: shortID(parentUID), Title: "Parent", Author: "spoke",
+				Status: "open", Metadata: jsontext.Value(`{}`), CreatedAt: "2026-05-23T12:00:00.000Z",
+				Links: []db.IssueDocumentLink{
+					{Type: "parent", ToIssueUID: child.UID, Incoming: true, Author: "spoke"},
+					{Type: "blocks", ToIssueUID: child.UID, Author: "spoke"},
+				},
+			}
+			raw, err := json.Marshal(payload)
+			require.NoError(t, err)
+			event := ingestEventWithPayload(t, project.UID, project.Name, spokeUID, &parentUID, nil, "issue.snapshot", 100, string(raw))
+			params := ingestParams(project.ID, spokeUID, event)
+			params.FederationEnrollmentID = parentGrant.Enrollment.ID
+			params.BoundActor = "spoke"
+			params.AllowSnapshotAuthorPreservation = true
+			params.MoveSourceEnrollmentIDs = map[string]int64{childProject.UID: childGrant.Enrollment.ID}
+			params.AuthorizeReference = func(context.Context, db.Transaction, db.FederationEnrollment, db.Project) error { return nil }
+
+			result, err := d.IngestFederationEvents(ctx, params)
+			if childActor != params.BoundActor {
+				require.ErrorIs(t, err, db.ErrFederationMoveSourceUnauthorized)
+				_, err = d.IssueByUID(ctx, parentUID, db.IncludeDeletedNo)
+				require.ErrorIs(t, err, db.ErrNotFound)
+				return
+			}
+			require.NoError(t, err)
+			require.Equal(t, 1, result.Accepted)
+			link, err := d.ParentOf(ctx, child.ID)
+			require.NoError(t, err)
+			require.Equal(t, parentUID, link.ToIssueUID)
+		})
 	}
 }

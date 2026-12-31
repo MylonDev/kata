@@ -24,6 +24,35 @@ type accessIssue struct {
 	} `json:"issue"`
 }
 
+func TestServiceLookalikesRequireIssueReadAccess(t *testing.T) {
+	controller := &recordingAccessController{}
+	_, server := newAccessTestServer(t, controller)
+	project := createProject(t, server.URL, "example-project").Project
+	existing := createAccessIssue(t, server, project.ID, "Fix login race")
+	path := server.URL + "/api/v1/projects/" + strconv.FormatInt(project.ID, 10) + "/issues"
+	controller.authorize = func(request kata.AccessRequest) error {
+		if request.Operation.ID == "createIssue" {
+			return nil
+		}
+		return kata.ErrAccessDenied
+	}
+	for mode, body := range map[string]string{
+		"default": `{"actor":"ignored","title":"Fix login race"}`,
+		"report":  `{"actor":"ignored","title":"Fix login race","lookalikes":"report"}`,
+	} {
+		t.Run(mode, func(t *testing.T) {
+			var result struct {
+				accessIssue
+				Lookalikes []json.RawMessage `json:"lookalikes"`
+			}
+			postJSON(t, server.Client(), path, body, &result)
+			require.NotEmpty(t, result.Issue.UID)
+			assert.NotEqual(t, existing.Issue.UID, result.Issue.UID)
+			assert.Empty(t, result.Lookalikes)
+		})
+	}
+}
+
 func TestServiceAccessControllerScopesGlobalAndFilteredReads(t *testing.T) {
 	controller := &recordingAccessController{}
 	service, server := newAccessTestServer(t, controller)
@@ -242,6 +271,7 @@ func TestServiceAccessControllerRequiresAllProjectsBeforeUnboundedOperations(t *
 		{http.MethodPost, "/api/v1/projects/" + projectID + "/actions/purge", ""},
 		{http.MethodPost, "/api/v1/projects/" + projectID + "/issues/" + first.Issue.ShortID + "/actions/close", ""},
 		{http.MethodGet, "/api/v1/projects/" + projectID + "/ready", ""},
+		{http.MethodPost, "/api/v1/projects/" + projectID + "/ready/actions/claim", `{"actor":"worker","ttl_seconds":300}`},
 		{http.MethodGet, "/api/v1/issues/" + first.Issue.UID[:8], ""},
 		{http.MethodGet, "/api/v1/issues/01ABCDEFG", ""},
 		{http.MethodPost, "/api/v1/projects/" + projectID + "/imports", ""},
@@ -275,7 +305,7 @@ func TestServiceAccessControllerRequiresAllProjectsBeforeUnboundedOperations(t *
 
 	requireAll := map[string]bool{
 		"purgeIssue": true, "purgeProject": true, "closeIssue": true,
-		"readyIssues": true, "showIssueByUID": true, "importIssues": true,
+		"readyIssues": true, "claimNextReadyIssue": true, "showIssueByUID": true, "importIssues": true,
 		"pollProjectEvents": true, "streamEvents": true, "digestProject": true,
 		"deleteLink": true, "rewriteAuthorIdentity": true,
 	}
@@ -289,7 +319,7 @@ func TestServiceAccessControllerRequiresAllProjectsBeforeUnboundedOperations(t *
 	}
 	assert.Equal(t, map[string]int{
 		"purgeIssue": 1, "purgeProject": 1, "closeIssue": 1,
-		"readyIssues": 1, "showIssueByUID": 2, "importIssues": 1,
+		"readyIssues": 1, "claimNextReadyIssue": 1, "showIssueByUID": 2, "importIssues": 1,
 		"pollProjectEvents": 1, "streamEvents": 1, "digestProject": 1,
 		"deleteLink":            1,
 		"rewriteAuthorIdentity": 1,
@@ -730,6 +760,7 @@ func TestServiceAccessControllerAuthorizesProjectsContributingChildCounts(t *tes
 		return nil
 	}
 
+	before := len(controller.snapshot())
 	req, reqErr := http.NewRequestWithContext(t.Context(), http.MethodGet, server.URL+"/api/v1/projects/"+
 		strconv.FormatInt(parentProject.Project.ID, 10)+"/issues", nil)
 	require.NoError(t, reqErr)
@@ -738,7 +769,7 @@ func TestServiceAccessControllerAuthorizesProjectsContributingChildCounts(t *tes
 	defer func() { _ = response.Body.Close() }()
 	assert.Equal(t, http.StatusNotFound, response.StatusCode)
 
-	requests := controller.snapshot()
+	requests := controller.snapshot()[before:]
 	initial := operationRequest(t, requests, "listIssues", 0)
 	expanded := operationRequest(t, requests, "listIssues", 1)
 	assert.Equal(t, []int64{parentProject.Project.ID}, initial.Operation.ProjectIDs)

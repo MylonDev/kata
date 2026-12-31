@@ -32,6 +32,7 @@ type FederationCredentials struct {
 type FederationCredential struct {
 	Signing          *signingpolicy.Source `toml:"signing,omitempty"`
 	HubURL           string                `toml:"hub_url"`
+	Certificate      string                `toml:"certificate,omitempty"`
 	HubProjectID     int64                 `toml:"hub_project_id"`
 	Token            string                `toml:"token"`
 	Capabilities     string                `toml:"capabilities,omitempty"`
@@ -81,14 +82,16 @@ func FederationTransportCredential(
 ) FederationCredential {
 	credentialBaseURL, credentialURLErr := httpurl.CanonicalHTTPBaseURL(credential.HubURL)
 	bindingBaseURL, bindingURLErr := httpurl.CanonicalHTTPBaseURL(hubURL)
-	legacyAllowInsecure := credential.AllowInsecure &&
-		credential.HubProjectID == hubProjectID &&
+	sameTarget := credential.HubProjectID == hubProjectID &&
 		credentialURLErr == nil && bindingURLErr == nil &&
 		credentialBaseURL == bindingBaseURL
 
+	if !sameTarget {
+		credential.Certificate = ""
+	}
 	credential.HubURL = hubURL
 	credential.HubProjectID = hubProjectID
-	credential.AllowInsecure = allowInsecure || legacyAllowInsecure
+	credential.AllowInsecure = allowInsecure || sameTarget && credential.AllowInsecure
 	return credential
 }
 
@@ -375,7 +378,7 @@ func (c FederationCredential) Metadata() FederationCredentialMetadata {
 	}
 	if c.Provider != nil {
 		metadata.ProviderStatus = string(c.Provider.Status)
-		if metadata.ProviderStatus == "" {
+		if metadata.ProviderStatus == "" || (c.Provider.EndedConfirmed && c.Provider.Status != federationprovider.StatusReleased) {
 			metadata.ProviderStatus = "pending"
 		}
 		if c.LeavePending && c.Provider.Status != federationprovider.StatusReleased {
@@ -386,6 +389,12 @@ func (c FederationCredential) Metadata() FederationCredentialMetadata {
 		}
 	}
 	return metadata
+}
+
+// ProviderAuthorizationPending reports whether a provider-managed credential
+// is not yet ready for hub transport (unapproved or confirmed ended).
+func (c FederationCredential) ProviderAuthorizationPending() bool {
+	return c.Provider != nil && (c.Provider.Status != federationprovider.StatusReady || c.Provider.EndedConfirmed)
 }
 
 // DeleteFederationCredential removes one project credential from

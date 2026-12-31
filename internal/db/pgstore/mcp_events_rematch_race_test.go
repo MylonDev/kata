@@ -10,6 +10,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"go.kenn.io/kata/internal/db"
+	"go.kenn.io/kata/internal/db/mcpevent"
 	"go.kenn.io/kata/internal/db/pgstore"
 	"go.kenn.io/kata/internal/db/pgstore/pgstoretest"
 )
@@ -47,7 +48,7 @@ func recordRematch(t *testing.T, store *pgstore.Store, events ...db.Event) *sql.
 	for i, event := range events {
 		uids[i] = event.UID
 	}
-	require.NoError(t, db.RecordMCPEventsRematch(t.Context(), tx, uids))
+	require.NoError(t, mcpevent.RecordMCPEventsRematch(t.Context(), tx, uids))
 	return tx
 }
 
@@ -77,6 +78,7 @@ func rematchRange(t *testing.T, store *pgstore.Store) [2]int64 {
 // A pull commits a wider range after a worker read the record but before its
 // partial acknowledgment writes. The acknowledgment must not replace it.
 func TestMCPEventsRematchAcknowledgmentKeepsAPullCommittedMeanwhile(t *testing.T) {
+	pgstore.ParallelTestSlot(t)
 	store, events := rematchRaceStore(t)
 	ctx := t.Context()
 	require.NoError(t, recordRematch(t, store, events[0], events[1]).Commit())
@@ -104,6 +106,7 @@ func TestMCPEventsRematchAcknowledgmentKeepsAPullCommittedMeanwhile(t *testing.T
 // Two pulls apply events at once. The second waits for the first and keeps
 // both ranges, whether or not a record existed before either.
 func TestMCPEventsRematchConcurrentPullsKeepBothRanges(t *testing.T) {
+	pgstore.ParallelTestSlot(t)
 	for _, existing := range []bool{false, true} {
 		t.Run(map[bool]string{false: "no record", true: "existing record"}[existing], func(t *testing.T) {
 			store, events := rematchRaceStore(t)
@@ -115,7 +118,7 @@ func TestMCPEventsRematchConcurrentPullsKeepBothRanges(t *testing.T) {
 			go func() {
 				tx, err := store.BeginTx(context.WithoutCancel(t.Context()), nil)
 				if err == nil {
-					err = db.RecordMCPEventsRematch(context.WithoutCancel(t.Context()), tx, []string{events[2].UID})
+					err = mcpevent.RecordMCPEventsRematch(context.WithoutCancel(t.Context()), tx, []string{events[2].UID})
 					if err == nil {
 						err = tx.Commit()
 					} else {

@@ -8,13 +8,13 @@ import (
 	"strings"
 	"sync"
 	"time"
-
-	"go.kenn.io/kata/internal/httpurl"
+	"uuid"
 
 	"go.kenn.io/kata/internal/activity"
 	"go.kenn.io/kata/internal/config"
-	"go.kenn.io/kata/internal/daemon"
+	"go.kenn.io/kata/internal/daemon/replica"
 	"go.kenn.io/kata/internal/db"
+	"go.kenn.io/kata/internal/httpurl"
 	katauid "go.kenn.io/kata/internal/uid"
 	"go.kenn.io/kata/pkg/federationprovider"
 )
@@ -35,6 +35,8 @@ var (
 	ErrCredentialIO = errors.New("federation credential I/O")
 	// ErrLocalStorage classifies local project and binding storage failures.
 	ErrLocalStorage = errors.New("federation local storage")
+	// ErrProviderFailed classifies external credential provider execution or protocol failures.
+	ErrProviderFailed = errors.New("federation credential provider failed")
 )
 
 type reconciliationError struct {
@@ -97,15 +99,26 @@ type Health struct {
 	LastErrorStatus   int
 }
 
+// ProjectReconciliationStatus is the sanitized process-local convergence state
+// for one configured spoke project mapping.
+type ProjectReconciliationStatus struct {
+	State             string
+	LastAttemptAt     *time.Time
+	NextAttemptAt     *time.Time
+	LastErrorCategory string
+	LastErrorStatus   int
+}
+
 type reconciliationState struct {
-	state             string
-	terminal          bool
-	nextAttempt       time.Time
-	nextDelay         time.Duration
-	lastAttempt       *time.Time
-	lastSuccess       *time.Time
-	lastErrorCategory string
-	lastErrorStatus   int
+	state               string
+	terminal            bool
+	checkEndedRequestID uuid.UUID
+	nextAttempt         time.Time
+	nextDelay           time.Duration
+	lastAttempt         *time.Time
+	lastSuccess         *time.Time
+	lastErrorCategory   string
+	lastErrorStatus     int
 }
 
 // Reconciler serially reconciles due mappings while maintaining independent
@@ -122,6 +135,7 @@ type Reconciler struct {
 	projectEventSinkFrom func(db.Event, activity.Admission)
 	drainAdmission       activity.WaitableAdmission
 	logger               *log.Logger
+	recheck              chan struct{}
 
 	mu           sync.Mutex
 	states       []reconciliationState
@@ -148,6 +162,7 @@ func NewReconciler(cfg ReconcilerConfig) *Reconciler {
 		projectEventSinkFrom: cfg.ProjectEventSinkFrom,
 		drainAdmission:       cfg.DrainAdmission,
 		logger:               cfg.Logger,
+		recheck:              make(chan struct{}, 1),
 		states:               make([]reconciliationState, len(targets)),
 	}
 }
@@ -161,6 +176,13 @@ func (r *Reconciler) Run(ctx context.Context) error {
 		return err
 	}
 	for {
+		// Drain any wakeup queued before this scan; targets modified before
+		// this point are visited in the loop below, while a concurrent
+		// NotifyProviderRefused after this point re-arms r.recheck.
+		select {
+		case <-r.recheck:
+		default:
+		}
 		now := r.clock.Now()
 		attempted := false
 		admissionReopened := false
@@ -188,12 +210,12 @@ func (r *Reconciler) Run(ctx context.Context) error {
 			}
 			attempted = true
 			attemptAt := r.clock.Now()
-			r.markAttemptStarted(i, attemptAt)
+			refusedRequestID := r.startAttempt(i, attemptAt)
 			err := func() error {
 				if drain != nil {
 					defer drain.Release()
 				}
-				return r.reconcile(ctx, r.targets[i], drain)
+				return r.reconcile(ctx, r.targets[i], drain, refusedRequestID)
 			}()
 			if ctxErr := ctx.Err(); ctxErr != nil {
 				return ctxErr
@@ -209,8 +231,12 @@ func (r *Reconciler) Run(ctx context.Context) error {
 
 		next, ok := r.nextDue()
 		if !ok {
-			<-ctx.Done()
-			return ctx.Err()
+			select {
+			case <-ctx.Done():
+				return ctx.Err()
+			case <-r.recheck:
+				continue
+			}
 		}
 		delay := next.Sub(r.clock.Now())
 		if delay <= 0 {
@@ -221,6 +247,9 @@ func (r *Reconciler) Run(ctx context.Context) error {
 		case <-ctx.Done():
 			timer.Stop()
 			return ctx.Err()
+		case <-r.recheck:
+			timer.Stop()
+			continue
 		case <-timer.C():
 			timer.Stop()
 		}
@@ -261,7 +290,76 @@ func (r *Reconciler) Health() Health {
 	return health
 }
 
-func (r *Reconciler) reconcile(ctx context.Context, target Target, drain *activity.Lease) error {
+// ProjectStatus returns the latest sanitized reconciliation state for one
+// configured spoke project. It reports false for a project no mapping names.
+func (r *Reconciler) ProjectStatus(spokeProject string) (ProjectReconciliationStatus, bool) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+
+	for i := range r.targets {
+		if r.targets[i].removeProvider != nil || r.targets[i].Mapping.SpokeProject != spokeProject {
+			continue
+		}
+		if r.startupError != nil {
+			// Run stopped before it attempted any mapping.
+			category, status := classifyReconciliationError(r.startupError)
+			return ProjectReconciliationStatus{State: "pending", LastErrorCategory: category, LastErrorStatus: status}, true
+		}
+		state := r.states[i]
+		stateName := state.state
+		if stateName == "" {
+			stateName = "pending"
+		}
+		var nextAttempt *time.Time
+		if !state.nextAttempt.IsZero() {
+			nextAttempt = new(state.nextAttempt)
+		}
+		return ProjectReconciliationStatus{
+			State:             stateName,
+			LastAttemptAt:     laterTime(nil, state.lastAttempt),
+			NextAttemptAt:     nextAttempt,
+			LastErrorCategory: state.lastErrorCategory,
+			LastErrorStatus:   state.lastErrorStatus,
+		}, true
+	}
+	return ProjectReconciliationStatus{}, false
+}
+
+// NotifyProviderRefused wakes reconciliation for a provider-managed spoke
+// whose hub rejected requestID with 401 or 403, so Kata can confirm whether
+// that request ended and replace it without manual teardown.
+func (r *Reconciler) NotifyProviderRefused(spokeProject string, requestID uuid.UUID) {
+	if r == nil || requestID == (uuid.UUID{}) {
+		return
+	}
+	r.mu.Lock()
+	signaled := false
+	for i := range r.targets {
+		if r.targets[i].removeProvider != nil ||
+			len(r.targets[i].Mapping.CredentialProvider) == 0 ||
+			r.targets[i].Mapping.SpokeProject != spokeProject {
+			continue
+		}
+		state := &r.states[i]
+		if state.terminal {
+			continue
+		}
+		state.checkEndedRequestID = requestID
+		if state.state == "reconciled" {
+			state.nextAttempt = time.Time{}
+		}
+		signaled = true
+	}
+	r.mu.Unlock()
+	if signaled && r.recheck != nil {
+		select {
+		case r.recheck <- struct{}{}:
+		default:
+		}
+	}
+}
+
+func (r *Reconciler) reconcile(ctx context.Context, target Target, drain *activity.Lease, refusedRequestID uuid.UUID) error {
 	if target.removeProvider != nil {
 		if retained, err := r.providerMappingRetained(ctx, *target.removeProvider); err != nil || retained {
 			return err
@@ -295,7 +393,7 @@ func (r *Reconciler) reconcile(ctx context.Context, target Target, drain *activi
 	}
 	return reconcileMapping(
 		ctx, r.store, r.credentials, hub, target.Catalog, target.Mapping, r.wake,
-		projectEventSink, r.projectResetSink,
+		projectEventSink, r.projectResetSink, refusedRequestID,
 	)
 }
 
@@ -303,8 +401,13 @@ func (r *Reconciler) due(index int, now time.Time) bool {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	state := r.states[index]
-	return state.state != "reconciled" && !state.terminal &&
-		(state.nextAttempt.IsZero() || !state.nextAttempt.After(now))
+	if state.terminal {
+		return false
+	}
+	if state.state == "reconciled" {
+		return state.checkEndedRequestID != (uuid.UUID{})
+	}
+	return state.nextAttempt.IsZero() || !state.nextAttempt.After(now)
 }
 
 func (r *Reconciler) nextDue() (time.Time, bool) {
@@ -313,7 +416,13 @@ func (r *Reconciler) nextDue() (time.Time, bool) {
 	var next time.Time
 	for i := range r.states {
 		state := &r.states[i]
-		if state.state == "reconciled" || state.terminal {
+		if state.terminal {
+			continue
+		}
+		if state.state == "reconciled" {
+			if state.checkEndedRequestID != (uuid.UUID{}) {
+				return r.clock.Now(), true
+			}
 			continue
 		}
 		if next.IsZero() || state.nextAttempt.Before(next) {
@@ -323,10 +432,13 @@ func (r *Reconciler) nextDue() (time.Time, bool) {
 	return next, !next.IsZero()
 }
 
-func (r *Reconciler) markAttemptStarted(index int, attemptAt time.Time) {
+func (r *Reconciler) startAttempt(index int, attemptAt time.Time) uuid.UUID {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	r.states[index].lastAttempt = new(attemptAt)
+	refusedRequestID := r.states[index].checkEndedRequestID
+	r.states[index].checkEndedRequestID = uuid.UUID{}
+	return refusedRequestID
 }
 
 func (r *Reconciler) recordAttempt(index int, attemptAt time.Time, err error) {
@@ -340,7 +452,7 @@ func (r *Reconciler) recordAttempt(index int, attemptAt time.Time, err error) {
 			stateName = "conflict"
 		}
 		if decision, ok := errors.AsType[*providerDecisionError](err); ok &&
-			(decision.status == federationprovider.StatusDenied || decision.status == federationprovider.StatusConflict) {
+			decision.status == federationprovider.StatusConflict {
 			stateName = "conflict"
 			terminal = true
 		}
@@ -404,6 +516,8 @@ func classifyReconciliationError(err error) (string, int) {
 		return "credential_io", status
 	case errors.Is(err, ErrLocalStorage):
 		return "local_storage", status
+	case errors.Is(err, ErrProviderFailed):
+		return "provider_failed", status
 	case errors.Is(err, ErrHubUnavailable):
 		return "hub_unavailable", status
 	case errors.Is(err, ErrHubAuthentication):
@@ -466,7 +580,7 @@ func ReconcileMapping(
 	mapping config.FederationProjectConfig,
 	wake func(),
 ) error {
-	return reconcileMapping(ctx, store, credentials, hub, catalog, mapping, wake, nil, nil)
+	return reconcileMapping(ctx, store, credentials, hub, catalog, mapping, wake, nil, nil, uuid.UUID{})
 }
 
 func reconcileMapping(
@@ -479,9 +593,10 @@ func reconcileMapping(
 	wake func(),
 	projectEventSink func(db.Event),
 	projectResetSink func(projectID, cursor int64),
+	refusedRequestID uuid.UUID,
 ) error {
 	if mapping.CredentialProvider != nil {
-		return reconcileProviderMapping(ctx, store, credentials, catalog, mapping, wake, projectEventSink, projectResetSink)
+		return reconcileProviderMapping(ctx, store, credentials, catalog, mapping, wake, projectEventSink, projectResetSink, refusedRequestID)
 	}
 	if store == nil || credentials == nil || hub == nil ||
 		mapping.Hub != catalog.Name ||
@@ -497,7 +612,7 @@ func reconcileMapping(
 			"credential store does not support managed federation operations",
 		)
 	}
-	if daemon.FederationReplicaMappingSuppressed(store, mapping.SpokeProject) {
+	if replica.FederationReplicaMappingSuppressed(store, mapping.SpokeProject) {
 		return nil
 	}
 	if handled, err := reconcilePendingLeave(
@@ -511,7 +626,7 @@ func reconcileMapping(
 	if err != nil {
 		return err
 	}
-	endHubOperation, err := daemon.BeginFederationReplicaHubOperation(
+	endHubOperation, err := replica.BeginFederationReplicaHubOperation(
 		ctx,
 		store,
 		credentials,
@@ -523,9 +638,9 @@ func reconcileMapping(
 	)
 	if err != nil {
 		switch {
-		case errors.Is(err, daemon.ErrFederationReplicaLeavePending):
+		case errors.Is(err, replica.ErrFederationReplicaLeavePending):
 			return nil
-		case errors.Is(err, daemon.ErrFederationReplicaCredentialIO):
+		case errors.Is(err, replica.ErrFederationReplicaCredentialIO):
 			return reconcileError(ErrCredentialIO, "read federation credential before enrollment")
 		default:
 			return reconcileError(
@@ -602,12 +717,12 @@ func compensateEnrollment(
 	enrollmentID int64,
 ) (bool, error) {
 	suppressed := func() bool {
-		return daemon.FederationReplicaMappingSuppressed(store, mapping.SpokeProject)
+		return replica.FederationReplicaMappingSuppressed(store, mapping.SpokeProject)
 	}
 	if enrollmentID <= 0 {
 		return suppressed(), nil
 	}
-	pendingFound, err := daemon.RecordFederationReplicaPendingEnrollment(
+	pendingFound, err := replica.RecordFederationReplicaPendingEnrollment(
 		ctx, credentials, mapping.SpokeProject, enrollmentID,
 	)
 	if err != nil {
@@ -700,7 +815,7 @@ func reconcilePendingLeave(
 		)
 	}
 	if pending.Credential.PendingEnrollmentID == 0 {
-		endRecovery, beginErr := daemon.BeginFederationReplicaLeaveRecovery(
+		endRecovery, beginErr := replica.BeginFederationReplicaLeaveRecovery(
 			ctx,
 			store,
 			managed,
@@ -709,9 +824,9 @@ func reconcilePendingLeave(
 		)
 		if beginErr != nil {
 			switch {
-			case errors.Is(beginErr, daemon.ErrFederationReplicaLeavePending):
+			case errors.Is(beginErr, replica.ErrFederationReplicaLeavePending):
 				return true, nil
-			case errors.Is(beginErr, daemon.ErrFederationReplicaCredentialIO):
+			case errors.Is(beginErr, replica.ErrFederationReplicaCredentialIO):
 				return true, reconcileError(
 					ErrCredentialIO,
 					"read pending enrollment recovery credential",
@@ -1062,6 +1177,7 @@ func preflightMapping(
 		}
 		pendingCredential := config.FederationCredential{
 			HubURL:       hubBaseURL,
+			Certificate:  catalog.CertificatePEM(),
 			HubProjectID: hubProject.ID,
 			Token:        token,
 			Capabilities: capabilities.API,
@@ -1174,11 +1290,13 @@ func convergeLocalMapping(
 ) (bool, error) {
 	if preflight.hasBinding &&
 		preflight.credential.credential.ManagedByConfig &&
+		preflight.credential.credential.Certificate == credential.Certificate &&
 		bindingOperational(preflight.binding, preflight.credential.credential) {
 		return false, nil
 	}
 
-	params := daemon.EnsureFederationReplicaParams{
+	params := replica.EnsureFederationReplicaParams{
+		HubClientFactory:     CredentialHTTPClient,
 		HubURL:               preflight.hubBaseURL,
 		HubProjectID:         preflight.hubProject.ID,
 		HubProjectUID:        preflight.hubProject.UID,
@@ -1192,12 +1310,12 @@ func convergeLocalMapping(
 	}
 	if preflight.credential.key != "" &&
 		preflight.credential.key != preflight.hubProject.UID {
-		params.CredentialRekey = &daemon.FederationReplicaCredentialRekeySource{
+		params.CredentialRekey = &replica.FederationReplicaCredentialRekeySource{
 			ProjectUID: preflight.credential.key,
 			Expected:   preflight.credential.credential,
 		}
 	} else if preflight.hasReservation {
-		params.ManagedReservation = &daemon.FederationReplicaManagedReservation{
+		params.ManagedReservation = &replica.FederationReplicaManagedReservation{
 			ProjectUID: preflight.managedReservation.ProjectUID,
 			Expected:   preflight.managedReservation.Credential,
 		}
@@ -1208,24 +1326,28 @@ func convergeLocalMapping(
 		bindingOperational(preflight.binding, preflight.credential.credential) {
 		localWake = nil
 	}
-	_, err := daemon.EnsureFederationReplica(ctx, store, credentials, localWake, params)
+	_, err := replica.EnsureFederationReplica(ctx, store, credentials, localWake, params)
 	if err != nil {
 		switch {
-		case errors.Is(err, daemon.ErrFederationReplicaReservationChanged):
+		case errors.Is(err, replica.ErrFederationReplicaReservationChanged):
 			return true, reconcileError(
 				ErrConfigurationConflict,
 				"federation credential changed during local convergence",
 			)
-		case errors.Is(err, daemon.ErrFederationReplicaCredentialIO):
+		case errors.Is(err, replica.ErrFederationReplicaCredentialIO):
 			return false, reconcileError(ErrCredentialIO, "update local federation credential")
-		case errors.Is(err, daemon.ErrFederationReplicaCredentialConflict),
+		case errors.Is(err, replica.ErrFederationReplicaCredentialConflict),
 			errors.Is(err, config.ErrFederationCredentialConflict):
 			return false, reconcileError(
 				ErrConfigurationConflict,
 				"federation credential changed during local convergence",
 			)
-		case errors.Is(err, daemon.ErrFederationReplicaBindingConflict):
+		case errors.Is(err, replica.ErrFederationReplicaBindingConflict):
 			return false, reconcileError(ErrBindingConflict, "existing federation binding is incompatible")
+		case errors.Is(err, db.ErrUnsupportedEventFeatures):
+			return false, reconcileError(ErrBindingConflict, err.Error())
+		case errors.Is(err, replica.ErrFederationReplicaHubUnavailable):
+			return false, reconcileError(ErrHubUnavailable, "hub metadata is unavailable during local convergence")
 		default:
 			return false, reconcileError(ErrLocalStorage, "ensure local federation replica")
 		}
@@ -1269,11 +1391,11 @@ func reserveManagedFederationCredential(
 	credential config.FederationCredential,
 	expectedBound bool,
 ) error {
-	err := daemon.ReserveFederationReplicaCredential(
+	err := replica.ReserveFederationReplicaCredential(
 		ctx,
 		store,
 		managed,
-		daemon.ReserveFederationReplicaCredentialParams{
+		replica.ReserveFederationReplicaCredentialParams{
 			HubProjectUID: hubProjectUID,
 			ProjectName:   projectName,
 			Credential:    credential,
@@ -1283,11 +1405,11 @@ func reserveManagedFederationCredential(
 	switch {
 	case err == nil:
 		return nil
-	case errors.Is(err, daemon.ErrFederationReplicaCredentialIO):
+	case errors.Is(err, replica.ErrFederationReplicaCredentialIO):
 		return reconcileError(ErrCredentialIO, "reserve federation enrollment credential")
-	case errors.Is(err, daemon.ErrFederationReplicaCredentialConflict):
+	case errors.Is(err, replica.ErrFederationReplicaCredentialConflict):
 		return reconcileError(ErrConfigurationConflict, "federation credential reservation conflict")
-	case errors.Is(err, daemon.ErrFederationReplicaBindingConflict):
+	case errors.Is(err, replica.ErrFederationReplicaBindingConflict):
 		return reconcileError(ErrBindingConflict, "local federation binding changed before credential reservation")
 	default:
 		return reconcileError(ErrLocalStorage, "reserve federation enrollment credential")
@@ -1496,6 +1618,7 @@ func withManagementMetadata(
 ) config.FederationCredential {
 	credential.ManagedByConfig = true
 	credential.HubCatalog = catalog.Name
+	credential.Certificate = catalog.CertificatePEM()
 	credential.HubProjectName = mapping.HubProject
 	credential.RequestedActor = mapping.Actor
 	credential.SpokeProjectName = mapping.SpokeProject

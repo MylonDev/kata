@@ -38,23 +38,23 @@ type RepeatedSnapshotLookups struct {
 	// ParentOf returns the issue's parent on the hub, or "" when it has none.
 	ParentOf func(childUID string) (string, error)
 
-	parents map[string]string
+	Parents map[string]string
 	links   map[FoldLinkKey]bool
 }
 
 // SetParent records a parent the same push establishes outside the repeated
 // snapshots, such as one a fresh snapshot carries.
 func (l *RepeatedSnapshotLookups) SetParent(childUID, parentUID string) {
-	if l.parents == nil {
-		l.parents = map[string]string{}
+	if l.Parents == nil {
+		l.Parents = map[string]string{}
 	}
-	if _, exists := l.parents[childUID]; !exists {
-		l.parents[childUID] = parentUID
+	if _, exists := l.Parents[childUID]; !exists {
+		l.Parents[childUID] = parentUID
 	}
 }
 
 func (l *RepeatedSnapshotLookups) parentOf(childUID string) (string, error) {
-	if parent, ok := l.parents[childUID]; ok {
+	if parent, ok := l.Parents[childUID]; ok {
 		return parent, nil
 	}
 	if l.ParentOf == nil {
@@ -106,14 +106,15 @@ func RepeatedSnapshotWins(incoming jsontext.Value, hubUpdatedAt time.Time) bool 
 
 // repeatedImportComment is one comment of a RepeatedImportEventType payload.
 type repeatedImportComment struct {
-	CommentUID string `json:"comment_uid"`
-	Author     string `json:"author"`
-	Teammate   string `json:"teammate,omitempty"`
-	Body       string `json:"body"`
-	CreatedAt  string `json:"created_at"`
-	EditedAt   string `json:"edited_at,omitempty"`
-	ReplyToUID string `json:"reply_to_uid,omitempty"`
-	ReplyKind  string `json:"reply_kind,omitempty"`
+	AttributedTeammate jsontext.Value `json:"attributed_teammate,omitzero"`
+	CommentUID         string         `json:"comment_uid"`
+	Author             string         `json:"author"`
+	Teammate           string         `json:"teammate,omitempty"`
+	Body               string         `json:"body"`
+	CreatedAt          string         `json:"created_at"`
+	EditedAt           string         `json:"edited_at,omitempty"`
+	ReplyToUID         string         `json:"reply_to_uid,omitempty"`
+	ReplyKind          string         `json:"reply_kind,omitempty"`
 }
 
 // repeatedImportPayload is the payload of a RepeatedImportEventType event.
@@ -181,7 +182,7 @@ func RepeatedSnapshotDeltas(actor string, current, incoming jsontext.Value, look
 		restated.Labels = []string{}
 	}
 	for key, value := range parseRawObject(want.Metadata) {
-		if !recurringMetadataKey(key) {
+		if !RecurringMetadataKey(key) {
 			restated.Metadata[key] = value
 		}
 	}
@@ -189,7 +190,8 @@ func RepeatedSnapshotDeltas(actor string, current, incoming jsontext.Value, look
 		if comment.CommentUID != "" {
 			restated.Comments = append(restated.Comments, repeatedImportComment{
 				CommentUID: comment.CommentUID, Author: comment.Author, Teammate: comment.Teammate,
-				Body: comment.Body, CreatedAt: comment.CreatedAt, EditedAt: comment.EditedAt,
+				AttributedTeammate: comment.AttributedTeammate,
+				Body:               comment.Body, CreatedAt: comment.CreatedAt, EditedAt: comment.EditedAt,
 				ReplyToUID: comment.ReplyToUID, ReplyKind: comment.ReplyKind,
 			})
 		}
@@ -200,7 +202,7 @@ func RepeatedSnapshotDeltas(actor string, current, incoming jsontext.Value, look
 
 	held := map[FoldLinkKey]bool{}
 	for _, link := range have.Links {
-		key := snapshotLinkKey(have.UID, link)
+		key := SnapshotLinkKey(have.UID, link)
 		held[key] = true
 		if key.Type == "parent" {
 			lookups.SetParent(key.FromUID, key.ToUID)
@@ -213,7 +215,7 @@ func RepeatedSnapshotDeltas(actor string, current, incoming jsontext.Value, look
 		if link.ToIssueUID == "" {
 			continue
 		}
-		key := snapshotLinkKey(have.UID, link)
+		key := SnapshotLinkKey(have.UID, link)
 		reverse := FoldLinkKey{FromUID: key.ToUID, ToUID: key.FromUID, Type: key.Type}
 		if held[key] || lookups.links[key] || (key.Type == "related" && (held[reverse] || lookups.links[reverse])) {
 			continue
@@ -251,8 +253,8 @@ func RepeatedSnapshotDeltas(actor string, current, incoming jsontext.Value, look
 	return deltas, nil
 }
 
-// snapshotLinkKey resolves one snapshot link entry to its stored direction.
-func snapshotLinkKey(issueUID string, link IssueDocumentLink) FoldLinkKey {
+// SnapshotLinkKey resolves one snapshot link entry to its stored direction.
+func SnapshotLinkKey(issueUID string, link IssueDocumentLink) FoldLinkKey {
 	from, to := issueUID, link.ToIssueUID
 	if link.Incoming && link.Type != "related" {
 		from, to = to, from

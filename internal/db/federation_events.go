@@ -1,18 +1,13 @@
 package db
 
 import (
-	"context"
-	"database/sql"
 	"encoding/json/jsontext"
 	"encoding/json/v2"
-	"errors"
 	"fmt"
-	"slices"
 	"strings"
 
 	"go.kenn.io/kata/internal/metadata"
 	"go.kenn.io/kata/internal/teammate"
-	katauid "go.kenn.io/kata/internal/uid"
 )
 
 // EventTimestampFormat is the millisecond UTC representation covered by portable event hashes.
@@ -33,6 +28,9 @@ func ProjectMetadataAdoptionPayload(metadata JSONBlob) (string, error) {
 	}
 	diff := make(map[string]diffEntry, len(current))
 	for key, value := range current {
+		if CronControlKey(key) && value.Kind() == jsontext.KindNull {
+			continue
+		}
 		diff[key] = diffEntry{From: nil, To: value}
 	}
 	payload, err := json.Marshal(struct {
@@ -126,6 +124,9 @@ func validateFederationPlanningZones(eventType, eventUID string, payloadJSON jso
 }
 
 func validateFederationEntries(eventType, eventUID string, payloadJSON jsontext.Value) error {
+	if eventType == "issue.closed" {
+		return validateFileEvidencePayload(payloadJSON)
+	}
 	if eventType == "issue.moved" {
 		snapshot := PayloadMap(payloadJSON)["snapshot"]
 		// Historical local moves have no snapshot; federation ingest separately
@@ -199,102 +200,8 @@ func validateFederationTeammate(raw jsontext.Value, eventUID, eventType string) 
 	return nil
 }
 
-// CanonicalizeFederationSnapshotAuthors rewrites an adoption snapshot's
-// embedded authors to its bound actor and recomputes the portable hash.
-func CanonicalizeFederationSnapshotAuthors(event RemoteEvent, boundActor string) (RemoteEvent, error) {
-	boundActor = strings.TrimSpace(boundActor)
-	if (event.Type != "issue.snapshot" && event.Type != "cron.job.snapshot" && event.Type != "cron.workflow.snapshot") || boundActor == "" {
-		return event, nil
-	}
-	var payload map[string]jsontext.Value
-	if err := json.Unmarshal(event.Payload, &payload); err != nil {
-		return RemoteEvent{}, fmt.Errorf("%w: event %s issue.snapshot payload is invalid JSON",
-			ErrFederationIngestValidation, event.EventUID)
-	}
-	if payload == nil {
-		return RemoteEvent{}, fmt.Errorf("%w: event %s issue.snapshot payload must be a JSON object",
-			ErrFederationIngestValidation, event.EventUID)
-	}
-	actorJSON, err := json.Marshal(boundActor)
-	if err != nil {
-		return RemoteEvent{}, fmt.Errorf("marshal federation snapshot author: %w", err)
-	}
-	payload["author"] = actorJSON
-	for _, field := range []string{"comments", "links"} {
-		raw, ok := payload[field]
-		if !ok || len(raw) == 0 || string(raw) == "null" {
-			continue
-		}
-		var entries []map[string]jsontext.Value
-		if err := json.Unmarshal(raw, &entries); err != nil {
-			return RemoteEvent{}, fmt.Errorf("%w: event %s issue.snapshot %s payload is invalid JSON",
-				ErrFederationIngestValidation, event.EventUID, field)
-		}
-		for index := range entries {
-			if entries[index] == nil {
-				return RemoteEvent{}, fmt.Errorf("%w: event %s issue.snapshot %s payload entry must be a JSON object",
-					ErrFederationIngestValidation, event.EventUID, field)
-			}
-			entries[index]["author"] = actorJSON
-		}
-		normalized, err := json.Marshal(entries)
-		if err != nil {
-			return RemoteEvent{}, fmt.Errorf("marshal federation snapshot %s: %w", field, err)
-		}
-		payload[field] = normalized
-	}
-	normalizedPayload, err := json.Marshal(payload)
-	if err != nil {
-		return RemoteEvent{}, fmt.Errorf("marshal federation snapshot payload: %w", err)
-	}
-	event.Payload = normalizedPayload
-	event.ContentHash, err = EventContentHash(EventHashInput{
-		UID: event.EventUID, OriginInstanceUID: event.OriginInstanceUID,
-		ProjectUID: event.ProjectUID, ProjectName: event.ProjectName,
-		IssueUID: event.IssueUID, RelatedIssueUID: event.RelatedIssueUID,
-		Type: event.Type, Actor: event.Actor, HLCPhysicalMS: event.HLCPhysicalMS,
-		HLCCounter: event.HLCCounter,
-		CreatedAt:  event.CreatedAt.UTC().Format(EventTimestampFormat), Payload: event.Payload,
-	})
-	if err != nil {
-		return RemoteEvent{}, fmt.Errorf("hash canonical federation snapshot: %w", err)
-	}
-	return event, nil
-}
-
-// LocalEchoMatchesCanonicalSnapshot reports whether a pulled hash mismatch is
-// exactly the allowed canonical-author rewrite of one local adoption snapshot.
-func LocalEchoMatchesCanonicalSnapshot(existing Event, remote RemoteEvent) (bool, error) {
-	if existing.Type != remote.Type || (existing.Type != "issue.snapshot" && existing.Type != "cron.job.snapshot" && existing.Type != "cron.workflow.snapshot") {
-		return false, nil
-	}
-	if existing.UID != remote.EventUID ||
-		existing.OriginInstanceUID != remote.OriginInstanceUID ||
-		existing.ProjectUID != remote.ProjectUID ||
-		!stringPointersEqual(existing.IssueUID, remote.IssueUID) ||
-		!stringPointersEqual(existing.RelatedIssueUID, remote.RelatedIssueUID) ||
-		existing.Actor != remote.Actor ||
-		existing.HLCPhysicalMS != remote.HLCPhysicalMS ||
-		existing.HLCCounter != remote.HLCCounter ||
-		existing.CreatedAt.UTC().Format(EventTimestampFormat) != remote.CreatedAt.UTC().Format(EventTimestampFormat) {
-		return false, nil
-	}
-	local := RemoteEvent{
-		EventUID: existing.UID, OriginInstanceUID: existing.OriginInstanceUID,
-		ProjectUID: existing.ProjectUID, ProjectName: existing.ProjectName,
-		IssueUID: existing.IssueUID, RelatedIssueUID: existing.RelatedIssueUID,
-		Type: existing.Type, Actor: existing.Actor, HLCPhysicalMS: existing.HLCPhysicalMS,
-		HLCCounter: existing.HLCCounter, ContentHash: existing.ContentHash,
-		Payload: jsontext.Value(existing.Payload), CreatedAt: existing.CreatedAt,
-	}
-	canonical, err := CanonicalizeFederationSnapshotAuthors(local, remote.Actor)
-	if err != nil {
-		return false, err
-	}
-	return canonical.ContentHash == remote.ContentHash, nil
-}
-
-func stringPointersEqual(left, right *string) bool {
+// StringPointersEqual reports whether both values are unset or equal.
+func StringPointersEqual(left, right *string) bool {
 	if left == nil || right == nil {
 		return left == nil && right == nil
 	}
@@ -320,6 +227,23 @@ func DirectLinkPeers(event FoldEvent) (map[string]bool, error) {
 		add(uid)
 		return false
 	})
+	if err != nil {
+		return nil, err
+	}
+	if event.Type == "issue.snapshot" {
+		parents, err := DirectParentAssignments(event)
+		if err != nil {
+			return nil, err
+		}
+		for _, parent := range parents {
+			if parent.ToUID == event.IssueUID {
+				// A snapshot with an incoming parent link sets the child's
+				// parent. That needs ordinary authority over the child,
+				// even when another link in the snapshot names the child.
+				delete(peers, parent.FromUID)
+			}
+		}
+	}
 	if event.Type == "issue.links_changed" || event.Type == "issue.unlinked" {
 		payload := PayloadMap(event.Payload)
 		if event.Type == "issue.links_changed" {
@@ -331,18 +255,18 @@ func DirectLinkPeers(event FoldEvent) (map[string]bool, error) {
 				}
 			}
 		} else if kind, _ := StringValue(payload["type"]); kind == "parent" {
-			child, parent := parentRemovalEndpoints(event, payload)
+			child, parent := ParentRemovalEndpoints(event, payload)
 			add(map[string]string{child: parent, parent: child}[event.IssueUID])
 		}
 	}
-	return peers, err
+	return peers, nil
 }
 
-// directLinkAdditionEligible requires a parent link's primary issue to be the
-// child. A parent-primary event needs ordinary authority for the child.
+// directLinkAdditionEligible requires standalone parent links to name the child
+// as the primary issue. Otherwise, the event needs ordinary authority for the child.
 func directLinkAdditionEligible(event FoldEvent) bool {
 	switch event.Type {
-	case "issue.created", "issue.links_changed":
+	case "issue.created", "issue.links_changed", "issue.snapshot":
 		return true
 	case "issue.linked":
 	default:
@@ -356,87 +280,10 @@ func directLinkAdditionEligible(event FoldEvent) bool {
 	return child != "" && child == event.IssueUID
 }
 
-// DirectParentRemovals tracks parent operations only when needed for
-// reference authorization or validation of an older child-primary unlink.
-func DirectParentRemovals(ctx context.Context, tx federationHistoryQuery, events []RemoteEvent, authorizeReference bool) (map[string][]string, error) {
-	if !authorizeReference {
-		needed := false
-		for _, event := range events {
-			if event.Type != "issue.unlinked" {
-				continue
-			}
-			payload := PayloadMap(event.Payload)
-			_, hasFrom := payload["link_from_uid"]
-			_, hasTo := payload["link_to_uid"]
-			child, parent := parentRemovalEndpoints(moveSnapshotFoldEvent(event), payload)
-			if !hasFrom && !hasTo && child != "" && parent != "" {
-				needed = true
-				break
-			}
-		}
-		if !needed {
-			return nil, nil
-		}
-	}
-	ordered := make([]FoldEvent, 0, len(events))
-	for _, event := range events {
-		ordered = append(ordered, moveSnapshotFoldEvent(event))
-	}
-	slices.SortStableFunc(ordered, func(a, b FoldEvent) int { return compareClock(clockOf(a), clockOf(b)) })
-	parents := map[string]string{}
-	removed := map[string][]string{}
-	parentOf := func(child string) (string, error) {
-		if parent, known := parents[child]; known {
-			return parent, nil
-		}
-		var parent string
-		err := tx.QueryRowContext(ctx, `SELECT to_issue_uid FROM links WHERE from_issue_uid=$1 AND type='parent'`, child).Scan(&parent)
-		if err != nil && !errors.Is(err, sql.ErrNoRows) {
-			return "", err
-		}
-		parents[child] = parent
-		return parent, nil
-	}
-	for _, event := range ordered {
-		if event.Type == "issue.unlinked" || event.Type == "issue.links_changed" {
-			from, to := parentRemovalEndpoints(event, PayloadMap(event.Payload))
-			if from != "" && to != "" {
-				parent, err := parentOf(from)
-				if err != nil {
-					return nil, err
-				}
-				_, hasFrom := PayloadMap(event.Payload)["link_from_uid"]
-				_, hasTo := PayloadMap(event.Payload)["link_to_uid"]
-				if event.Type == "issue.unlinked" && !hasFrom && !hasTo && parent != to {
-					return nil, fmt.Errorf("%w: This older change tries to remove a parent the issue no longer has", ErrFederationIngestValidation)
-				}
-				if parent == to {
-					parents[from] = ""
-				}
-			}
-		}
-		assignments, err := directParentAssignments(event)
-		if err != nil {
-			return nil, err
-		}
-		for _, key := range assignments {
-			parent, err := parentOf(key.FromUID)
-			if err != nil {
-				return nil, err
-			}
-			if parent != "" && parent != key.ToUID {
-				removed[event.UID] = append(removed[event.UID], parent)
-			}
-			parents[key.FromUID] = key.ToUID
-		}
-	}
-	return removed, nil
-}
-
-// parentRemovalEndpoints returns the child-to-parent storage endpoints removed
+// ParentRemovalEndpoints returns the child-to-parent storage endpoints removed
 // by event. Old parent unlinks without storage endpoints are read as
 // from_uid -> to_uid only when the event's primary issue is the child.
-func parentRemovalEndpoints(event FoldEvent, payload map[string]jsontext.Value) (string, string) {
+func ParentRemovalEndpoints(event FoldEvent, payload map[string]jsontext.Value) (string, string) {
 	if event.Type == "issue.links_changed" {
 		to, _ := StringValue(payload["parent_removed_uid"])
 		return event.IssueUID, to
@@ -459,46 +306,8 @@ func parentRemovalEndpoints(event FoldEvent, payload map[string]jsontext.Value) 
 	return from, to
 }
 
-// ValidateUnlinkStorageEndpoints checks the optional directional storage
-// endpoints of an issue.unlinked event. Blocks unlinks must carry them. Parent
-// unlinks may omit both only in the old form whose primary issue is the
-// payload from_uid (the child). The payload is never rewritten.
-func ValidateUnlinkStorageEndpoints(
-	event RemoteEvent,
-	payload map[string]jsontext.Value,
-	linkType, primaryUID, fromUID, toUID string,
-) error {
-	if event.Type != "issue.unlinked" {
-		return nil
-	}
-	rawFrom, fromPresent := payload["link_from_uid"]
-	rawTo, toPresent := payload["link_to_uid"]
-	if fromPresent != toPresent {
-		return fmt.Errorf("%w: issue.unlinked storage endpoints must be paired", ErrFederationIngestValidation)
-	}
-	if !fromPresent {
-		if linkType == "blocks" || (linkType == "parent" && primaryUID != fromUID) {
-			return fmt.Errorf("%w: issue.unlinked missing directional storage endpoints", ErrFederationIngestValidation)
-		}
-		return nil
-	}
-	linkFromUID, fromOK := StringValue(rawFrom)
-	linkToUID, toOK := StringValue(rawTo)
-	if !fromOK || !toOK {
-		return fmt.Errorf("%w: issue.unlinked storage endpoints must be strings", ErrFederationIngestValidation)
-	}
-	if !katauid.Valid(linkFromUID) || !katauid.Valid(linkToUID) || linkFromUID == linkToUID {
-		return fmt.Errorf("%w: issue.unlinked has invalid storage endpoints", ErrFederationIngestValidation)
-	}
-	matchesForward := linkFromUID == fromUID && linkToUID == toUID
-	matchesReverse := linkFromUID == toUID && linkToUID == fromUID
-	if !matchesForward && !matchesReverse {
-		return fmt.Errorf("%w: issue.unlinked storage endpoints disagree with payload endpoints", ErrFederationIngestValidation)
-	}
-	return nil
-}
-
-func directParentAssignments(event FoldEvent) ([]FoldLinkKey, error) {
+// DirectParentAssignments returns the parent links that an event sets.
+func DirectParentAssignments(event FoldEvent) ([]FoldLinkKey, error) {
 	switch event.Type {
 	case "issue.links_changed":
 		parent, _ := StringValue(PayloadMap(event.Payload)["parent_set_uid"])
@@ -525,7 +334,7 @@ func directParentAssignments(event FoldEvent) ([]FoldLinkKey, error) {
 		var parents []FoldLinkKey
 		for _, link := range doc.Links {
 			if link.Type == "parent" && link.ToIssueUID != "" {
-				parents = append(parents, snapshotLinkKey(event.IssueUID, link))
+				parents = append(parents, SnapshotLinkKey(event.IssueUID, link))
 			}
 		}
 		return parents, nil

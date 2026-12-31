@@ -1,13 +1,15 @@
 <script lang="ts">
   import AlarmClockIcon from '@lucide/svelte/icons/alarm-clock'
+  import BellRingIcon from '@lucide/svelte/icons/bell-ring'
   import BookCheckIcon from '@lucide/svelte/icons/book-check'
+  import FolderGit2Icon from '@lucide/svelte/icons/folder-git-2'
   import InboxIcon from '@lucide/svelte/icons/inbox'
   import ListTodoIcon from '@lucide/svelte/icons/list-todo'
   import PlusIcon from '@lucide/svelte/icons/plus'
   import SettingsIcon from '@lucide/svelte/icons/settings'
-  import StarIcon from '@lucide/svelte/icons/star'
   import UsersIcon from '@lucide/svelte/icons/users'
-  import { ScrollBox, showFlash, Tooltip } from '@kenn-io/kit-ui'
+  import { isComposingKey, ScrollBox, showFlash, TextInput, Tooltip } from '@kenn-io/kit-ui'
+  import { tick } from 'svelte'
 
   import GroupedSidebarSection from './GroupedSidebarSection.svelte'
   import { markColor } from '../lib/marks'
@@ -21,12 +23,15 @@
   import type { Snippet } from 'svelte'
 
   interface Props {
+    partial?: boolean
     areas: KataAreaSummary[]
     currentView: KataCurrentView
     searchFilters: KataTaskSearchFilters
     /** Why project creation is blocked; undefined when it is allowed. */
     projectCreationBlockedReason: string | undefined
-    creationIntent?: 'project' | 'task' | null
+    creatingProject?: boolean
+    /** The unsent project name, shared so it outlives the navigation drawer. */
+    createDraft?: string
     draftFenceGeneration?: number | undefined
     settingsActive?: boolean | undefined
     header?: Snippet | undefined
@@ -34,14 +39,18 @@
     onOpenProject: (projectUID: string) => void | Promise<void>
     onCreateProject: (name: string) => Promise<KataTaskMutationResponse>
     onOpenSettings?: (() => void | Promise<void>) | undefined
+    /** Opens Add repository; the row is hidden when undefined. */
+    onAddRepository?: (() => void) | undefined
   }
 
   let {
+    partial = false,
     areas,
     currentView,
     searchFilters,
     projectCreationBlockedReason,
-    creationIntent = $bindable(null),
+    creatingProject = $bindable(false),
+    createDraft = $bindable(''),
     draftFenceGeneration = 0,
     settingsActive = false,
     header,
@@ -49,6 +58,7 @@
     onOpenProject,
     onCreateProject,
     onOpenSettings = () => {},
+    onAddRepository = undefined,
   }: Props = $props()
 
   const controlID = $props.id()
@@ -60,21 +70,19 @@
     icon: typeof InboxIcon
   }> = [
     { name: 'inbox', label: 'Inbox', icon: InboxIcon },
-    { name: 'today', label: 'Today', icon: StarIcon },
+    { name: 'attention', label: 'Needs attention', icon: BellRingIcon },
     { name: 'scheduled', label: 'Scheduled', icon: AlarmClockIcon },
     { name: 'delegated', label: 'Delegated', icon: UsersIcon },
     { name: 'all', label: 'All open', icon: ListTodoIcon },
     { name: 'logbook', label: 'Logbook', icon: BookCheckIcon },
   ]
 
-  let creatingProject = $derived(creationIntent !== null)
   $effect(() => {
     if (creatingProject) queueMicrotask(() => createInput?.focus())
-    else createDraft = ''
   })
-  let createDraft = $state('')
   let createSaving = $state(false)
-  let createInput: HTMLInputElement | null = $state(null)
+  let createInput = $state<HTMLInputElement>()
+  let createProjectButtonEl = $state<HTMLButtonElement>()
   let collapsedAreas = $state<string[]>([])
   let lastDraftFenceGeneration = $state<number | null>(null)
   $effect(() => {
@@ -85,6 +93,7 @@
     }
     if (nextGeneration === lastDraftFenceGeneration) return
     lastDraftFenceGeneration = nextGeneration
+    createDraft = ''
     cancelCreatingProject()
   })
 
@@ -98,7 +107,8 @@
   // disagrees with the rows beneath it (Inbox holds future start dates back).
   function viewCount(name: KataTaskViewName): number | undefined {
     if (
-      (name === 'inbox' || name === 'today') &&
+      !partial &&
+      (name === 'inbox' || name === 'attention') &&
       currentView.name === name &&
       searchFilters.scope.kind === 'all'
     ) {
@@ -119,11 +129,28 @@
 
   function startCreatingProject(): void {
     if (projectCreationBlockedReason) return
-    creationIntent = 'project'
+    creatingProject = true
   }
 
   function cancelCreatingProject(): void {
-    creationIntent = null
+    creatingProject = false
+  }
+
+  async function focusCreateProjectButton(): Promise<void> {
+    await tick()
+    createProjectButtonEl?.focus()
+  }
+
+  function closeEmptyCreateField(): void {
+    // Switching windows also blurs the field, but leaves it the active element.
+    if (!createDraft.trim() && document.activeElement !== createInput) cancelCreatingProject()
+  }
+
+  // A press on the field's border or "+" must not blur the input.
+  function keepCreateInputFocused(event: MouseEvent): void {
+    if (event.target === createInput) return
+    event.preventDefault()
+    createInput?.focus()
   }
 
   async function submitCreateProject(): Promise<void> {
@@ -132,7 +159,12 @@
     createSaving = true
     try {
       await onCreateProject(name)
-      creationIntent = null
+      // The field stays read-only, not disabled, while saving, so it still has
+      // focus here unless the user moved elsewhere.
+      const stayed = document.activeElement === createInput
+      createDraft = ''
+      cancelCreatingProject()
+      if (stayed) await focusCreateProjectButton()
     } catch (err) {
       showFlash(err instanceof Error ? err.message : 'Could not create project.', {
         tone: 'danger',
@@ -146,6 +178,7 @@
 {#snippet createProjectButton()}
   <!-- aria-disabled keeps the blocked button focusable so keyboard users reach its reason. -->
   <button
+    bind:this={createProjectButtonEl}
     type="button"
     class="project-create-button"
     aria-disabled={projectCreationBlockedReason ? 'true' : undefined}
@@ -154,6 +187,21 @@
   >
     <span class="nav-icon"><PlusIcon size={16} /></span>
     <span>New project</span>
+  </button>
+{/snippet}
+
+{#snippet addRepositoryButton(open: () => void)}
+  <button
+    type="button"
+    class="project-create-button"
+    aria-disabled={projectCreationBlockedReason ? 'true' : undefined}
+    aria-describedby={projectCreationBlockedReason ? createReasonID : undefined}
+    onclick={() => {
+      if (!projectCreationBlockedReason) open()
+    }}
+  >
+    <span class="nav-icon"><FolderGit2Icon size={16} /></span>
+    <span>Add repository</span>
   </button>
 {/snippet}
 
@@ -208,37 +256,55 @@
 
     <div class="project-create">
       {#if creatingProject}
+        <!-- svelte-ignore a11y_no_noninteractive_element_interactions -->
         <form
           class="project-create-form"
+          onmousedown={keepCreateInputFocused}
+          onfocusout={closeEmptyCreateField}
           onsubmit={(event) => {
             event.preventDefault()
             void submitCreateProject()
           }}
         >
-          <input
-            bind:this={createInput}
-            aria-label="New project name"
-            placeholder="Project name"
+          <TextInput
+            bind:inputEl={createInput}
             bind:value={createDraft}
+            block
+            ariaLabel="New project name"
+            placeholder="Project name"
+            readonly={createSaving}
+            disabled={!createSaving && projectCreationBlockedReason !== undefined}
             onkeydown={(event) => {
+              if (isComposingKey(event)) return
               if (event.key === 'Enter') {
                 event.preventDefault()
                 void submitCreateProject()
-              } else if (event.key === 'Escape') {
+              } else if (event.key === 'Escape' && !createSaving) {
                 event.preventDefault()
                 cancelCreatingProject()
+                void focusCreateProjectButton()
               }
             }}
-            disabled={createSaving || projectCreationBlockedReason !== undefined}
-          />
+          >
+            {#snippet prefix()}<PlusIcon size={16} aria-hidden="true" />{/snippet}
+          </TextInput>
         </form>
       {:else if projectCreationBlockedReason}
         <Tooltip text={projectCreationBlockedReason}>
           {@render createProjectButton()}
         </Tooltip>
-        <span id={createReasonID} class="kit-sr-only">{projectCreationBlockedReason}</span>
       {:else}
         {@render createProjectButton()}
+      {/if}
+      {#if onAddRepository && projectCreationBlockedReason}
+        <Tooltip text={projectCreationBlockedReason}>
+          {@render addRepositoryButton(onAddRepository)}
+        </Tooltip>
+      {:else if onAddRepository}
+        {@render addRepositoryButton(onAddRepository)}
+      {/if}
+      {#if projectCreationBlockedReason}
+        <span id={createReasonID} class="kit-sr-only">{projectCreationBlockedReason}</span>
       {/if}
     </div>
   </ScrollBox>
@@ -319,7 +385,7 @@
 
   .kata-nav button.active,
   .project-select-button.active {
-    background: var(--selected-list-bg);
+    background: var(--selected-list-bg, var(--bg-inset));
     color: var(--text-primary);
   }
 
@@ -355,6 +421,8 @@
   }
 
   .project-create {
+    display: grid;
+    gap: var(--space-1);
     padding: 0 8px 12px;
   }
 
@@ -369,21 +437,15 @@
     border-radius: 3px;
   }
 
-  .project-create-form input {
-    width: 100%;
-    min-height: var(--nav-subitem-h);
-    border: 1px solid var(--border-default);
-    border-radius: var(--radius-md);
-    background: var(--bg-primary);
-    color: var(--text-primary);
-    font: inherit;
-    font-size: var(--font-size-sm);
-    padding: 3px 8px;
+  /* The height of the row it replaces, with "+" and text in that row's columns. */
+  .project-create-form :global(.kit-text-input) {
+    height: var(--nav-item-h);
+    gap: var(--space-4);
+    padding: 0 calc(8px - var(--border-width));
+    font-size: var(--font-size-md);
   }
 
-  .project-create-form input:focus {
-    outline: none;
-    border-color: var(--accent-blue);
-    box-shadow: 0 0 0 2px color-mix(in srgb, var(--accent-blue) 18%, transparent);
+  .project-create-form :global(.kit-text-input:has(input:read-only)) {
+    opacity: var(--opacity-disabled);
   }
 </style>

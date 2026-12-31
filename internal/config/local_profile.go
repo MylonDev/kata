@@ -74,13 +74,18 @@ func ResolveLocalProfileForClient(entry CatalogDaemonConfig, clientToken string)
 	dsn := cfg.Storage.DSN
 	if dsn == "" {
 		dsn = filepath.Join(entry.Home, "kata.db")
+	} else {
+		dsn, err = configuredDSN(dsn)
+		if err != nil {
+			return LocalProfileConfig{}, fmt.Errorf("daemon %q: %s: %w", entry.Name, filepath.Join(entry.Home, "config.toml"), err)
+		}
 	}
 	identity, err := localProfileStorageIdentity(dsn)
 	if err != nil {
 		return LocalProfileConfig{}, fmt.Errorf("daemon %q: %w", entry.Name, err)
 	}
 	storageID := DBHash(dsn)
-	if strings.HasPrefix(dsn, "postgres://") || strings.HasPrefix(dsn, "postgresql://") {
+	if IsPostgresDSN(dsn) {
 		schema := cfg.Storage.Postgres.Schema
 		if schema == "" {
 			schema = "kata"
@@ -94,12 +99,8 @@ func ResolveLocalProfileForClient(entry CatalogDaemonConfig, clientToken string)
 // Explicit single-target URLs allow identity inspection and child startup to
 // agree without reparsing a credential-free URL through ambient libpq settings.
 func localProfileStorageIdentity(dsn string) (string, error) {
-	if !strings.HasPrefix(dsn, "postgres://") && !strings.HasPrefix(dsn, "postgresql://") {
-		path := strings.TrimPrefix(dsn, "sqlite://")
-		if !filepath.IsAbs(path) {
-			return "", fmt.Errorf("local profile SQLite storage must be an absolute path")
-		}
-		return path, nil
+	if !IsPostgresDSN(dsn) {
+		return strings.TrimPrefix(dsn, "sqlite://"), nil
 	}
 	u, err := url.Parse(dsn)
 	if err != nil || ambiguousUserinfo(u) {
@@ -191,6 +192,7 @@ func LocalProfileEnvironment(profile LocalProfileConfig, autostart bool) ([]stri
 	if profile.Config != nil {
 		references = append(references,
 			profile.Config.Auth.TokenEnv,
+			profile.Config.AgentsView.TokenEnv,
 			profile.Config.Docbank.APIKeyEnv,
 			profile.Config.MCP.TokenEnv,
 			profile.Config.Search.Embeddings.APIKeyEnv,
@@ -201,6 +203,7 @@ func LocalProfileEnvironment(profile LocalProfileConfig, autostart bool) ([]stri
 			profile.Config.TwentySync.TokenEnv,
 			profile.Config.TodoistSync.TokenEnv,
 			profile.Config.TickTickSync.TokenEnv,
+			profile.Config.GitLabSync.TokenEnv,
 		)
 		for _, entry := range profile.Config.Daemons {
 			references = append(references, entry.TokenEnv)
@@ -220,10 +223,6 @@ func LocalProfileEnvironment(profile LocalProfileConfig, autostart bool) ([]stri
 		"KATA_LISTEN", "KATA_WEB_LISTEN", "KATA_WEB_PUBLIC_ORIGIN", "KATA_AUTH_TOKEN_FILE",
 		"KATA_DOCBANK_URL", "KATA_DOCBANK_API_KEY_FILE", "KATA_DOCBANK_FOLDER", "KATA_DOCBANK_TRUST_PRIVATE_NETWORK",
 		"KATA_MCP_ENABLED", "KATA_MCP_ACTOR", "KATA_MCP_PROJECTS", "KATA_MCP_ALL_PROJECTS", "KATA_MCP_STARTUP_SECTIONS", "KATA_MCP_TOKEN_FILE",
-		"KATA_SEARCH_EMBEDDINGS_API", "KATA_SEARCH_EMBEDDINGS_BASE_URL", "KATA_SEARCH_EMBEDDINGS_MODEL", "KATA_SEARCH_EMBEDDINGS_DIMS", "KATA_SEARCH_EMBEDDINGS_API_KEY_FILE",
-		"KATA_SEARCH_EMBEDDINGS_DOCUMENT_PREFIX", "KATA_SEARCH_EMBEDDINGS_DOCUMENT_SUFFIX",
-		"KATA_SEARCH_EMBEDDINGS_QUERY_PREFIX", "KATA_SEARCH_EMBEDDINGS_QUERY_SUFFIX",
-		"KATA_SEARCH_EMBEDDINGS_REQUEST_DIMENSIONS",
 		"KATA_BACKUP_DIR", "KATA_BACKUP_INTERVAL", "KATA_BACKUP_RETAIN",
 		"KATA_HOME", "KATA_DB", "KATA_DSN", "KATA_SERVER", "KATA_AUTH_TOKEN", "KATA_ALLOW_INSECURE",
 		"KATA_AUTOSTART", "KATA_AUTOSTART_IDLE_TIMEOUT", "KATA_SKIP_DAEMON_VERSION_CHECK", "KATA_HTTP_TIMEOUT",
@@ -235,6 +234,7 @@ func LocalProfileEnvironment(profile LocalProfileConfig, autostart bool) ([]stri
 		"TELEMETRY_ENABLED", "DO_NOT_TRACK", "CI",
 		"KATA_TEST_FEDERATION_FAILPOINTS", "KATA_GITHUB_SYNC_ALLOWED_HOSTS",
 	}
+	reserved = append(reserved, SearchEmbeddingsEnvNames...)
 	for _, key := range references {
 		if key == "" || copied[key] {
 			continue
@@ -252,7 +252,7 @@ func LocalProfileEnvironment(profile LocalProfileConfig, autostart bool) ([]stri
 	values["KATA_HOME"] = profile.Home
 	if profile.DSN != "" {
 		values["KATA_DSN"] = profile.DSN
-		if strings.HasPrefix(profile.DSN, "postgres://") || strings.HasPrefix(profile.DSN, "postgresql://") {
+		if IsPostgresDSN(profile.DSN) {
 			schema := profile.Config.Storage.Postgres.Schema
 			if schema == "" {
 				schema = "kata"
@@ -273,4 +273,11 @@ func LocalProfileEnvironment(profile LocalProfileConfig, autostart bool) ([]stri
 		result = append(result, key+"="+values[key])
 	}
 	return result, nil
+}
+
+// SearchEmbeddingsEnvNames lists environment variables that override search embeddings.
+var SearchEmbeddingsEnvNames = []string{
+	"KATA_SEARCH_EMBEDDINGS_API", "KATA_SEARCH_EMBEDDINGS_BASE_URL", "KATA_SEARCH_EMBEDDINGS_MODEL", "KATA_SEARCH_EMBEDDINGS_DIMS", "KATA_SEARCH_EMBEDDINGS_API_KEY_FILE",
+	"KATA_SEARCH_EMBEDDINGS_DOCUMENT_PREFIX", "KATA_SEARCH_EMBEDDINGS_DOCUMENT_SUFFIX", "KATA_SEARCH_EMBEDDINGS_QUERY_PREFIX", "KATA_SEARCH_EMBEDDINGS_QUERY_SUFFIX", "KATA_SEARCH_EMBEDDINGS_REQUEST_DIMENSIONS",
+	"KATA_SEARCH_EMBEDDINGS_COMMENTS",
 }

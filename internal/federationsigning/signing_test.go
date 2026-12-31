@@ -19,15 +19,16 @@ import (
 
 	"github.com/stretchr/testify/require"
 	"go.kenn.io/kata/internal/federationsigning/signingpolicy"
+	"go.kenn.io/kit/atomicfile"
 )
 
-func testSource(t *testing.T) signingpolicy.Source {
+func testSource(t testing.TB) signingpolicy.Source {
 	t.Helper()
 	t.Setenv("KATA_TEST_SIGNING_KEY", strings.Repeat("a", 64))
 	return signingpolicy.Source{KeyID: "spoke-key", KeyEnv: "KATA_TEST_SIGNING_KEY"}
 }
 
-func testVerifier(t *testing.T, base string, source signingpolicy.Source) *Verifier {
+func testVerifier(t testing.TB, base string, source signingpolicy.Source) *Verifier {
 	t.Helper()
 	p := filepath.Join(t.TempDir(), "replay.state")
 	require.NoError(t, InitializeReplayState(p))
@@ -186,10 +187,13 @@ func TestVerifierKeepsUnavailableKeysRejectedUntilSourceReturns(t *testing.T) {
 				t.Setenv(source.KeyEnv, "")
 			} else {
 				source.KeyEnv = ""
-				source.KeyFile = filepath.Join(t.TempDir(), "key")
+				dir := t.TempDir()
+				// umask 002 makes temp dirs group-writable, which the key file rules refuse.
+				require.NoError(t, os.Chmod(dir, 0o700)) //nolint:gosec // G302: a directory needs its execute bit
+				source.KeyFile = filepath.Join(dir, "key")
 				switch mode {
 				case "short key":
-					require.NoError(t, os.WriteFile(source.KeyFile, []byte("too short"), 0600))
+					require.NoError(t, atomicfile.WriteFile(source.KeyFile, []byte("too short"), atomicfile.WithPrivate()))
 				case "nonregular file":
 					require.NoError(t, os.Mkdir(source.KeyFile, 0700))
 				}
@@ -211,7 +215,7 @@ func TestVerifierKeepsUnavailableKeysRejectedUntilSourceReturns(t *testing.T) {
 				if mode == "nonregular file" {
 					require.NoError(t, os.Remove(source.KeyFile))
 				}
-				require.NoError(t, os.WriteFile(source.KeyFile, []byte(strings.Repeat("a", 64)), 0600))
+				require.NoError(t, atomicfile.WriteFile(source.KeyFile, []byte(strings.Repeat("a", 64)), atomicfile.WithPrivate()))
 			}
 			require.NoError(t, verifyRequest(v, signed(t, source), 7), "restoring the source requires no verifier restart")
 		})

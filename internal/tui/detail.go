@@ -8,6 +8,7 @@ import (
 	"go.kenn.io/kata/internal/commentref"
 	"go.kenn.io/kata/internal/metadata"
 	"go.kenn.io/kata/internal/recurrence/recurrenceclient"
+	"go.kenn.io/kata/internal/tui/tuiclient"
 
 	tea "charm.land/bubbletea/v2"
 )
@@ -29,6 +30,7 @@ type detailFocus int
 const (
 	focusActivity detailFocus = iota
 	focusChildren
+	focusAttachments
 )
 
 // detailNavCap caps the nav stack at 1 prior entry — current + prior =
@@ -49,35 +51,35 @@ const (
 // short_id, qualified short_id, or 26-char ULID — the daemon's path
 // resolver and issue-filtered history query accept all three.
 type detailAPI interface {
-	GetIssueDetail(ctx context.Context, projectID int64, ref string) (*IssueDetail, error)
-	ListComments(ctx context.Context, projectID int64, ref string) ([]CommentEntry, error)
-	ListEvents(ctx context.Context, projectID int64, ref string) ([]EventLogEntry, error)
-	ListLinks(ctx context.Context, projectID int64, ref string) ([]LinkEntry, error)
-	Close(ctx context.Context, projectID int64, ref, actor string) (*MutationResp, error)
+	GetIssueDetail(ctx context.Context, projectID int64, ref string) (*tuiclient.IssueDetail, error)
+	ListComments(ctx context.Context, projectID int64, ref string) ([]tuiclient.CommentEntry, error)
+	ListEvents(ctx context.Context, projectID int64, ref string) ([]tuiclient.EventLogEntry, error)
+	ListLinks(ctx context.Context, projectID int64, ref string) ([]tuiclient.LinkEntry, error)
+	Close(ctx context.Context, projectID int64, ref, actor string) (*tuiclient.MutationResp, error)
 	AddLabel(
 		ctx context.Context, projectID int64, ref, label, actor string,
-	) (*MutationResp, error)
+	) (*tuiclient.MutationResp, error)
 	RemoveLabel(
 		ctx context.Context, projectID int64, ref, label, actor string,
-	) (*MutationResp, error)
+	) (*tuiclient.MutationResp, error)
 	Assign(
 		ctx context.Context, projectID int64, ref, owner, actor string,
-	) (*MutationResp, error)
+	) (*tuiclient.MutationResp, error)
 	ClaimTimedAssignment(
 		ctx context.Context, projectID int64, ref, actor string, ttl time.Duration,
-	) (*MutationResp, error)
+	) (*tuiclient.MutationResp, error)
 	SetPriority(
 		ctx context.Context, projectID int64, ref string, priority *int64, actor string,
-	) (*MutationResp, error)
+	) (*tuiclient.MutationResp, error)
 	AddLink(
-		ctx context.Context, projectID int64, ref string, body LinkBody, actor string,
-	) (*MutationResp, error)
+		ctx context.Context, projectID int64, ref string, body tuiclient.LinkBody, actor string,
+	) (*tuiclient.MutationResp, error)
 	EditBody(
 		ctx context.Context, projectID int64, ref, body, actor string, expectedContentRevision *int64,
-	) (*MutationResp, error)
+	) (*tuiclient.MutationResp, error)
 	AddComment(
 		ctx context.Context, projectID int64, ref, body, actor string,
-	) (*MutationResp, error)
+	) (*tuiclient.MutationResp, error)
 }
 
 // detailModel owns detail-view state. activeTab + tabCursor address
@@ -102,26 +104,31 @@ type detailModel struct {
 	reads *detailReadBatch
 	// readRef is the ref the current reads target. It lets a pane restart
 	// reads before its first issue response, such as a pending link jump.
-	readRef            string
-	issue              *Issue
-	parent             *IssueRef
-	children           []Issue
-	recurrence         *recurrenceclient.View
-	recurrenceErr      error
-	detailFocus        detailFocus
-	loading            bool
-	err                error
-	gen                int64
-	fetchSeq           detailFetchSequences
-	activeTab          detailTab
-	scroll             int // unified viewport offset in document lines
-	tabCursor          int // active-tab row cursor
-	childCursor        int
-	comments           []CommentEntry
+	readRef       string
+	issue         *tuiclient.Issue
+	parent        *tuiclient.IssueRef
+	children      []tuiclient.Issue
+	recurrence    *recurrenceclient.View
+	recurrenceErr error
+	detailFocus   detailFocus
+	loading       bool
+	bodyLoadErr   bool
+	err           error
+	gen           int64
+	fetchSeq      detailFetchSequences
+	activeTab     detailTab
+	scroll        int // unified viewport offset in document lines
+	tabCursor     int // active-tab row cursor
+	childCursor   int
+	// attachmentsEnabled mirrors the daemon capability, set by Model. While
+	// false the Attachments section does not exist for this model.
+	attachmentsEnabled bool
+	attachmentCursor   int
+	comments           []tuiclient.CommentEntry
 	commentLinkCursor  int
 	selectedCommentUID string
-	events             []EventLogEntry
-	links              []LinkEntry
+	events             []tuiclient.EventLogEntry
+	links              []tuiclient.LinkEntry
 	commentsLoading    bool
 	eventsLoading      bool
 	linksLoading       bool
@@ -156,6 +163,9 @@ type detailModel struct {
 	lastDetailHeight int
 	lastDetailSplit  bool
 	uidFormat        uidDisplayFormat
+	// footer mirrors the Model's footer inputs, refreshed before and after
+	// every Update, so stacked viewport math counts the footer the view draws.
+	footer detailFooter
 	// dm.modal was removed in M3b — the M3a/b input infrastructure on
 	// Model.input owns inline label/owner/link prompts now.
 }
@@ -182,9 +192,9 @@ func cloneDetailModel(dm detailModel) detailModel {
 		cloned.parent = &parent
 	}
 	cloned.children = cloneIssues(dm.children)
-	cloned.comments = append([]CommentEntry(nil), dm.comments...)
+	cloned.comments = append([]tuiclient.CommentEntry(nil), dm.comments...)
 	cloned.events = cloneEventLogEntries(dm.events)
-	cloned.links = append([]LinkEntry(nil), dm.links...)
+	cloned.links = append([]tuiclient.LinkEntry(nil), dm.links...)
 	if dm.navStack != nil {
 		cloned.navStack = make([]detailModel, len(dm.navStack))
 		for i := range dm.navStack {
@@ -202,10 +212,11 @@ func (dm detailModel) invalidated() detailModel {
 	dm.cancelReads()
 	dm.parent, dm.children, dm.comments, dm.events, dm.links = nil, nil, nil, nil, nil
 	dm.loading, dm.commentsLoading, dm.eventsLoading, dm.linksLoading = true, true, true, true
+	dm.bodyLoadErr = false
 	return dm
 }
 
-func cloneIssue(issue *Issue) *Issue {
+func cloneIssue(issue *tuiclient.Issue) *tuiclient.Issue {
 	if issue == nil {
 		return nil
 	}
@@ -223,9 +234,9 @@ func cloneIssue(issue *Issue) *Issue {
 		counts := *issue.ChildCounts
 		cloned.ChildCounts = &counts
 	}
-	cloned.Blocks = append([]LinkPeer(nil), issue.Blocks...)
-	cloned.BlockedBy = append([]LinkPeer(nil), issue.BlockedBy...)
-	cloned.Related = append([]LinkPeer(nil), issue.Related...)
+	cloned.Blocks = append([]tuiclient.LinkPeer(nil), issue.Blocks...)
+	cloned.BlockedBy = append([]tuiclient.LinkPeer(nil), issue.BlockedBy...)
+	cloned.Related = append([]tuiclient.LinkPeer(nil), issue.Related...)
 	if issue.Priority != nil {
 		priority := *issue.Priority
 		cloned.Priority = &priority
@@ -233,22 +244,22 @@ func cloneIssue(issue *Issue) *Issue {
 	return &cloned
 }
 
-func cloneIssues(issues []Issue) []Issue {
+func cloneIssues(issues []tuiclient.Issue) []tuiclient.Issue {
 	if issues == nil {
 		return nil
 	}
-	cloned := make([]Issue, len(issues))
+	cloned := make([]tuiclient.Issue, len(issues))
 	for i := range issues {
 		cloned[i] = *cloneIssue(&issues[i])
 	}
 	return cloned
 }
 
-func cloneEventLogEntries(events []EventLogEntry) []EventLogEntry {
+func cloneEventLogEntries(events []tuiclient.EventLogEntry) []tuiclient.EventLogEntry {
 	if events == nil {
 		return nil
 	}
-	cloned := make([]EventLogEntry, len(events))
+	cloned := make([]tuiclient.EventLogEntry, len(events))
 	for i, event := range events {
 		cloned[i] = event
 		cloned[i].IssueShortID = cloneString(event.IssueShortID)
@@ -334,6 +345,8 @@ func (dm detailModel) applyFetched(msg tea.Msg) detailModel {
 	return dm
 }
 
+const bodyNotLoadedStatus = "description not loaded yet"
+
 // applyFetchedIfFresh applies a generation-matched result only when no newer
 // request for the same component has already completed. requestSeq is assigned
 // when a real fetch command is created; zero remains accepted for synthetic
@@ -350,14 +363,19 @@ func (dm detailModel) applyFetchedIfFresh(msg tea.Msg) (detailModel, bool) {
 		}
 		dm.fetchSeq.issue = newestDetailFetchSeq(dm.fetchSeq.issue, m.requestSeq)
 		dm.loading = false
+		selectedAttachment := dm.selectedAttachmentID()
 		if m.issue != nil {
 			dm.issue = m.issue
 			dm.recurrence = m.recurrence
 			dm.recurrenceErr = m.recurrenceErr
+			if (!m.issue.BodyOmitted || m.issue.Body != "") && dm.status == statusStyle.Render(bodyNotLoadedStatus) {
+				dm.status = ""
+			}
 		}
 		dm.parent = m.parent
 		dm.children = m.children
-		dm = dm.clampChildFocus()
+		dm = dm.clampChildFocus().keepAttachmentCursor(selectedAttachment)
+		dm.bodyLoadErr = m.err != nil
 		dm.err = mergeErr(dm.err, m.err)
 	case commentsFetchedMsg:
 		if m.gen != dm.gen || detailFetchResultIsOlder(m.requestSeq, dm.fetchSeq.comments) {
@@ -379,7 +397,7 @@ func (dm detailModel) applyFetchedIfFresh(msg tea.Msg) (detailModel, bool) {
 		dm.comments = threadOrder(m.comments)
 		selectedFound := false
 		if selectedUID != "" && m.err == nil {
-			if index := slices.IndexFunc(dm.comments, func(c CommentEntry) bool { return c.UID == selectedUID }); index >= 0 {
+			if index := slices.IndexFunc(dm.comments, func(c tuiclient.CommentEntry) bool { return c.UID == selectedUID }); index >= 0 {
 				dm.tabCursor = index
 				selectedFound = true
 			}
@@ -634,6 +652,9 @@ func (dm detailModel) viewportDims() (width, visible int, ok bool) {
 	if dm.lastTermWidth <= 0 || dm.lastTermHeight <= 0 {
 		return 0, 0, false
 	}
+	if dm.lastTermHeight < listMinHeight {
+		return dm.lastTermWidth, max(dm.lastTermHeight-1, 0), true
+	}
 	helpRows := detailHelpRows(dm, dm.scrollChrome())
 	footerLines := helpLines(helpRows, dm.lastTermWidth)
 	visible = max(dm.lastTermHeight-2-1-footerLines, 1)
@@ -648,7 +669,13 @@ func (dm detailModel) scrollChrome() viewChrome {
 	return viewChrome{scope: scope{
 		allProjects: dm.allProjects,
 		projectID:   dm.scopePID,
-	}}
+	}, deleteHidden: dm.footer.deleteHidden, writesHidden: dm.footer.writesHidden, undoAvailable: dm.footer.undoAvailable}
+}
+
+// detailFooter is the Model state that decides which hints the detail footer
+// draws.
+type detailFooter struct {
+	deleteHidden, writesHidden, undoAvailable bool
 }
 
 // revealCursor scrolls the viewport so the focused section's cursor
@@ -666,6 +693,8 @@ func (dm detailModel) revealCursor() detailModel {
 	switch dm.detailFocus {
 	case focusChildren:
 		row = anchors.childCursor
+	case focusAttachments:
+		row = anchors.attachmentCursor
 	case focusActivity:
 		row = anchors.tabCursor
 		// When the active tab has no entries yet (loading / error /
@@ -692,6 +721,12 @@ func (dm detailModel) revealCursor() detailModel {
 // pin the activity header back into view and undo the scroll.
 // ↑/↓ have their own scroll handlers wired in handleNavKey.
 func (dm detailModel) handleUp() (detailModel, bool) {
+	if dm.detailFocus == focusAttachments {
+		if dm.attachmentCursor > 0 {
+			dm.attachmentCursor--
+		}
+		return dm, true
+	}
 	if dm.detailFocus == focusChildren {
 		if dm.childCursor > 0 {
 			dm.childCursor--
@@ -711,6 +746,12 @@ func (dm detailModel) handleUp() (detailModel, bool) {
 // row; spills to viewport scroll when there is no section cursor —
 // see handleUp for the rationale and the bool return contract.
 func (dm detailModel) handleDown() (detailModel, bool) {
+	if dm.detailFocus == focusAttachments {
+		if dm.attachmentCursor < len(dm.attachmentRows())-1 {
+			dm.attachmentCursor++
+		}
+		return dm, true
+	}
 	if dm.detailFocus == focusChildren {
 		if dm.childCursor < len(dm.children)-1 {
 			dm.childCursor++
@@ -748,6 +789,9 @@ func (dm detailModel) handleBack() (detailModel, tea.Cmd) {
 // returned unchanged because the navStack push and gen advance happen
 // at the Model level when it consumes jumpDetailMsg.
 func (dm detailModel) handleEnter(api detailAPI) (detailModel, tea.Cmd) {
+	if dm.detailFocus == focusAttachments {
+		return dm, nil
+	}
 	if api == nil || len(dm.navStack) >= detailNavCap {
 		return dm, nil
 	}
@@ -780,6 +824,14 @@ func (dm detailModel) cycleDetailFocus(delta int) detailModel {
 		return dm
 	}
 	idx := dm.currentFocusSlotIndex(slots)
+	if idx < 0 {
+		// Focus rests on no stop (the initial activity focus before any
+		// activity renders): move onto the first or last stop in render order.
+		idx = -1
+		if delta < 0 {
+			idx = len(slots)
+		}
+	}
 	idx = (idx + delta + len(slots)) % len(slots)
 	slot := slots[idx]
 	dm.detailFocus = slot.focus
@@ -789,6 +841,7 @@ func (dm detailModel) cycleDetailFocus(delta int) detailModel {
 		dm.tabExplicit = true
 	} else {
 		dm.childCursor = clampInt(dm.childCursor, 0, len(dm.children)-1)
+		dm = dm.clampAttachmentFocus()
 	}
 	return dm
 }
@@ -800,7 +853,10 @@ func (dm detailModel) cycleDetailFocus(delta int) detailModel {
 // only issue could Tab into invisible activity states and the cursor
 // would silently disappear (roborev #17131 finding 4).
 func (dm detailModel) detailFocusSlots() []detailFocusSlot {
-	slots := make([]detailFocusSlot, 0, 4)
+	slots := make([]detailFocusSlot, 0, 5)
+	if dm.HasAttachments() {
+		slots = append(slots, detailFocusSlot{focus: focusAttachments})
+	}
 	if len(dm.children) > 0 {
 		slots = append(slots, detailFocusSlot{focus: focusChildren})
 	}
@@ -819,11 +875,14 @@ func (dm detailModel) currentFocusSlotIndex(slots []detailFocusSlot) int {
 		if slot.focus == focusChildren && dm.detailFocus == focusChildren {
 			return i
 		}
+		if slot.focus == focusAttachments && dm.detailFocus == focusAttachments {
+			return i
+		}
 		if slot.focus == focusActivity && dm.detailFocus == focusActivity && slot.tab == dm.activeTab {
 			return i
 		}
 	}
-	return 0
+	return -1
 }
 
 func (dm detailModel) clampChildFocus() detailModel {
@@ -959,7 +1018,7 @@ func popDetailCmd() tea.Cmd {
 // scope, we use issue.ProjectID (the issue carries it on the wire); in
 // single-project scope we use sc.projectID. Zero issue.ProjectID falls
 // back to sc so fixtures that omit ProjectID still work.
-func detailProjectID(iss Issue, sc scope) int64 {
+func detailProjectID(iss tuiclient.Issue, sc scope) int64 {
 	if sc.allProjects && iss.ProjectID != 0 {
 		return iss.ProjectID
 	}
@@ -989,5 +1048,5 @@ func (dm detailModel) currentAttachments() map[string]metadata.Attachment {
 	if dm.issue == nil {
 		return nil
 	}
-	return dm.issue.attachmentRefs()
+	return dm.issue.AttachmentRefs()
 }

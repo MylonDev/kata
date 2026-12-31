@@ -2,9 +2,9 @@ package daemonruntime
 
 import (
 	"math"
+	"slices"
 	"time"
 
-	"github.com/shirou/gopsutil/v4/process"
 	kitdaemon "go.kenn.io/kit/daemon"
 )
 
@@ -26,9 +26,31 @@ const RuntimeRestartReplyKey = "restart_reply"
 // RuntimeRestartFromKey names the daemon generation a replacement replaced.
 const RuntimeRestartFromKey = "restart_from"
 
+// RuntimeSocketActivationKey identifies the manager owning this API listener.
+const RuntimeSocketActivationKey = "socket_activation"
+
 // RuntimeAutoStartKey marks a runtime record whose daemon was started with
 // AutoStartMarkerEnv. Records without it have an unknown startup origin.
 const RuntimeAutoStartKey = "autostart"
+
+// RuntimeTypedPathKey marks the copy of a record that a daemon writes for apps
+// that look under the database path as typed. That path can be repointed at
+// another database, so clients and daemon commands that follow links skip
+// marked records.
+const RuntimeTypedPathKey = "typed_path_copy"
+
+// IsTypedPathCopy reports whether record is a marked copy of another record.
+func IsTypedPathCopy(record kitdaemon.RuntimeRecord) bool {
+	return record.Metadata[RuntimeTypedPathKey] == "1"
+}
+
+// ListRuntimeRecords lists the records of the daemons that serve dir's
+// database. It leaves out marked copies, which a daemon of another database
+// writes there, so no caller reports, probes, or signals that daemon.
+func ListRuntimeRecords(dir string) ([]kitdaemon.RuntimeRecord, error) {
+	records, err := (kitdaemon.RuntimeStore{Dir: dir}).List()
+	return slices.DeleteFunc(records, IsTypedPathCopy), err
+}
 
 // RuntimeProcessAlive reports whether a runtime record still identifies a local
 // process that created it. For legacy records without an identity, a process
@@ -53,11 +75,7 @@ func runtimeCreationTimeMatches(record kitdaemon.RuntimeRecord) bool {
 	if record.StartedAt.IsZero() {
 		return true
 	}
-	proc, err := process.NewProcess(int32(record.PID))
-	if err != nil {
-		return true
-	}
-	created, err := proc.CreateTime()
+	created, err := ProcessCreateTimeMillis(record.PID)
 	if err != nil || created <= 0 {
 		return true
 	}
@@ -94,5 +112,5 @@ func RuntimeRecordBlocksStart(record kitdaemon.RuntimeRecord) bool {
 // RuntimeRecordRestartable reports whether the record's daemon handles the
 // restart signal sent by SignalDaemonRestart.
 func RuntimeRecordRestartable(record kitdaemon.RuntimeRecord) bool {
-	return record.Metadata[RuntimeRestartMetadataKey] == "1"
+	return record.Metadata[RuntimeSocketActivationKey] == "" && record.Metadata[RuntimeRestartMetadataKey] == "1"
 }

@@ -46,6 +46,9 @@ func ParseWorkflow(input []byte) (WorkflowDefinition, error) {
 	if err := decode(input, &workflow, DefinitionLimit); err != nil {
 		return workflow, err
 	}
+	if err := CheckWorkflowNullShapes(input); err != nil {
+		return WorkflowDefinition{}, err
+	}
 	return workflow, workflow.Validate()
 }
 
@@ -65,10 +68,18 @@ func portableKey(value string) bool {
 	return true
 }
 
+// ValidateVersion rejects stored definitions this client cannot interpret.
+func (j JobDefinition) ValidateVersion() error {
+	if !j.SupportedVersion() {
+		return invalid("unsupported job version")
+	}
+	return nil
+}
+
 // Validate checks the portable job contract without granting execution.
 func (j JobDefinition) Validate() error {
-	if j.Version != 1 {
-		return invalid("unsupported job version")
+	if err := j.ValidateVersion(); err != nil {
+		return err
 	}
 	if j.Kind != "job" {
 		return invalid("unknown job kind")
@@ -169,6 +180,18 @@ func (j JobDefinition) Validate() error {
 	return requireOccurrence(schedule)
 }
 
+// ValidateIssueDateSource rejects a job that runs on an existing issue other
+// than the issue its trigger reads dates from. Notifications may name a
+// different issue. The daemon checks it on write and bundle planning checks
+// it after remapping; Validate leaves it out so stored and federated
+// documents keep their historical acceptance.
+func ValidateIssueDateSource(job JobDefinition) error {
+	if job.Issue != nil && job.Issue.Kind == "existing" && job.Trigger.IssueUID != "" && job.Trigger.IssueUID != job.Issue.UID && job.Action.Kind != "notify" {
+		return invalid("issue target differs from date source")
+	}
+	return nil
+}
+
 func validRecipient(value string) bool {
 	if value == "current-owner-or-author" {
 		return true
@@ -195,7 +218,7 @@ func validRecipient(value string) bool {
 
 // Validate checks step identities, ordering and bounded retry settings.
 func (f WorkflowDefinition) Validate() error {
-	if f.Version != 1 {
+	if !f.SupportedVersion() {
 		return invalid("unsupported workflow version")
 	}
 	if len(f.Steps) == 0 {
@@ -219,12 +242,16 @@ func (f WorkflowDefinition) Validate() error {
 		}
 		switch step.Kind {
 		case "command":
-			if strings.TrimSpace(step.Command) == "" || step.Prompt != "" {
+			if strings.TrimSpace(step.Command) == "" || step.Prompt != "" || len(step.Argv) > 0 {
 				return stepError("command step requires only command")
 			}
 		case "prompt":
-			if strings.TrimSpace(step.Prompt) == "" || step.Command != "" {
+			if strings.TrimSpace(step.Prompt) == "" || step.Command != "" || len(step.Argv) > 0 {
 				return stepError("prompt step requires only prompt")
+			}
+		case "argv":
+			if err := validateArgvStep(step); err != nil {
+				return fmt.Errorf("step %d %q: %w", i+1, step.Key, err)
 			}
 		default:
 			return stepError("unknown step kind")

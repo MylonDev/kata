@@ -7,6 +7,7 @@ import (
 	"errors"
 
 	"go.kenn.io/kata/internal/db"
+	"go.kenn.io/kata/internal/db/feddb"
 	"go.kenn.io/kata/internal/embedding"
 )
 
@@ -25,10 +26,28 @@ func (d *Store) seedRelayEnrollmentTx(ctx context.Context, tx *sql.Tx, grant db.
 	if compacted {
 		return nil
 	}
+	pin, err := rootPinTx(ctx, tx, projectUID, "")
+	if err != nil {
+		return err
+	}
+	if pin.AuthorityUID == d.instanceUID {
+		hasSpokeOrigin, err := relayHistoryHasSpokeOriginTx(ctx, tx, projectID, grant.SpokeInstanceUID)
+		if err != nil {
+			return err
+		}
+		if hasSpokeOrigin {
+			// Self-origin events cannot be emitted in the relay event stream
+			// without violating path cycle checks; bootstrap via signed reset.
+			if _, err := tx.ExecContext(ctx, `INSERT INTO meta(key,value) VALUES(?,'1') ON CONFLICT(key) DO UPDATE SET value=excluded.value`, feddb.RelayResetBootstrapMetadataKey(projectUID, grant.RelayBindingUID)); err != nil {
+				return err
+			}
+			return nil
+		}
+	}
 	var after int64
 	for {
 		//nolint:gosec // Only fixed event-type SQL is concatenated; values use placeholders.
-		rows, err := tx.QueryContext(ctx, `SELECT e.id FROM events e WHERE e.project_id=? AND e.id>? AND `+federationPushEventTypeCondition("e.type")+` ORDER BY e.id LIMIT 100`, projectID, after)
+		rows, err := tx.QueryContext(ctx, `SELECT e.id FROM events e WHERE e.project_id=? AND e.id>? AND `+federationPushEventTypeCondition("e.type")+` AND NOT `+db.FederationPrivateEventSQL("e")+` ORDER BY e.id LIMIT 100`, projectID, after)
 		if err != nil {
 			return err
 		}
@@ -119,7 +138,7 @@ func (d *Store) seedRelayLocalEventsTx(ctx context.Context, tx *sql.Tx, grant db
 	after := afterID
 	for {
 		//nolint:gosec // Only the fixed event-type predicate is concatenated; values use placeholders.
-		rows, err := tx.QueryContext(ctx, `SELECT e.id FROM events e WHERE e.project_id=? AND e.origin_instance_uid=? AND e.id>? AND `+federationPushEventTypeCondition("e.type")+` ORDER BY e.id LIMIT 100`, projectID, d.instanceUID, after)
+		rows, err := tx.QueryContext(ctx, `SELECT e.id FROM events e WHERE e.project_id=? AND e.origin_instance_uid=? AND e.id>? AND `+federationPushEventTypeCondition("e.type")+` AND NOT `+db.FederationPrivateEventSQL("e")+` ORDER BY e.id LIMIT 100`, projectID, d.instanceUID, after)
 		if err != nil {
 			return err
 		}
@@ -199,10 +218,35 @@ func (d *Store) RelayEnrollmentNeedsReset(ctx context.Context, bindingUID string
 		if !errors.Is(err, sql.ErrNoRows) {
 			return err
 		}
+		pin, err := rootPinTx(ctx, tx, projectUID, "")
+		if err != nil {
+			return err
+		}
+		// Only the root's reset boundary represents discarded source history.
+		// A relay also records local adoption resets with complete history.
+		if pin.AuthorityUID == d.instanceUID {
+			var bootstrapRequired bool
+			if err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM meta WHERE key=?)`, feddb.RelayResetBootstrapMetadataKey(projectUID, bindingUID)).Scan(&bootstrapRequired); err != nil || bootstrapRequired {
+				required = bootstrapRequired
+				return err
+			}
+			cursor, err := db.ProjectStreamResetAfter(ctx, tx, 0, *grant.ProjectID)
+			if err != nil || cursor > 0 {
+				required = cursor > 0
+				return err
+			}
+		}
 		required, err = d.relayHistoryNeedsResetCachedTx(ctx, tx, *grant.ProjectID, projectUID, nil, scan)
 		return err
 	})
 	return required, err
+}
+
+func relayHistoryHasSpokeOriginTx(ctx context.Context, tx *sql.Tx, projectID int64, spokeInstanceUID string) (bool, error) {
+	var found bool
+	//nolint:gosec // Only fixed event-type SQL is concatenated; values use placeholders.
+	err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM events e WHERE e.project_id=? AND e.origin_instance_uid=? AND `+federationPushEventTypeCondition("e.type")+`)`, projectID, spokeInstanceUID).Scan(&found)
+	return found, err
 }
 
 func relayHistoryNeedsResetTx(ctx context.Context, tx *sql.Tx, projectID int64, projectUID string) (bool, error) {
@@ -234,7 +278,8 @@ func (d *Store) relayCheckpointNeedsRefreshTx(ctx context.Context, tx *sql.Tx, p
 		var latest int64
 		err := tx.QueryRowContext(ctx, `SELECT COALESCE(MAX(cursor),0) FROM (
    SELECT MAX(purge_reset_after_event_id) AS cursor FROM purge_log WHERE project_uid=?
-   UNION ALL SELECT MAX(purge_reset_after_event_id) AS cursor FROM project_purge_log WHERE project_uid=?) AS boundaries`, projectUID, projectUID).Scan(&latest)
+   UNION ALL SELECT MAX(purge_reset_after_event_id) AS cursor FROM project_purge_log WHERE project_uid=?
+   UNION ALL SELECT CAST(value AS BIGINT) AS cursor FROM meta WHERE key=?) AS boundaries`, projectUID, projectUID, db.ProjectStreamResetMetadataPrefix+projectUID).Scan(&latest)
 		if err != nil || latest > checkpoint.Manifest.HistoryEventID {
 			return latest > checkpoint.Manifest.HistoryEventID, err
 		}

@@ -13,6 +13,9 @@ import (
 	"time"
 
 	"go.kenn.io/kata/internal/db"
+	"go.kenn.io/kata/internal/db/crondb"
+	"go.kenn.io/kata/internal/db/feddb"
+	"go.kenn.io/kata/internal/db/mcpevent"
 )
 
 // ImportReplay atomically restores normalized JSONL records into Postgres.
@@ -21,6 +24,9 @@ import (
 func (s *Store) ImportReplay(ctx context.Context, records []db.ImportRecord, opts db.ImportOptions) error {
 	if err := db.ValidateImportReplay(records, opts); err != nil {
 		return err
+	}
+	if !opts.MergeProject {
+		records = crondb.ReconcileOwnerCronWorkflowReplay(records)
 	}
 	var finalInstanceUID string
 	err := s.withTx(ctx, sql.LevelReadCommitted, func(tx *sql.Tx) error {
@@ -221,6 +227,9 @@ func (s *Store) pgReplayClearTarget(
 		`LOCK TABLE `+strings.Join(quotedAll, ", ")+` IN ACCESS EXCLUSIVE MODE`); err != nil {
 		return "", "", fmt.Errorf("lock import target tables: %w", mapSQLError(err, nil))
 	}
+	if err := publications.EnsureReplayAllowed(ctx, tx); err != nil {
+		return "", "", err
+	}
 	// Access-exclusive table locks serialize this check with every grant.
 	if opts.RequireFreshTarget {
 		if err := validateFreshSchema(ctx, tx, allTables, s.instanceUID); err != nil {
@@ -254,12 +263,12 @@ func (s *Store) importReplayRecord(
 ) (replayLinkSkip, error) {
 	switch rec := record.(type) {
 	case *db.CronJobExport, *db.CronWorkflowExport, *db.CronRunExport:
-		return replayLinkInserted, db.ReplayCronRecord(ctx, tx, rec, true)
+		return replayLinkInserted, crondb.ReplayCronRecord(ctx, tx, rec, true)
 	case *db.MCPEventSubscriptionExport:
 		if opts.MergeProject {
 			return replayLinkInserted, fmt.Errorf("%s records cannot be merged into a project", db.ImportKindMCPEventSubscription)
 		}
-		return replayLinkInserted, pgReplayError(db.ImportKindMCPEventSubscription, db.ReplayMCPEventSubscription(ctx, tx, rec))
+		return replayLinkInserted, pgReplayError(db.ImportKindMCPEventSubscription, mcpevent.ReplayMCPEventSubscription(ctx, tx, rec))
 	case *db.MetaKV:
 		return replayLinkInserted, pgReplayMeta(ctx, tx, rec, opts, s.instanceUID)
 	case *db.EmbeddingArtifactExport:
@@ -272,7 +281,7 @@ func (s *Store) importReplayRecord(
 		_, err := tx.ExecContext(ctx, `INSERT INTO federation_root_keys(project_uid,authority_uid,key_id,public_key,active) VALUES($1,$2,$3,$4,$5)`, rec.ProjectUID, rec.AuthorityUID, rec.KeyID, base64.StdEncoding.EncodeToString(rec.PublicKey), active)
 		return replayLinkInserted, err
 	case *db.AttributionReceipt:
-		return replayLinkInserted, persistReceiptTx(db.WithRelayStateCapture(ctx), tx, *rec, nil, false)
+		return replayLinkInserted, persistReceiptTx(feddb.WithRelayStateCapture(ctx), tx, *rec, nil, false)
 	case *db.EntityProvenance:
 		_, err := tx.ExecContext(ctx, `INSERT INTO federation_entity_provenance(project_uid,kind,entity_uid,event_uid) VALUES($1,$2,$3,$4)`, rec.ProjectUID, rec.Kind, rec.EntityUID, rec.EventUID)
 		return replayLinkInserted, err
@@ -282,6 +291,8 @@ func (s *Store) importReplayRecord(
 	case *db.TeamMembership:
 		_, err := tx.ExecContext(ctx, `INSERT INTO team_memberships(team_uid,actor) VALUES($1,$2)`, rec.TeamUID, rec.Actor)
 		return replayLinkInserted, err
+	case *db.ProjectCronAccessPolicy:
+		return replayLinkInserted, crondb.ImportCronAccessPolicyTx(ctx, tx, *rec)
 	case *db.ProjectAccessPolicy:
 		if _, err := tx.ExecContext(ctx, `INSERT INTO project_access_policies(project_uid,visibility,revision) VALUES($1,$2,$3)`, rec.ProjectUID, rec.Visibility, rec.Revision); err != nil {
 			return replayLinkInserted, err

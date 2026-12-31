@@ -34,14 +34,21 @@ export function describeResolution(event: KataTaskEvent): string {
     superseded: 'Superseded',
     'audit-no-change': 'No change needed',
   }
-  const evidence = Array.isArray(payload.evidence) ? payload.evidence : []
-  const target = evidence.find(
-    (item) => item && typeof item === 'object' && typeof item.issue_ref === 'string',
-  )
+  const evidence: unknown[] = Array.isArray(payload.evidence) ? payload.evidence : []
+  const target = evidence.find(hasIssueRef)
   const label = labels[reason] ?? reason
   return target && (reason === 'duplicate' || reason === 'superseded')
     ? `${label} ${reason === 'duplicate' ? 'of' : 'by'} ${target.issue_ref}`
     : label
+}
+
+function hasIssueRef(item: unknown): item is { issue_ref: string } {
+  return (
+    typeof item === 'object' &&
+    item !== null &&
+    'issue_ref' in item &&
+    typeof item.issue_ref === 'string'
+  )
 }
 
 export function describeKataEvent(event: KataTaskEvent): KataEventDescriptor {
@@ -118,8 +125,14 @@ export function describeKataEvent(event: KataTaskEvent): KataEventDescriptor {
       const label = to === '-' ? 'moved' : `moved to ${to}`
       return { icon: FolderInputIcon, label, tone: 'neutral' }
     }
-    case 'issue.soft_deleted':
-      return { icon: TrashIcon, label: 'deleted', tone: 'negative' }
+    case 'issue.soft_deleted': {
+      const reason = typeof payload.reason === 'string' ? payload.reason : ''
+      return {
+        icon: TrashIcon,
+        label: reason ? `deleted (${reason})` : 'deleted',
+        tone: 'negative',
+      }
+    }
     case 'issue.restored':
       return { icon: ArchiveRestoreIcon, label: 'restored', tone: 'positive' }
     default:

@@ -103,10 +103,12 @@ export function projectIssueDetail(wire: KataIssueDetailWire): KataIssueDetailMo
       title: issue.title,
       body: issue.body ?? '',
       attachments: Object.fromEntries(
-        Object.entries(issue.metadata ?? {}).flatMap(([key, raw]) => {
-          if (!key.startsWith('attachment.') || !validAttachment(raw)) return []
-          return [[key.slice('attachment.'.length), raw]]
-        }),
+        Object.entries(issue.metadata ?? {})
+          .sort(([a], [b]) => (a < b ? -1 : 1))
+          .flatMap(([key, raw]) => {
+            if (!key.startsWith('attachment.') || !validAttachment(raw)) return []
+            return [[key.slice('attachment.'.length), raw]]
+          }),
       ),
       status: issue.status,
       ...creationFor(issue),
@@ -137,6 +139,9 @@ export function projectIssueDetail(wire: KataIssueDetailWire): KataIssueDetailMo
       author: comment.author,
       ...creationFor(comment),
       ...(comment.teammate === undefined ? {} : { teammate: comment.teammate }),
+      ...(comment.attributed_teammate == null
+        ? {}
+        : { attributedTeammate: comment.attributed_teammate }),
       body: comment.body,
       createdAt: comment.created_at,
     })),

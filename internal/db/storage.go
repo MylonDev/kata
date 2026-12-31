@@ -9,6 +9,8 @@ import (
 	"context"
 	"iter"
 	"time"
+
+	"go.kenn.io/kata/internal/cron"
 )
 
 // Storage is the backend-neutral domain API implemented by both SQLite and
@@ -16,18 +18,42 @@ import (
 // Production entry points hold a db.Storage; backend selection happens
 // through the storeopen DSN dispatcher.
 type Storage interface {
+	ListCronRequests(context.Context, CronRequestList) ([]CronRequest, error)
+	ListCronRequestProjects(context.Context) ([]int64, error)
+	SweepCronRequests(context.Context, int64, time.Time) (*Event, error)
+	RequestCron(context.Context, RequestCronIn) (RequestCronOut, error)
+	SetCronProjectPause(context.Context, SetCronProjectPauseIn) (PatchProjectMetadataOut, error)
+	ResumeCronJob(context.Context, ResumeCronJobIn) (ResumeCronJobOut, error)
+	CronJobControlRead(context.Context, int64, string) (CronJobControlRead, error)
+	ListCronJobControlReads(context.Context, int64, bool) ([]CronJobControlRead, error)
+	// Local cron grants; the audit event is returned exactly as committed.
+	CronAccessPolicy(context.Context, string) (ProjectCronAccessPolicy, error)
+	SetCronAccessPolicy(context.Context, ProjectCronAccessPolicy, string) (ProjectCronAccessPolicy, Event, error)
+	CronActorAccess(context.Context, string, string) (CronAccess, error)
 	// Shared definitions, native recurring delivery and independently attributed execution evidence.
 	ObserveCronRun(context.Context, ObserveCronRun) (CronRunObservationResult, error)
+	ReapCronRun(context.Context, ReapCronRun) (CronRunObservationResult, error)
 	CronRun(context.Context, int64, string) (CronRunView, error)
 	ListCronRuns(context.Context, CronRunList) ([]CronRunView, error)
+	CronRunStats(context.Context, CronRunStatsQuery) ([]cron.RunStatRow, bool, error)
+	PruneCronRuns(context.Context, PruneCronRuns) (CronRunPruneResult, error)
+	ValidateCronJob(context.Context, CronValidationInput) (CronValidation, error)
+	ValidateCronWorkflow(context.Context, CronValidationInput) (CronValidation, error)
 	PutCronJob(context.Context, PutCronJob) (CronJob, []Event, error)
 	PutCronWorkflow(context.Context, PutCronWorkflow) (CronWorkflow, Event, error)
 	CronJob(context.Context, int64, string) (CronJob, error)
 	CronWorkflow(context.Context, int64, string) (CronWorkflow, error)
+	CronWorkflowMetadata(context.Context, int64, string) (CronDefinition, error)
 	ListCronJobs(context.Context, CronList) ([]CronJob, error)
+	ListCronJobVersions(context.Context, CronVersionList) (CronVersionPage, error)
+	ListCronWorkflowVersions(context.Context, CronVersionList) (CronVersionPage, error)
+	ListAllCronJobs(context.Context, CronAllList) ([]CronFleetJob, error)
+	RecurringCronDelivery(context.Context, CronDeliveryQuery, time.Time) ([]CronDeliveryJob, error)
 	ListRecurringCronJobs(context.Context, string, int) ([]RecurringCronCandidate, error)
 	DispatchRecurringCron(context.Context, DispatchRecurringCronIn) (DispatchRecurringCronOut, error)
+	ExplainRecurringCron(context.Context, int64, string, time.Time) (RecurringExplanation, error)
 	ListCronWorkflows(context.Context, CronList) ([]CronWorkflow, error)
+	ListCronWorkflowCatalog(context.Context, CronList) (CronWorkflowCatalog, error)
 	ExportCronJobs(context.Context, ExportFilter) iter.Seq2[CronJobExport, error]
 	ExportCronWorkflows(context.Context, ExportFilter) iter.Seq2[CronWorkflowExport, error]
 	ExportCronRuns(context.Context, ExportFilter) iter.Seq2[CronRunExport, error]
@@ -58,7 +84,7 @@ type Storage interface {
 	// false, once a change that can alter visibility follows observedThrough.
 	UpdateMCPEventCatalogs(ctx context.Context, versions map[string]string, observedThrough int64) (bool, error)
 	// ForgetMCPEventCatalogs replaces active subscriptions' fingerprints with
-	// MCPEventCatalogUnknown, so the next update marks them dirty.
+	// mcpevent.CatalogUnknown, so the next update marks them dirty.
 	ForgetMCPEventCatalogs(ctx context.Context, ids []string) error
 	// MCPEventsScanPosition reads the daemon-wide event position the delivery
 	// worker has matched up to; ok is false before the first scan.
@@ -99,11 +125,14 @@ type Storage interface {
 	CreateRelayEnrollment(ctx context.Context, p CreateRelayEnrollmentParams) (CreatedFederationEnrollment, error)
 	PendingRelayDeliveries(ctx context.Context, bindingUID, stream string, limit int) ([]RelayEnvelope, error)
 	AckRelayDeliveries(ctx context.Context, bindingUID string, epoch int64, stream string, through int64, digest string) error
+	RelayAcknowledgedThrough(ctx context.Context, bindingUID string, epoch int64, stream string) (int64, error)
+	RewindRelayDeliveries(ctx context.Context, bindingUID string, epoch int64, through int64) (int, error)
 	// root acceptance proofs, independent of compactable event history
 	RotateRootAuthority(ctx context.Context, transition RootKeyTransition) error
 	RootKeyTransitions(ctx context.Context, projectUID string) ([]RootKeyTransition, error)
 	PinRootAuthority(ctx context.Context, pin RootKeyPin) error
 	RootAuthority(ctx context.Context, projectUID string) (RootKeyPin, error)
+	RootAuthorityKey(ctx context.Context, projectUID, keyID string) (RootKeyPin, error)
 	RecordRootAttribution(ctx context.Context, enrollmentID int64, event RemoteEvent, signer RootAttributionSigner) (AttributionReceipt, error)
 	ApplyUpstreamAttribution(ctx context.Context, pin RootKeyPin, receipt AttributionReceipt) error
 	EntityAttribution(ctx context.Context, projectUID, kind, entityUID string) (AttributionReceipt, error)
@@ -175,6 +204,7 @@ type Storage interface {
 	PatchProjectMetadata(ctx context.Context, in PatchProjectMetadataIn) (PatchProjectMetadataOut, error)
 	DesignateInboxProject(ctx context.Context, in DesignateInboxProjectIn) (DesignateInboxProjectOut, error)
 	BatchProjectStats(ctx context.Context) (map[int64]ProjectStats, error)
+	BatchProjectAliases(ctx context.Context) (map[int64][]ProjectAlias, error)
 	AliasByID(ctx context.Context, id int64) (ProjectAlias, error)
 	AliasByIdentity(ctx context.Context, identity string) (ProjectAlias, error)
 	AttachAlias(ctx context.Context, projectID int64, identity, kind string) (ProjectAlias, error)
@@ -210,7 +240,9 @@ type Storage interface {
 	// idempotency lock can compare those events with the persisted receipt.
 	CloseIssueGuarded(ctx context.Context, p CloseIssueParams) (Issue, []Event, bool, error)
 	ReopenIssue(ctx context.Context, issueID int64, actor string) (Issue, *Event, bool, error)
-	SoftDeleteIssue(ctx context.Context, issueID int64, actor string) (Issue, *Event, bool, error)
+	ReopenIssueGuarded(ctx context.Context, p ReopenIssueParams) (Issue, *Event, bool, error)
+	// SoftDeleteIssue records a non-empty reason on its issue.soft_deleted event.
+	SoftDeleteIssue(ctx context.Context, issueID int64, actor, reason string) (Issue, *Event, bool, error)
 	RestoreIssue(ctx context.Context, issueID int64, actor string) (Issue, *Event, bool, error)
 	PurgeIssue(ctx context.Context, issueID int64, actor string, reason *string) (PurgeLog, error)
 	// PurgeProject permanently deletes an archived project and all its
@@ -220,10 +252,14 @@ type Storage interface {
 	// RetireHubBinding it also accepts a hub project and removes its binding.
 	PurgeProject(ctx context.Context, p PurgeProjectParams) (ProjectPurgeLog, error)
 	ClaimOwner(ctx context.Context, p ClaimOwnerParams) (ClaimResult, error)
+	// ClaimNextReady selects one issue, returns empty, or replays a prior assignment.
+	ClaimNextReady(ctx context.Context, projectID int64, p ClaimNextReadyParams) (ClaimResult, error)
 	ExpireAssignments(ctx context.Context, p ExpireAssignmentsParams) ([]Event, error)
 	UpdateOwner(ctx context.Context, issueID int64, newOwner *string, actor string) (Issue, *Event, bool, error)
 	UnassignOwner(ctx context.Context, issueID int64, actor string, expectedOwner *string) (Issue, *Event, bool, error)
+	UpdateOwnerGuarded(ctx context.Context, p UpdateOwnerParams) (Issue, *Event, bool, error)
 	UpdatePriority(ctx context.Context, issueID int64, newPriority *int64, actor string) (Issue, *Event, bool, error)
+	UpdatePriorityGuarded(ctx context.Context, p UpdatePriorityParams) (Issue, *Event, bool, error)
 	PatchIssueMetadata(ctx context.Context, in PatchIssueMetadataIn) (PatchIssueMetadataOut, error)
 	// ListDueNotificationIssueIDs returns live open issues that may be due at now,
 	// or hold an automatic inbox entry that may need cleanup.
@@ -262,6 +298,18 @@ type Storage interface {
 	LabelCounts(ctx context.Context, projectID int64) ([]LabelCount, error)
 	LabelsByIssue(ctx context.Context, issueID int64) ([]IssueLabel, error)
 	LabelsByIssues(ctx context.Context, projectID int64, issueIDs []int64) (map[int64][]string, error)
+	// LiveClaimsByIssues returns the unreleased claims of the given issues in
+	// ProjectID, keyed by issue ID, in one statement. Like ClaimStatusReadOnly
+	// it never expires a timed claim or writes; callers compare ExpiresAt
+	// themselves. Empty input returns an empty map without a query.
+	LiveClaimsByIssues(ctx context.Context, projectID int64, issueIDs []int64) (map[int64]IssueClaim, error)
+	// EffectiveCloseMessages returns, per issue UID, the message of the
+	// issue.closed event the closed status of that issue of ProjectID still
+	// rests on, in one statement. An issue reopened since, never closed, or
+	// whose status a sync, import or restatement changed after its last close
+	// is absent.
+	// Empty input returns an empty map without a query.
+	EffectiveCloseMessages(ctx context.Context, projectID int64, issueUIDs []string) (map[string]string, error)
 	LabelsForIssue(ctx context.Context, issueID int64) ([]string, error)
 
 	// links
@@ -275,6 +323,12 @@ type Storage interface {
 	ParentOf(ctx context.Context, childIssueID int64) (Link, error)
 	RelationshipsByIssues(ctx context.Context, issueIDs []int64) (map[int64]IssueRelationships, error)
 	ParentShortIDsByIssues(ctx context.Context, issueIDs []int64) (map[int64]string, error)
+	// LinkedIssuesByIDs applies IssueByID's filters to a batch, keyed by ID.
+	// Unknown and out-of-scope IDs are omitted.
+	LinkedIssuesByIDs(ctx context.Context, issueIDs []int64) (map[int64]LinkedIssue, error)
+	// LinkedChildrenByIssues applies ChildrenOfIssue's filters to a batch of
+	// parents, keyed by parent ID, with each parent's children in ID order.
+	LinkedChildrenByIssues(ctx context.Context, parentIssueIDs []int64) (map[int64][]LinkedIssue, error)
 
 	// recurrences
 	CreateRecurrence(ctx context.Context, in CreateRecurrenceIn) (Recurrence, Event, error)
@@ -310,13 +364,17 @@ type Storage interface {
 	RecentSameMessageClose(ctx context.Context, parentIssueID, excludeIssueID int64, actor, normalizedMessage string, since time.Time) (*Event, error)
 
 	// search
+	SearchComments(ctx context.Context, p SearchFTSParams, hits []SearchCandidate) error
 	SearchFTS(ctx context.Context, p SearchFTSParams) ([]SearchCandidate, error)
 	// SearchFTSAny finds at least one query term in title and body documents only
 	// for look-alike checks. Comments don't contribute candidates, scores, or MatchedIn flags.
-	// With TitleQuery on stores of 5k+ issues, SQLite retrieves title matches that
-	// can reach the similarity threshold, ordered by similarity score then ID,
-	// with Score holding that similarity. Above Limit warnings or 200 eligible
-	// titles it uses BM25 ranking. Limit and match flags apply to both paths.
+	// With TitleQuery on stores of 5k+ issues, SQLite can retrieve title matches
+	// that can reach the similarity threshold, ordered by similarity score then
+	// ID, with Score holding that similarity (title overlap alone with
+	// TitleOnly). Where that lookup does not apply (a non-ASCII title, a title
+	// with no word to filter on, a rarest title word too frequent to walk, more
+	// than Limit warnings or 200 eligible titles) it uses BM25 ranking and
+	// Score is that relevance. Limit and match flags apply to both paths.
 	SearchFTSAny(ctx context.Context, p SearchFTSParams) ([]SearchCandidate, error)
 
 	// embeddings (semantic search)
@@ -326,6 +384,10 @@ type Storage interface {
 	// afterID, ordered by id ascending, at most limit rows. It feeds the
 	// vector mirror.
 	ListIssueContent(ctx context.Context, afterID int64, limit int) ([]IssueContent, error)
+	// Only live comments outside spoke projects can reach the provider.
+	// The batch lookup rechecks the same projection at dispatch.
+	ListCommentContent(ctx context.Context, afterID int64, limit int) ([]CommentContent, error)
+	CommentContentByUIDs(ctx context.Context, uids []string) ([]CommentContent, error)
 
 	// import support
 	ImportBatch(ctx context.Context, p ImportBatchParams) (ImportBatchResult, []Event, error)
@@ -366,12 +428,14 @@ type Storage interface {
 
 	// GitHub sync
 	UpsertIssueSyncBinding(ctx context.Context, p UpsertIssueSyncBindingParams) (IssueSyncBinding, error)
-	DisableIssueSyncBinding(ctx context.Context, projectID int64) (IssueSyncBinding, error)
-	IssueSyncBindingByProject(ctx context.Context, projectID int64) (IssueSyncBinding, error)
+	IssueSyncBindingByProjectProvider(ctx context.Context, projectID int64, provider string) (IssueSyncBinding, error)
+	IssueSyncStatusByBinding(ctx context.Context, bindingID int64) (IssueSyncStatus, error)
+	DisableIssueSyncBindingByID(ctx context.Context, bindingID int64) (IssueSyncBinding, error)
 	IssueSyncBindingByID(ctx context.Context, bindingID int64) (IssueSyncBinding, error)
-	IssueSyncStatusByProject(ctx context.Context, projectID int64) (IssueSyncStatus, error)
+	NextIssueSyncDue(ctx context.Context, provider string, staleBefore time.Time) (time.Time, error)
 	ListDueIssueSyncBindings(ctx context.Context, provider string, now, staleBefore time.Time, limit int) ([]IssueSyncBinding, error)
 	ClaimIssueSyncBinding(ctx context.Context, bindingID int64, provider string, now, staleBefore time.Time) (IssueSyncBinding, bool, error)
+	RenewIssueSyncClaim(ctx context.Context, bindingID int64, startedAt, now time.Time) error
 	RecordIssueSyncSuccess(ctx context.Context, p IssueSyncSuccessParams) (IssueSyncStatus, error)
 	RecordIssueSyncError(ctx context.Context, p IssueSyncErrorParams) (IssueSyncStatus, error)
 	RefreshIssueSyncBinding(ctx context.Context, p IssueSyncBindingUpdateParams) (IssueSyncBinding, error)
@@ -398,11 +462,14 @@ type Storage interface {
 	EnqueuePendingClaim(ctx context.Context, p PendingClaimParams) (PendingClaimRequest, error)
 	ResolvePendingClaim(ctx context.Context, requestUID string, claim IssueClaim) error
 	RejectPendingClaim(ctx context.Context, requestUID, reason string, now time.Time) error
+	ClaimCleanupRequests(ctx context.Context, projectID int64) ([]string, error)
+	FinishClaimCleanup(ctx context.Context, requests []string) error
 	ListPendingClaimRequests(ctx context.Context, projectID int64, limit int) ([]PendingClaimRequest, error)
 	ListPendingClaimRequestsForIssue(ctx context.Context, projectID int64, issueUID string, limit int) ([]PendingClaimRequest, error)
 	CountLiveClaims(ctx context.Context, projectID int64) (int64, error)
 	CountPendingClaims(ctx context.Context, projectID int64) (int64, error)
 	MarkPendingClaimAttempt(ctx context.Context, requestUID, lastError string, now time.Time) error
+	MarkPendingClaimAccepted(ctx context.Context, requestUID, lastError string, now time.Time) error
 	ClaimStatusRefreshError(ctx context.Context, projectID int64, issueUID string) (ClaimStatusRefreshError, error)
 	MarkClaimStatusRefreshError(ctx context.Context, projectID int64, issueUID string, statusCode int, lastError string, now time.Time) error
 	ClearClaimStatusRefreshError(ctx context.Context, projectID int64, issueUID string) error
@@ -435,6 +502,9 @@ type Storage interface {
 	RetryFederationQuarantine(ctx context.Context, p RetryFederationQuarantineParams) (FederationQuarantine, error)
 	UpsertFederationBinding(ctx context.Context, b FederationBinding) (FederationBinding, error)
 	IsFederationRetainedProject(ctx context.Context, uid string) (bool, error)
+	// LocallyMovedIssues lists issues that moved from the project to another
+	// local project outside federation. Syncing the project leaves them there.
+	LocallyMovedIssues(ctx context.Context, projectID int64) ([]LocallyMovedIssue, error)
 	LeaveFederationReplica(ctx context.Context, projectID int64) (LeaveFederationResult, error)
 	AdoptProjectIntoFederation(ctx context.Context, p AdoptProjectIntoFederationParams) (AdoptProjectIntoFederationResult, error)
 	AdvanceFederationPullCursor(ctx context.Context, projectID, nextCursor int64) error
@@ -501,6 +571,16 @@ type Storage interface {
 	// transaction. It changes nothing and returns ErrFederationPushAwaitsPull
 	// while the home has no other history of one of those issues.
 	AcknowledgeFederationPush(ctx context.Context, projectID, nextCursor int64, supersededEventUIDs []string) error
+	// AcknowledgeFederationPushEvents records specific local-origin events as
+	// accepted by the hub and advances the monotonic push cursor only through
+	// consecutive acknowledged events, keeping any earlier unresolved events
+	// pending.
+	AcknowledgeFederationPushEvents(ctx context.Context, projectID int64, eventUIDs []string) error
+	// IsFederationEventAcknowledged reports whether an event in ProjectID is
+	// already accepted on the hub (through the push cursor, an out-of-order
+	// acknowledgement marker, or a pulled remote event), excluding locally
+	// retained events and unpushed former-instance events.
+	IsFederationEventAcknowledged(ctx context.Context, projectID int64, eventUID string) (bool, error)
 	EnableFederationPush(ctx context.Context, projectID int64, cursor int64) (FederationBinding, error)
 	// DisableFederationPushWhenSettled turns push off for a direct spoke
 	// binding in the same transaction that proves no local-origin event above

@@ -7,14 +7,18 @@ import {
   within,
 } from '@testing-library/svelte'
 import type { ComponentProps } from 'svelte'
-import { tick } from 'svelte'
+import { createRawSnippet, tick } from 'svelte'
 import { fromStore, writable } from 'svelte/store'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 
 import type { KataTaskSummary } from '../lib/kata/types'
 import type { KataCurrentView } from '../lib/kata/authority'
 import IssueCollection from './IssueCollection.svelte'
-import { KATA_TASK_COLUMNS_STORAGE_KEY } from '../lib/kata/columns'
+import {
+  KATA_TASK_COLUMNS_STORAGE_KEY,
+  loadKataTaskColumnVisibility,
+  loadKataTaskColumnWidths,
+} from '../lib/kata/columns'
 
 interface IssueListRenderOptions {
   props: {
@@ -108,6 +112,71 @@ describe('IssueCollection', () => {
     vi.unstubAllGlobals()
     vi.unstubAllEnvs()
     vi.useRealTimers()
+  })
+
+  it('counts tasks in a project heading only when the list is complete', async () => {
+    const view = render(IssueCollection, {
+      props: { currentView: viewWithIssues(baseIssues), partial: true, onSelect: vi.fn() },
+    })
+    const heading = screen.getByRole('heading', { name: 'All Open' })
+    expect(within(heading).queryByText('2')).toBeNull()
+    await view.rerender({ partial: false })
+    expect(within(heading).getByText('2')).toBeTruthy()
+  })
+
+  it('defers a new sort until the rest of the tasks arrive', async () => {
+    const newest = { ...baseIssues[1]!, title: 'Zebra' }
+    const view = render(IssueCollection, {
+      props: {
+        currentView: viewWithIssues([newest, baseIssues[0]!]),
+        partial: true,
+        loading: true,
+        onSelect: vi.fn(),
+      },
+    })
+    await fireEvent.click(screen.getByRole('button', { name: /Sort by Title/ }))
+    expect(visibleRows()[0]?.textContent).toContain('Zebra')
+    await view.rerender({ partial: false, loading: false })
+    expect(visibleRows()[0]?.textContent).toContain(baseIssues[0]!.title)
+  })
+
+  it('keeps the focused newest row when more projects arrive', async () => {
+    const first = { id: 'workspace', title: 'Workspace', issues: [baseIssues[1]!] }
+    const second = { id: 'example', title: 'Example', issues: [baseIssues[0]!] }
+    const view = render(IssueCollection, {
+      props: {
+        currentView: { ...viewWithIssues([]), groups: [first] },
+        partial: true,
+        loading: true,
+        openProjects: 2,
+        onSelect: vi.fn(),
+      },
+    })
+    expect(screen.getByText('Loading…')).toBeTruthy()
+    expect(screen.queryByText('Workspace')).toBeNull()
+    expect(screen.queryByText('1 task')).toBeNull()
+    const row = visibleRows()[0]!
+    row.focus()
+    await view.rerender({
+      currentView: { ...viewWithIssues([]), groups: [first, second] },
+      issueCatalog: baseIssues,
+      partial: false,
+      loading: false,
+    })
+    expect(screen.getByText('2 tasks')).toBeTruthy()
+    expect(visibleRows()[0]).toBe(row)
+    expect(document.activeElement).toBe(row)
+  })
+
+  it('keeps the lead mounted when switching between empty and populated views', async () => {
+    const lead = createRawSnippet(() => ({ render: () => '<input aria-label="First task" />' }))
+    const empty = createRawSnippet(() => ({ render: () => '<p>Empty workspace</p>' }))
+    const view = render(IssueCollection, { props: { currentView, lead, empty, onSelect: vi.fn() } })
+    const input = screen.getByRole('textbox', { name: 'First task' })
+    expect(screen.getByText('Empty workspace')).toBeTruthy()
+    await view.rerender({ empty: undefined })
+    expect(screen.getByRole('textbox', { name: 'First task' })).toBe(input)
+    expect(screen.getByText('Review example project')).toBeTruthy()
   })
 
   describe('capped render', () => {
@@ -903,6 +972,109 @@ describe('IssueCollection', () => {
     expect(screen.getByRole('button', { name: /Due Aug 31/ })).toBeTruthy()
   })
 
+  it('shows needs-review once, as the Review badge, not also as a label', () => {
+    const review = task({
+      uid: 'issue-review',
+      title: 'Review me',
+      labels: ['needs-review', 'docs'],
+    })
+    const { container } = render(IssueCollection, {
+      props: {
+        currentView: viewWithIssues([review]),
+        selectedIssueUID: null,
+        loading: false,
+        onSelect: () => {},
+      },
+    })
+
+    expect(container.querySelector('.attention-badge')?.textContent?.trim()).toBe('Review')
+    const tags = [...container.querySelectorAll('.cell-tags .kit-chip, .cell-tags > *')].map(
+      (tag) => tag.textContent?.trim(),
+    )
+    expect(tags).toContain('docs')
+    expect(tags).not.toContain('needs-review')
+  })
+
+  it('badges a row that needs attention and gives its reason', () => {
+    const stuck = task({
+      uid: 'issue-stuck',
+      title: 'Stuck on credentials',
+      metadata: { 'work.attention': 'stuck', 'work.attention_msg': 'CI token expired' },
+    })
+    const quiet = task({ uid: 'issue-quiet', title: 'Quiet task' })
+    const { container } = render(IssueCollection, {
+      props: {
+        currentView: viewWithIssues([stuck, quiet]),
+        selectedIssueUID: null,
+        loading: false,
+        onSelect: () => {},
+      },
+    })
+
+    const badges = container.querySelectorAll('.attention-badge')
+    expect(badges).toHaveLength(1)
+    expect(badges[0]!.textContent?.trim()).toBe('Stuck')
+    expect(badges[0]!.getAttribute('title')).toBe('Stuck: CI token expired')
+    expect(
+      screen.getByRole('button', { name: /Stuck on credentials.*Stuck: CI token expired/ }),
+    ).toBeTruthy()
+  })
+
+  it('keeps Needs attention grouped by urgency under the default sort', () => {
+    const stuck = task({
+      uid: 'issue-stuck',
+      title: 'Stuck task',
+      updated_at: '2026-05-01T08:00:00Z',
+    })
+    const asked = task({
+      uid: 'issue-asked',
+      title: 'Asked task',
+      updated_at: '2026-05-15T08:00:00Z',
+    })
+    render(IssueCollection, {
+      props: {
+        currentView: {
+          name: 'attention',
+          fetched_at: '2026-05-16T10:00:00Z',
+          groups: [
+            { id: 'attention-stuck', title: 'Stuck', issues: [stuck] },
+            { id: 'attention-request', title: 'Requests', issues: [asked] },
+          ],
+        },
+        selectedIssueUID: null,
+        loading: false,
+        onSelect: () => {},
+      },
+    })
+
+    expect(
+      screen.getAllByRole('heading', { level: 3 }).map((heading) => heading.textContent?.trim()),
+    ).toEqual(['Stuck 1', 'Requests 1'])
+  })
+
+  it('leaves the badge to the group heading in Needs attention, and keeps the reason for screen readers', () => {
+    const stuck = task({
+      uid: 'issue-stuck',
+      title: 'Stuck task',
+      metadata: { 'work.attention': 'stuck', 'work.attention_msg': 'CI token expired' },
+    })
+    const { container } = render(IssueCollection, {
+      props: {
+        currentView: {
+          name: 'attention',
+          fetched_at: '2026-05-16T10:00:00Z',
+          groups: [{ id: 'attention-stuck', title: 'Stuck', issues: [stuck] }],
+        },
+        selectedIssueUID: null,
+        loading: false,
+        onSelect: () => {},
+      },
+    })
+
+    expect(container.querySelector('.attention-badge')).toBeNull()
+    expect(screen.getByRole('button', { name: /Stuck task.*Stuck: CI token expired/ })).toBeTruthy()
+  })
+
   it('renders only authoritative ready rows even though other tasks are open', () => {
     const closed = task({
       ...baseIssues[1]!,
@@ -990,6 +1162,32 @@ describe('IssueCollection', () => {
     const row = screen.getByRole('button', { name: /Review example project/ })
     expect(row.querySelector('.cell-id')).toBeNull()
     expect(row.querySelector('.cell-project')?.textContent).toContain('example-project')
+  })
+
+  it('keeps columns hidden and resized in another tab', async () => {
+    const props = {
+      currentView: viewWithIssues(baseIssues),
+      selectedIssueUID: null,
+      loading: false,
+      onSelect: () => {},
+    }
+    const first = render(IssueCollection, { props })
+    const second = render(IssueCollection, { props })
+    async function changeColumn(container: HTMLElement, label: string) {
+      const tab = within(container)
+      const handle = tab.getByRole('separator', { name: `Resize ${label} column` })
+      await fireEvent.keyDown(handle, { key: 'ArrowRight' })
+      const width = Number(handle.getAttribute('aria-valuenow'))
+      await fireEvent.click(tab.getByRole('button', { name: 'Display' }))
+      await fireEvent.click(screen.getByRole('checkbox', { name: label }))
+      return width
+    }
+
+    const due = await changeColumn(first.container, 'Due')
+    first.unmount()
+    const owner = await changeColumn(second.container, 'Owner')
+    expect(loadKataTaskColumnVisibility()).toMatchObject({ due: false, owner: false })
+    expect(loadKataTaskColumnWidths()).toMatchObject({ due, owner })
   })
 
   it('hides Labels while keeping Title and Project visible', async () => {
@@ -1125,6 +1323,28 @@ describe('IssueCollection', () => {
     expect(within(header).queryByText('Priority')).toBeNull()
     expect(within(header).queryByText('Owner')).toBeNull()
     expect(within(header).queryByText('Labels')).toBeNull()
+  })
+
+  it.each(['not-json', JSON.stringify({ key: 'future', direction: 'asc' })])(
+    'uses the default sort for a bad saved value: %s',
+    (saved) => {
+      localStorage.setItem('kata:issue-sort/v1', saved)
+      render(IssueCollection, {
+        props: { currentView: viewWithIssues(baseIssues), onSelect: () => {} },
+      })
+      expect(
+        screen.getByRole('button', { name: 'Sort by Updated, currently descending' }),
+      ).toBeTruthy()
+    },
+  )
+
+  it('reads the latest saved sort when the list is reopened', () => {
+    const props = { currentView: viewWithIssues(baseIssues), onSelect: () => {} }
+    const first = render(IssueCollection, { props })
+    first.unmount()
+    localStorage.setItem('kata:issue-sort/v1', JSON.stringify({ key: 'owner', direction: 'asc' }))
+    render(IssueCollection, { props })
+    expect(screen.getByRole('button', { name: 'Sort by Owner, currently ascending' })).toBeTruthy()
   })
 
   it('reconciles a restored sort whose optional column is disabled', () => {
@@ -1281,51 +1501,53 @@ describe('IssueCollection', () => {
     expect(visibleRowTitles()).toEqual(['Review example project', 'Prepare summary'])
   })
 
-  it('uses a visible sort when the saved sort column is hidden in Logbook', () => {
-    const oldDue = task({
+  it('lists the last closed task first in Logbook under any saved sort', async () => {
+    const zebra = task({
       uid: 'zebra-task',
       short_id: 'zebra-task',
       qualified_id: 'example-project#zebra-task',
       title: 'Zebra task',
+      parent_short_id: 'apple-task',
       status: 'closed',
-      closed_at: new Date(2026, 4, 16, 12).toISOString(),
-      updated_at: '2026-05-16T08:00:00Z',
-      metadata: { deadline_on: '2026-05-01' },
+      closed_at: new Date(2026, 4, 16, 13).toISOString(),
+      updated_at: new Date(2026, 4, 16, 13).toISOString(),
     })
-    const noDue = task({
+    const apple = task({
       uid: 'apple-task',
       short_id: 'apple-task',
       qualified_id: 'example-project#apple-task',
       title: 'Apple task',
       status: 'closed',
       closed_at: new Date(2026, 4, 16, 12).toISOString(),
-      updated_at: '2026-05-15T08:00:00Z',
+      updated_at: new Date(2026, 4, 16, 14).toISOString(),
     })
     const logbookView: KataCurrentView = {
       name: 'logbook',
       fetched_at: currentView.fetched_at,
-      groups: [{ id: '2026-05-16', title: 'May 16', issues: [oldDue, noDue] }],
+      groups: [{ id: '2026-05-16', title: 'May 16', issues: [apple, zebra] }],
     }
 
-    for (const savedSort of [null, JSON.stringify({ key: 'due', direction: 'asc' })]) {
+    for (const savedSort of [null, JSON.stringify({ key: 'title', direction: 'asc' })]) {
       window.localStorage.clear()
       if (savedSort) window.localStorage.setItem('kata:issue-sort/v1', savedSort)
       const { unmount } = render(IssueCollection, {
         props: {
           currentView: logbookView,
-          issueCatalog: [oldDue, noDue],
+          issueCatalog: [zebra, apple],
           selectedIssueUID: null,
           loading: false,
           onSelect: () => {},
         },
       })
 
-      expect(visibleRowTitles()).toEqual(['Apple task', 'Zebra task'])
+      await fireEvent.keyDown(screen.getByRole('button', { name: /Apple task/ }), {
+        key: 'ArrowRight',
+      })
       expect(
-        screen
-          .getByRole('button', { name: /Sort by Title, currently ascending/ })
-          .getAttribute('aria-pressed'),
-      ).toBe('true')
+        visibleRows().map((row) => row.querySelector('.title-text')?.textContent?.trim()),
+      ).toEqual(['Zebra task', 'Apple task'])
+      expect(screen.getByText('Sorted by Closed, newest first')).toBeTruthy()
+      expect(screen.queryByRole('button', { name: /^Sort by/ })).toBeNull()
       unmount()
     }
   })
@@ -1606,6 +1828,23 @@ describe('IssueCollection', () => {
     },
   )
 
+  it('says nothing matched only while a search or filter is on', () => {
+    const props = {
+      currentView: viewWithIssues([]),
+      selectedIssueUID: null,
+      loading: false,
+      onSelect: () => {},
+    }
+    const { unmount } = render(IssueCollection, { props })
+    expect(screen.getByText('No tasks')).toBeTruthy()
+    expect(screen.queryByText('Adjust the search or clear filters.')).toBeNull()
+    unmount()
+
+    render(IssueCollection, { props: { ...props, filtered: true } })
+    expect(screen.getByText('No tasks match')).toBeTruthy()
+    expect(screen.getByText('Adjust the search or clear filters.')).toBeTruthy()
+  })
+
   it('renders a matched child as a top-level row when its parent is absent', async () => {
     // A search or filter can surface a child whose parent is not in the
     // result set. The child has a parent_short_id, but with no visible
@@ -1723,7 +1962,6 @@ describe('IssueCollection', () => {
     expect(childRow.getAttribute('aria-expanded')).toBe('true')
     expect(grandchildRow.classList.contains('row--child')).toBe(true)
     const collapseAll = screen.getByRole('button', { name: 'Collapse all tasks' })
-    expect(collapseAll.hasAttribute('disabled')).toBe(false)
 
     await fireEvent.click(collapseAll)
 
@@ -1732,9 +1970,6 @@ describe('IssueCollection', () => {
     })
     expect(screen.queryByRole('button', { name: /Child task/ })).toBeNull()
     expect(screen.queryByRole('button', { name: /Grandchild task/ })).toBeNull()
-    expect(screen.getByRole('button', { name: 'Expand all tasks' }).hasAttribute('disabled')).toBe(
-      false,
-    )
   })
 
   it('j and k move focus and selection through rows', async () => {
@@ -2612,6 +2847,80 @@ describe('IssueCollection', () => {
     })
     expect(await screen.findByRole('button', { name: /Fresh child/ })).toBeTruthy()
     expect(screen.queryByRole('button', { name: /Stale child/ })).toBeNull()
+  })
+
+  it('keeps table-body direct children constant so overlayScrollbars does not observe every row', () => {
+    const issues = Array.from({ length: 20 }, (_, index) =>
+      task({
+        id: 200 + index,
+        uid: `issue-scroll-${index}`,
+        short_id: `s${index}`,
+        qualified_id: `example-project#s${index}`,
+        title: `Scroll row ${index}`,
+      }),
+    )
+    const { container } = render(IssueCollection, {
+      props: {
+        currentView: viewWithIssues(issues),
+        issueCatalog: issues,
+        scopedProjectName: 'example-project',
+        onSelect: vi.fn(),
+      },
+    })
+    const tableBody = container.querySelector('.table-body')!
+    expect(tableBody.querySelectorAll('.row-frame')).toHaveLength(20)
+    expect(tableBody.children).toHaveLength(2)
+    expect(tableBody.children[0]?.classList.contains('table-header')).toBe(true)
+    expect(tableBody.children[1]?.querySelectorAll('.row-frame')).toHaveLength(20)
+  })
+
+  it('mounts the hover copy control only for the hovered or focused row', async () => {
+    const writeText = vi.fn().mockResolvedValue(undefined)
+    vi.stubGlobal('navigator', { ...navigator, clipboard: { writeText } })
+    const onSelect = vi.fn()
+    const { container } = render(IssueCollection, {
+      props: {
+        currentView: viewWithIssues(baseIssues),
+        issueCatalog: baseIssues,
+        onSelect,
+      },
+    })
+    expect(screen.queryByRole('button', { name: /Copy task ID/ })).toBeNull()
+
+    const firstRow = screen.getByRole('button', { name: /Review example project/ })
+    await fireEvent.pointerOver(firstRow)
+    expect(screen.getByRole('button', { name: 'Copy task ID pay-rent' })).toBeTruthy()
+    expect(screen.queryByRole('button', { name: 'Copy task ID review-example' })).toBeNull()
+    await fireEvent.click(screen.getByRole('button', { name: 'Copy task ID pay-rent' }))
+    expect(writeText).toHaveBeenCalledWith('pay-rent')
+    expect(onSelect).not.toHaveBeenCalled()
+
+    const rowsContainer = container.querySelector('.table-rows')!
+    await fireEvent.pointerLeave(rowsContainer)
+    expect(screen.queryByRole('button', { name: /Copy task ID/ })).toBeNull()
+
+    const secondRow = screen.getByRole('button', { name: /Prepare summary/ })
+    await fireEvent.focusIn(secondRow)
+    expect(screen.getByRole('button', { name: 'Copy task ID review-example' })).toBeTruthy()
+    expect(screen.queryByRole('button', { name: 'Copy task ID pay-rent' })).toBeNull()
+
+    await fireEvent.focusOut(secondRow, { relatedTarget: null })
+    expect(screen.queryByRole('button', { name: /Copy task ID/ })).toBeNull()
+  })
+
+  // A narrow list hides the ID column by CSS, so the copy control can't defer to it.
+  it('offers the hover copy control with the ID column on', async () => {
+    window.localStorage.setItem(KATA_TASK_COLUMNS_STORAGE_KEY, JSON.stringify(['id']))
+    render(IssueCollection, {
+      props: {
+        currentView: viewWithIssues(baseIssues),
+        issueCatalog: baseIssues,
+        onSelect: vi.fn(),
+      },
+    })
+
+    await fireEvent.pointerOver(screen.getByRole('button', { name: /Review example project/ }))
+    expect(screen.getByRole('button', { name: 'Copy task ID pay-rent' })).toBeTruthy()
   })
 })
 

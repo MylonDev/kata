@@ -1,0 +1,77 @@
+package daemon
+
+import (
+	"errors"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"testing"
+
+	"github.com/danielgtaylor/huma/v2"
+	"github.com/danielgtaylor/huma/v2/adapters/humago"
+	"github.com/stretchr/testify/require"
+
+	"go.kenn.io/kata/internal/api"
+	"go.kenn.io/kata/internal/daemon/daemontest"
+	"go.kenn.io/kata/internal/daemon/httpd"
+)
+
+func TestDaemonSettingsAdministration(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		fixture *daemontest.DaemonSettingsFixture
+		kind    httpd.PrincipalKind
+		want    int
+		body    string
+	}{
+		{"unavailable", nil, httpd.PrincipalWebLocal, 404, ""},
+		{"owner", &daemontest.DaemonSettingsFixture{}, httpd.PrincipalWebLocal, 200, ""},
+		{"member", &daemontest.DaemonSettingsFixture{}, httpd.PrincipalDBToken, 403, ""},
+		{"folder", &daemontest.DaemonSettingsFixture{SaveErr: api.NewError(422, "validation", "backup folder must be absolute", "", map[string]any{"field": "backup.dir"})}, httpd.PrincipalWebLocal, 422, `"field":"backup.dir"`},
+		{"apply failure", &daemontest.DaemonSettingsFixture{SaveErr: errors.New("apply failed")}, httpd.PrincipalWebLocal, 500, `"code":"internal"`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			mux := http.NewServeMux()
+			b := httpd.NewEventBroadcaster()
+			sub := b.Subscribe(httpd.SubFilter{})
+			defer sub.Unsub()
+			cfg := httpd.Config{Broadcaster: b}
+			if tc.fixture != nil {
+				cfg.DaemonSettings = tc.fixture
+			}
+			registerDaemonSettingsHandlers(humago.New(mux, huma.DefaultConfig("test", "1")), cfg)
+			req := httptest.NewRequestWithContext(httpd.WithPrincipal(t.Context(), httpd.Principal{Kind: tc.kind}), http.MethodPut, "/api/v1/daemon/settings", strings.NewReader(`{"timezone":"UTC"}`))
+			req.Header.Set("Content-Type", "application/json")
+			rec := httptest.NewRecorder()
+			mux.ServeHTTP(rec, req)
+			require.Equal(t, tc.want, rec.Code, rec.Body.String())
+			if tc.body != "" {
+				require.Contains(t, rec.Body.String(), tc.body)
+			}
+			if tc.want == http.StatusOK {
+				require.Contains(t, rec.Body.String(), `"timezone":"UTC"`, "the response carries the applied settings")
+				select {
+				case msg := <-sub.Ch:
+					require.Equal(t, httpd.StreamKindReset, msg.Kind)
+				default:
+					t.Fatal("timezone save did not refresh the subscriber")
+				}
+			}
+			get := httptest.NewRequestWithContext(httpd.WithPrincipal(t.Context(), httpd.Principal{Kind: tc.kind}), http.MethodGet, "/api/v1/daemon/settings", nil)
+			status := httptest.NewRecorder()
+			mux.ServeHTTP(status, get)
+			getStatus := tc.want
+			if tc.body != "" {
+				getStatus = http.StatusOK
+			}
+			require.Equal(t, getStatus, status.Code, status.Body.String())
+			if tc.fixture != nil {
+				if tc.want == http.StatusOK || tc.body != "" {
+					require.Equal(t, 1, tc.fixture.Saves)
+				} else {
+					require.Zero(t, tc.fixture.Saves)
+				}
+			}
+		})
+	}
+}

@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json/jsontext"
+	"encoding/json/v2"
 	"errors"
 	"fmt"
 	"maps"
@@ -13,6 +14,7 @@ import (
 	"strings"
 
 	"go.kenn.io/kata/internal/db"
+	"go.kenn.io/kata/internal/db/feddb"
 )
 
 type federatedLinkRow struct {
@@ -171,7 +173,7 @@ func reconcileFederatedLinkGroup(
 	if err != nil {
 		return err
 	}
-	issueIDs, err := federationGroupIssueIDs(ctx, tx, m.groupProjectIDs, m.projectID, currentIssueIDs)
+	issueIDs, err := federationGroupIssueIDs(ctx, tx, m.groupProjectIDs, m.projectID, currentIssueIDs, m.issueScope)
 	if err != nil {
 		return err
 	}
@@ -201,6 +203,7 @@ func reconcileFederatedLinkGroup(
 	if err := validateFederatedParentGraph(desired); err != nil {
 		return err
 	}
+	var changedIssues []int64
 	for key, row := range existing {
 		if _, ok := desired[key]; ok {
 			continue
@@ -208,11 +211,12 @@ func reconcileFederatedLinkGroup(
 		if _, err := tx.ExecContext(ctx, `DELETE FROM links WHERE id=$1`, row.id); err != nil {
 			return mapSQLError(err, nil)
 		}
+		changedIssues = append(changedIssues, row.fromID, row.toID)
 	}
 	for key, row := range desired {
 		author := nonEmptyFederationAuthor(row.author)
 		if existingRow, ok := existing[key]; ok {
-			if existingRow.fromID == row.fromID && existingRow.toID == row.toID && existingRow.author == author && (row.createdAt == "" || existingRow.createdAt == row.createdAt) {
+			if existingRow.fromID == row.fromID && existingRow.toID == row.toID && existingRow.author == author && (row.createdAt == "" || db.SameFederatedTimestamp(existingRow.createdAt, row.createdAt)) {
 				continue
 			}
 			_, err := tx.ExecContext(ctx, `UPDATE links SET from_issue_id=$1,to_issue_id=$2,
@@ -221,6 +225,7 @@ from_issue_uid=$3,to_issue_uid=$4,type=$5,author=$6,created_at=COALESCE(NULLIF($
 			if err != nil {
 				return mapSQLError(err, linkConstraintErrors)
 			}
+			changedIssues = append(changedIssues, existingRow.fromID, existingRow.toID, row.fromID, row.toID)
 			continue
 		}
 		_, err := tx.ExecContext(ctx, `INSERT INTO links(
@@ -230,8 +235,9 @@ from_issue_id,to_issue_id,from_issue_uid,to_issue_uid,type,author,created_at
 		if err != nil {
 			return mapSQLError(err, linkConstraintErrors)
 		}
+		changedIssues = append(changedIssues, row.fromID, row.toID)
 	}
-	return nil
+	return m.bumpUnbumpedRevisionsTx(ctx, tx, changedIssues)
 }
 
 func federationGroupFoldProjection(
@@ -240,12 +246,31 @@ func federationGroupFoldProjection(
 	m *federatedMaterialization,
 ) (db.FoldProjection, error) {
 	var events []db.FoldEvent
+	var uncached []int64
 	for _, projectID := range m.groupProjectIDs {
-		projectEvents, err := m.foldLinkEvents(ctx, tx, projectID)
+		if cached, ok := m.events[projectID]; ok {
+			for _, event := range cached {
+				if feddb.FederationEventAffectsLinks(event.Type) {
+					events = append(events, event)
+				}
+			}
+			continue
+		}
+		uncached = append(uncached, projectID)
+	}
+	if len(uncached) > 0 {
+		if m.observeFold != nil {
+			for _, projectID := range uncached {
+				m.observeFold(projectID)
+			}
+		}
+		fetched, err := federationFoldEventsForProjects(
+			ctx, tx, uncached, feddb.FederationLinkAffectingEventTypes(),
+		)
 		if err != nil {
 			return db.FoldProjection{}, err
 		}
-		events = append(events, projectEvents...)
+		events = append(events, fetched...)
 	}
 	events, err := filterRelayCrossProjectLinkEvents(ctx, tx, m.groupProjectIDs, events)
 	if err != nil {
@@ -265,55 +290,84 @@ func newFederatedLinkGroupMaterialization(
 	}
 }
 
-func (m *federatedMaterialization) foldLinkEvents(
+func federationFoldEventsForProjects(
 	ctx context.Context,
 	tx *sql.Tx,
-	projectID int64,
-) ([]db.FoldEvent, error) {
-	if cached, ok := m.events[projectID]; ok {
-		linkEvents := make([]db.FoldEvent, 0, len(cached))
-		for _, event := range cached {
-			if db.FederationEventAffectsLinks(event.Type) {
-				linkEvents = append(linkEvents, event)
-			}
-		}
-		return linkEvents, nil
-	}
-	if m.observeFold != nil {
-		m.observeFold(projectID)
-	}
-	// Only Links is read from the group projection. Preserve the existing
-	// link-affecting event filter for sibling projects instead of expanding a
-	// materialization to every event payload in every linked project.
-	events, err := federationFoldEventsOfTypes(
-		ctx, tx, projectID, db.FederationLinkAffectingEventTypes(),
-	)
-	if err != nil {
-		return nil, err
-	}
-	m.events[projectID] = events
-	return events, nil
-}
-
-func federationFoldEvents(ctx context.Context, tx *sql.Tx, projectID int64) ([]db.FoldEvent, error) {
-	return federationFoldEventsOfTypes(ctx, tx, projectID, nil)
-}
-
-// federationFoldEventsOfTypes lists a project's fold events in event order,
-// limited to eventTypes when it is non-empty. Restricting the types keeps the
-// payload of every irrelevant event out of the query and out of the fold, which
-// matters because the caller may run this across a whole binding group.
-func federationFoldEventsOfTypes(
-	ctx context.Context,
-	tx *sql.Tx,
-	projectID int64,
+	projectIDs []int64,
 	eventTypes []string,
 ) ([]db.FoldEvent, error) {
-	query, args := federationFoldEventsQuery(projectID, eventTypes)
+	if len(projectIDs) == 0 {
+		return nil, nil
+	}
+	query, args := federationFoldEventsForProjectsQuery(projectIDs, eventTypes, true)
 	rows, err := tx.QueryContext(ctx, query, args...)
 	if err != nil {
 		return nil, mapSQLError(err, nil)
 	}
+	return scanFederationFoldEvents(rows)
+}
+
+func federationFoldEvents(ctx context.Context, tx *sql.Tx, projectID int64) ([]db.FoldEvent, error) {
+	return federationFoldEventsScoped(ctx, tx, projectID, nil, nil)
+}
+
+func federationFoldEventsForIssues(
+	ctx context.Context,
+	tx *sql.Tx,
+	projectID int64,
+	issueScope []string,
+) ([]db.FoldEvent, error) {
+	return federationFoldEventsScoped(ctx, tx, projectID, nil, issueScope)
+}
+
+func federationFoldEventsScoped(
+	ctx context.Context,
+	tx *sql.Tx,
+	projectID int64,
+	eventTypes []string,
+	issueScope []string,
+) ([]db.FoldEvent, error) {
+	query, args := federationFoldEventsQueryScoped(projectID, eventTypes, issueScope)
+	rows, err := tx.QueryContext(ctx, query, args...)
+	if err != nil {
+		return nil, mapSQLError(err, nil)
+	}
+	return scanFederationFoldEvents(rows)
+}
+
+func federationCronFoldEvents(ctx context.Context, tx *sql.Tx, projectID int64) ([]db.FoldEvent, error) {
+	rows, err := tx.QueryContext(ctx, `SELECT e.uid,e.origin_instance_uid,p.uid,e.issue_uid,
+e.related_issue_uid,e.type,e.actor,e.payload,e.hlc_physical_ms,e.hlc_counter,e.created_at
+FROM events e JOIN projects p ON p.id=e.project_id
+WHERE e.project_id=$1 AND e.type LIKE 'cron.%' ORDER BY e.id ASC`, projectID)
+	if err != nil {
+		return nil, mapSQLError(err, nil)
+	}
+	return scanFederationFoldEvents(rows)
+}
+
+func federationCronPullFoldEvents(ctx context.Context, tx *sql.Tx, projectID int64, runUIDs []string) ([]db.FoldEvent, error) {
+	runJSON, err := json.Marshal(runUIDs)
+	if err != nil {
+		return nil, fmt.Errorf("marshal cron pull run uids: %w", err)
+	}
+	columns := `e.uid,e.origin_instance_uid,p.uid AS project_uid,e.issue_uid,
+e.related_issue_uid,e.type,e.actor,e.payload,e.hlc_physical_ms,e.hlc_counter,e.created_at`
+	source := ` FROM events e JOIN projects p ON p.id=e.project_id WHERE e.project_id=$1 AND `
+	//nolint:gosec // Only fixed SQL and registered event types are concatenated; values stay bound.
+	query := `SELECT uid,origin_instance_uid,project_uid,issue_uid,related_issue_uid,
+type,actor,payload,hlc_physical_ms,hlc_counter,created_at FROM (
+SELECT e.id,` + columns + source + `e.type LIKE 'cron.%' AND e.type IN (` + feddb.CronDefinitionEventTypesSQL() + `)
+UNION ALL
+SELECT e.id,` + columns + source + db.CronRunHistoryPredicateSQL(true) + `) combined ORDER BY id ASC`
+	rows, err := tx.QueryContext(ctx, query, projectID, string(runJSON))
+	if err != nil {
+		return nil, mapSQLError(err, nil)
+	}
+	return scanFederationFoldEvents(rows)
+}
+
+func scanFederationFoldEvents(rows *sql.Rows) ([]db.FoldEvent, error) {
 	defer func() { _ = rows.Close() }()
 	var output []db.FoldEvent
 	for rows.Next() {
@@ -335,12 +389,20 @@ func federationFoldEventsOfTypes(
 		event.CreatedAt = createdAt
 		output = append(output, event)
 	}
-	return db.FederationMoveBaselineEvents(output), mapSQLError(rows.Err(), nil)
+	return feddb.FederationMoveBaselineEvents(output), mapSQLError(rows.Err(), nil)
 }
 
-// federationFoldEventsQuery builds the fold query. PostgreSQL scans events once
-// and checks both subqueries as hashed subplans, with or without statistics;
-// TestFederationFoldEventsBudget guards that plan.
+// federationFoldEventsQuery builds the full-project fold query. PostgreSQL
+// scans events once and checks both subqueries as hashed subplans, with or
+// without statistics; TestFederationFoldEventsBudget guards that plan.
+func federationFoldEventsQuery(projectID int64, eventTypes []string) (string, []any) {
+	return federationFoldEventsQueryScoped(projectID, eventTypes, nil)
+}
+
+// federationFoldEventsQueryScoped builds either the full-project fold query
+// (when issueScope is empty) or an issue-scoped fold query driven from
+// materialized CTEs and idx_events_issue_uid_id so unrelated projects and
+// untouched issues are not scanned.
 //
 // A recorded snapshot relocation joins the issue's history in both of its
 // projects, as a retained move does. A project's snapshot stays out when, in fold
@@ -348,42 +410,154 @@ func federationFoldEventsOfTypes(
 // accepted relocation brought the issue back in between: only that project's own
 // pull may accept it. An issue with a retained move already joins every project's
 // history through the moved clause, so this gate never applies to it.
-func federationFoldEventsQuery(projectID int64, eventTypes []string) (string, []any) {
-	query := `SELECT e.uid,e.origin_instance_uid,p.uid,e.issue_uid,
-e.related_issue_uid,e.type,e.actor,e.payload,e.hlc_physical_ms,e.hlc_counter,e.created_at
-FROM events e JOIN projects p ON p.id=e.project_id WHERE (e.project_id=$1 OR (e.issue_uid IN (
-   SELECT h.issue_uid FROM events h WHERE h.project_id=$1
-   UNION SELECT uid FROM issues WHERE project_id=$1)
- AND (EXISTS(SELECT 1 FROM events m WHERE m.type='issue.moved' AND m.issue_uid = e.issue_uid)
- OR ((e.issue_uid, e.project_id) IN (SELECT reset.issue_uid, m.project_id FROM events reset
- JOIN events m ON m.uid = reset.payload::jsonb->>'move_event_uid' AND m.type='issue.snapshot'
- WHERE reset.type='sync.reset_required' AND reset.issue_uid IS NOT NULL
- UNION ALL SELECT reset.issue_uid, reset.project_id FROM events reset
- JOIN events m ON m.uid = reset.payload::jsonb->>'move_event_uid' AND m.type='issue.snapshot'
- WHERE reset.type='sync.reset_required' AND reset.issue_uid IS NOT NULL)
- AND NOT (e.type='issue.snapshot' AND EXISTS(SELECT 1 FROM events reset
- JOIN events m ON m.uid = reset.payload::jsonb->>'move_event_uid' AND m.type='issue.snapshot'
- WHERE reset.type='sync.reset_required' AND reset.issue_uid=e.issue_uid AND reset.project_id=e.project_id
- AND (e.hlc_physical_ms, e.hlc_counter, e.origin_instance_uid COLLATE "C", e.uid COLLATE "C")
-   > (m.hlc_physical_ms, m.hlc_counter, m.origin_instance_uid COLLATE "C", m.uid COLLATE "C")
- AND NOT EXISTS(SELECT 1 FROM events back
- JOIN events bm ON bm.uid = back.payload::jsonb->>'move_event_uid' AND bm.type='issue.snapshot'
- WHERE back.type='sync.reset_required' AND back.issue_uid=e.issue_uid AND bm.project_id=e.project_id
- AND (bm.hlc_physical_ms, bm.hlc_counter, bm.origin_instance_uid COLLATE "C", bm.uid COLLATE "C")
-   > (m.hlc_physical_ms, m.hlc_counter, m.origin_instance_uid COLLATE "C", m.uid COLLATE "C")
- AND (bm.hlc_physical_ms, bm.hlc_counter, bm.origin_instance_uid COLLATE "C", bm.uid COLLATE "C")
-   <= (e.hlc_physical_ms, e.hlc_counter, e.origin_instance_uid COLLATE "C", e.uid COLLATE "C"))))))))`
-	args := []any{projectID}
-	if len(eventTypes) > 0 {
-		placeholders := make([]string, 0, len(eventTypes))
-		for i, eventType := range eventTypes {
-			placeholders = append(placeholders, fmt.Sprintf("$%d", i+2))
-			args = append(args, eventType)
+func federationFoldEventsQueryScoped(projectID int64, eventTypes, issueScope []string) (string, []any) {
+	if len(issueScope) > 0 {
+		args := []any{projectID, issueScope}
+		typeClause := ""
+		if len(eventTypes) > 0 {
+			args = append(args, eventTypes)
+			typeClause = fmt.Sprintf(` AND e.type = ANY($%d::text[])`, len(args))
 		}
-		//nolint:gosec // G202: generated $N placeholders only; values are bound separately.
-		query += " AND e.type IN (" + strings.Join(placeholders, ",") + ")"
+		//nolint:gosec // Only fixed SQL and a positional parameter index enter the query; values stay bound.
+		query := `WITH scope AS MATERIALIZED (
+  SELECT DISTINCT uid FROM unnest($2::text[]) AS t(uid) WHERE uid <> ''
+),
+in_history AS MATERIALIZED (
+  SELECT s.uid FROM scope s
+  WHERE EXISTS(SELECT 1 FROM issues i WHERE i.uid = s.uid AND i.project_id = $1)
+     OR EXISTS(SELECT 1 FROM events h WHERE h.issue_uid = s.uid AND h.project_id = $1)
+),
+moved_uids AS MATERIALIZED (
+  SELECT h.uid FROM in_history h
+  WHERE EXISTS(SELECT 1 FROM events m WHERE m.issue_uid = h.uid AND m.type = 'issue.moved')
+),
+reloc_resets AS MATERIALIZED (
+  SELECT reset.issue_uid, reset.project_id AS reset_project_id, m.project_id AS snap_project_id,
+         m.hlc_physical_ms, m.hlc_counter, m.origin_instance_uid, m.uid AS move_uid
+  FROM in_history h
+  JOIN events reset ON reset.issue_uid = h.uid AND reset.type = 'sync.reset_required'
+  JOIN events m ON m.uid = reset.payload::jsonb->>'move_event_uid' AND m.type = 'issue.snapshot'
+  WHERE NOT EXISTS(SELECT 1 FROM moved_uids mu WHERE mu.uid = h.uid)
+)
+SELECT uid, origin_instance_uid, project_uid, issue_uid, related_issue_uid,
+       type, actor, payload, hlc_physical_ms, hlc_counter, created_at
+FROM (
+  SELECT e.id, e.uid, e.origin_instance_uid, p.uid AS project_uid, e.issue_uid,
+         e.related_issue_uid, e.type, e.actor, e.payload, e.hlc_physical_ms, e.hlc_counter, e.created_at
+  FROM events e JOIN projects p ON p.id = e.project_id
+  WHERE e.project_id = $1 AND e.type LIKE 'project.%'` + typeClause + `
+  UNION ALL
+  SELECT e.id, e.uid, e.origin_instance_uid, p.uid AS project_uid, e.issue_uid,
+         e.related_issue_uid, e.type, e.actor, e.payload, e.hlc_physical_ms, e.hlc_counter, e.created_at
+  FROM scope s
+  JOIN events e ON e.issue_uid = s.uid
+  JOIN projects p ON p.id = e.project_id
+  WHERE e.project_id = $1 AND e.type NOT LIKE 'project.%'` + typeClause + `
+  UNION ALL
+  SELECT e.id, e.uid, e.origin_instance_uid, p.uid AS project_uid, e.issue_uid,
+         e.related_issue_uid, e.type, e.actor, e.payload, e.hlc_physical_ms, e.hlc_counter, e.created_at
+  FROM in_history h
+  JOIN events e ON e.issue_uid = h.uid
+  JOIN projects p ON p.id = e.project_id
+  WHERE e.project_id <> $1` + typeClause + `
+    AND (EXISTS(SELECT 1 FROM moved_uids mu WHERE mu.uid = e.issue_uid)
+      OR (EXISTS(SELECT 1 FROM reloc_resets rr WHERE rr.issue_uid = e.issue_uid AND (rr.snap_project_id = e.project_id OR rr.reset_project_id = e.project_id))
+        AND NOT (e.type = 'issue.snapshot' AND EXISTS(SELECT 1 FROM reloc_resets rr
+          WHERE rr.issue_uid = e.issue_uid AND rr.reset_project_id = e.project_id
+            AND (e.hlc_physical_ms, e.hlc_counter, e.origin_instance_uid COLLATE "C", e.uid COLLATE "C")
+              > (rr.hlc_physical_ms, rr.hlc_counter, rr.origin_instance_uid COLLATE "C", rr.move_uid COLLATE "C")
+            AND NOT EXISTS(SELECT 1 FROM reloc_resets back
+              WHERE back.issue_uid = e.issue_uid AND back.snap_project_id = e.project_id
+                AND (back.hlc_physical_ms, back.hlc_counter, back.origin_instance_uid COLLATE "C", back.move_uid COLLATE "C")
+                  > (rr.hlc_physical_ms, rr.hlc_counter, rr.origin_instance_uid COLLATE "C", rr.move_uid COLLATE "C")
+                AND (back.hlc_physical_ms, back.hlc_counter, back.origin_instance_uid COLLATE "C", back.move_uid COLLATE "C")
+                  <= (e.hlc_physical_ms, e.hlc_counter, e.origin_instance_uid COLLATE "C", e.uid COLLATE "C"))))))
+) combined
+ORDER BY id ASC`
+		return query, args
 	}
-	return query + " ORDER BY e.id ASC", args
+	return federationFoldEventsForProjectsQuery([]int64{projectID}, eventTypes, false)
+}
+
+// Keep document clocks and ownership for move baselines and author rewrites.
+const linkHistoryPayload = `CASE
+   WHEN e.type NOT IN ('issue.created','issue.snapshot') THEN e.payload
+   WHEN COALESCE(e.payload::jsonb->'links','null'::jsonb) IN ('null'::jsonb,'[]'::jsonb) THEN '{}'
+   ELSE jsonb_build_object('links', e.payload::jsonb->'links')::text
+ END`
+
+func federationFoldEventsForProjectsQuery(projectIDs []int64, eventTypes []string, linksOnly bool) (string, []any) {
+	args := []any{projectIDs}
+	typeClause := ""
+	payload, order := "e.payload", " ORDER BY id ASC"
+	if linksOnly {
+		payload, order = linkHistoryPayload, "" // FoldEvents sorts by logical clock.
+	}
+	if len(eventTypes) > 0 {
+		args = append(args, eventTypes)
+		typeClause = fmt.Sprintf(` AND e.type = ANY($%d::text[])`, len(args))
+	}
+	//nolint:gosec // Only fixed SQL and a positional parameter index enter the query; values stay bound.
+	query := `WITH target_projects AS MATERIALIZED (
+  SELECT DISTINCT id FROM unnest($1::bigint[]) AS t(id)
+),
+moved_candidates AS MATERIALIZED (
+  SELECT DISTINCT m.issue_uid AS uid
+  FROM events m
+  WHERE m.type = 'issue.moved' AND m.issue_uid IS NOT NULL
+),
+moved_uids AS MATERIALIZED (
+  SELECT c.uid
+  FROM moved_candidates c
+  WHERE EXISTS(SELECT 1 FROM issues i WHERE i.uid = c.uid AND i.project_id IN (SELECT id FROM target_projects))
+     OR EXISTS(SELECT 1 FROM events h WHERE h.issue_uid = c.uid AND h.project_id IN (SELECT id FROM target_projects))
+),
+reloc_resets AS MATERIALIZED (
+  SELECT reset.issue_uid, reset.project_id AS reset_project_id, m.project_id AS snap_project_id,
+         m.hlc_physical_ms, m.hlc_counter, m.origin_instance_uid, m.uid AS move_uid
+  FROM events reset
+  JOIN events m ON m.uid = reset.payload::jsonb->>'move_event_uid' AND m.type = 'issue.snapshot'
+  WHERE reset.type = 'sync.reset_required'
+    AND reset.issue_uid IS NOT NULL
+    AND NOT EXISTS(SELECT 1 FROM moved_uids mu WHERE mu.uid = reset.issue_uid)
+    AND (EXISTS(SELECT 1 FROM issues i WHERE i.uid = reset.issue_uid AND i.project_id IN (SELECT id FROM target_projects))
+      OR EXISTS(SELECT 1 FROM events h WHERE h.issue_uid = reset.issue_uid AND h.project_id IN (SELECT id FROM target_projects)))
+),
+ext_uids AS MATERIALIZED (
+  SELECT uid FROM moved_uids
+  UNION
+  SELECT issue_uid FROM reloc_resets
+)
+SELECT uid, origin_instance_uid, project_uid, issue_uid, related_issue_uid,
+       type, actor, payload, hlc_physical_ms, hlc_counter, created_at
+FROM (
+  SELECT e.id, e.uid, e.origin_instance_uid, p.uid AS project_uid, e.issue_uid,
+         e.related_issue_uid, e.type, e.actor, ` + payload + ` AS payload, e.hlc_physical_ms, e.hlc_counter, e.created_at
+  FROM target_projects tp
+  JOIN events e ON e.project_id = tp.id
+  JOIN projects p ON p.id = e.project_id
+  WHERE 1=1` + typeClause + `
+  UNION ALL
+  SELECT e.id, e.uid, e.origin_instance_uid, p.uid AS project_uid, e.issue_uid,
+         e.related_issue_uid, e.type, e.actor, ` + payload + ` AS payload, e.hlc_physical_ms, e.hlc_counter, e.created_at
+  FROM ext_uids u
+  JOIN events e ON e.issue_uid = u.uid
+  JOIN projects p ON p.id = e.project_id
+  WHERE e.project_id NOT IN (SELECT id FROM target_projects)` + typeClause + `
+    AND (EXISTS(SELECT 1 FROM moved_uids mu WHERE mu.uid = e.issue_uid)
+      OR (EXISTS(SELECT 1 FROM reloc_resets rr WHERE rr.issue_uid = e.issue_uid AND (rr.snap_project_id = e.project_id OR rr.reset_project_id = e.project_id))
+        AND NOT (e.type = 'issue.snapshot' AND EXISTS(SELECT 1 FROM reloc_resets rr
+          WHERE rr.issue_uid = e.issue_uid AND rr.reset_project_id = e.project_id
+            AND (e.hlc_physical_ms, e.hlc_counter, e.origin_instance_uid COLLATE "C", e.uid COLLATE "C")
+              > (rr.hlc_physical_ms, rr.hlc_counter, rr.origin_instance_uid COLLATE "C", rr.move_uid COLLATE "C")
+            AND NOT EXISTS(SELECT 1 FROM reloc_resets back
+              WHERE back.issue_uid = e.issue_uid AND back.snap_project_id = e.project_id
+                AND (back.hlc_physical_ms, back.hlc_counter, back.origin_instance_uid COLLATE "C", back.move_uid COLLATE "C")
+                  > (rr.hlc_physical_ms, rr.hlc_counter, rr.origin_instance_uid COLLATE "C", rr.move_uid COLLATE "C")
+                AND (back.hlc_physical_ms, back.hlc_counter, back.origin_instance_uid COLLATE "C", back.move_uid COLLATE "C")
+                  <= (e.hlc_physical_ms, e.hlc_counter, e.origin_instance_uid COLLATE "C", e.uid COLLATE "C"))))))
+) combined` + order
+	return query, args
 }
 
 func federationGroupIssueIDs(
@@ -392,6 +566,7 @@ func federationGroupIssueIDs(
 	projectIDs []int64,
 	currentProjectID int64,
 	currentIssueIDs map[string]int64,
+	currentIssueScope []string,
 ) (map[string]int64, error) {
 	if len(projectIDs) == 0 {
 		return map[string]int64{}, nil
@@ -400,8 +575,15 @@ func federationGroupIssueIDs(
 	//nolint:gosec // IN values use generated placeholders with separately bound integer IDs.
 	query := `SELECT uid,id FROM issues WHERE project_id IN (` + placeholders + `)`
 	if currentProjectID > 0 {
-		query += fmt.Sprintf(` AND project_id<>$%d`, len(args)+1)
-		args = append(args, currentProjectID)
+		if len(currentIssueScope) == 0 {
+			query += fmt.Sprintf(` AND project_id<>$%d`, len(args)+1)
+			args = append(args, currentProjectID)
+		} else {
+			// A scoped fold only replaces endpoint resolution inside its scope.
+			// Untouched issues in this same project still resolve from persisted rows.
+			query += fmt.Sprintf(` AND NOT (project_id=$%d AND uid = ANY($%d::text[]))`, len(args)+1, len(args)+2)
+			args = append(args, currentProjectID, currentIssueScope)
+		}
 	}
 	rows, err := tx.QueryContext(ctx, query, args...)
 	if err != nil {
@@ -468,11 +650,30 @@ func removeFederatedBoundaryLinksBetweenProjectAndGroup(
 	placeholders, groupArgs := postgresIDPlaceholders(groupProjectIDs, 2)
 	args := append([]any{projectID}, groupArgs...)
 	//nolint:gosec // IN values use generated placeholders with separately bound integer IDs.
-	_, err := tx.ExecContext(ctx, `DELETE FROM links WHERE id IN (
+	rows, err := tx.QueryContext(ctx, `DELETE FROM links WHERE id IN (
 SELECT l.id FROM links l JOIN issues f ON f.id=l.from_issue_id JOIN issues t ON t.id=l.to_issue_id
 WHERE (f.project_id=$1 AND t.project_id IN (`+placeholders+`))
-   OR (t.project_id=$1 AND f.project_id IN (`+placeholders+`)))`, args...)
-	return mapSQLError(err, nil)
+   OR (t.project_id=$1 AND f.project_id IN (`+placeholders+`)))
+RETURNING from_issue_id, to_issue_id`, args...)
+	if err != nil {
+		return mapSQLError(err, nil)
+	}
+	var changedIssues []int64
+	for rows.Next() {
+		var fromID, toID int64
+		if err := rows.Scan(&fromID, &toID); err != nil {
+			_ = rows.Close()
+			return mapSQLError(err, nil)
+		}
+		changedIssues = append(changedIssues, fromID, toID)
+	}
+	if err := rows.Close(); err != nil {
+		return mapSQLError(err, nil)
+	}
+	if err := rows.Err(); err != nil {
+		return mapSQLError(err, nil)
+	}
+	return bumpIssueRevisionsTx(ctx, tx, changedIssues)
 }
 
 func removeIncompatibleFederatedBoundaryLinks(
@@ -485,7 +686,7 @@ func removeIncompatibleFederatedBoundaryLinks(
 	for _, id := range compatibleProjectIDs {
 		compatible[id] = struct{}{}
 	}
-	rows, err := tx.QueryContext(ctx, `SELECT l.id,
+	rows, err := tx.QueryContext(ctx, `SELECT l.id, l.from_issue_id, l.to_issue_id,
 CASE WHEN f.project_id=$1 THEN t.project_id ELSE f.project_id END AS peer_project_id
 FROM links l JOIN issues f ON f.id=l.from_issue_id JOIN issues t ON t.id=l.to_issue_id
 JOIN federation_bindings peer_binding ON peer_binding.project_id=CASE
@@ -495,14 +696,16 @@ WHERE f.project_id<>t.project_id AND (f.project_id=$1 OR t.project_id=$1)`, proj
 		return mapSQLError(err, nil)
 	}
 	var stale []int64
+	var changedIssues []int64
 	for rows.Next() {
-		var linkID, peerProjectID int64
-		if err := rows.Scan(&linkID, &peerProjectID); err != nil {
+		var linkID, fromID, toID, peerProjectID int64
+		if err := rows.Scan(&linkID, &fromID, &toID, &peerProjectID); err != nil {
 			_ = rows.Close()
 			return mapSQLError(err, nil)
 		}
 		if _, ok := compatible[peerProjectID]; !ok {
 			stale = append(stale, linkID)
+			changedIssues = append(changedIssues, fromID, toID)
 		}
 	}
 	if err := rows.Close(); err != nil {
@@ -516,7 +719,7 @@ WHERE f.project_id<>t.project_id AND (f.project_id=$1 OR t.project_id=$1)`, proj
 			return mapSQLError(err, nil)
 		}
 	}
-	return nil
+	return bumpIssueRevisionsTx(ctx, tx, changedIssues)
 }
 
 func validateFederatedParentGraph(desired map[db.FoldLinkKey]federatedLinkRow) error {

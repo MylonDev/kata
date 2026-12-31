@@ -13,7 +13,10 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"go.kenn.io/kata/internal/daemon"
+	"go.kenn.io/kata/internal/daemon/httpd"
+	"go.kenn.io/kata/internal/db"
 	"go.kenn.io/kata/internal/db/sqlitestore"
+	"go.kenn.io/kata/internal/transcript"
 	kataclient "go.kenn.io/kata/pkg/client"
 )
 
@@ -88,22 +91,22 @@ func TestWorkflowToolsArePublished(t *testing.T) {
 		names[tool.Name] = true
 	}
 	for _, name := range []string{
-		"kata.audit_closes", "kata.delete", "kata.edit_comment", "kata.graph",
-		"kata.move", "kata.next", "kata.purge", "kata.restore", "kata.wait",
+		"kata_audit_closes", "kata_delete", "kata_edit_comment", "kata_graph",
+		"kata_move", "kata_next", "kata_purge", "kata_restore", "kata_wait",
 	} {
 		require.True(t, names[name], name)
 	}
 }
 
 func TestWorkflowToolsRoundTripAgainstDaemon(t *testing.T) {
-	store, err := sqlitestore.Open(t.Context(), filepath.Join(t.TempDir(), "kata.db"))
+	store, err := sqlitestore.Open(t.Context(), filepath.Join(t.TempDir(), "kata_db"))
 	require.NoError(t, err)
 	t.Cleanup(func() { require.NoError(t, store.Close()) })
 	spoke, err := store.CreateProject(t.Context(), "spoke-project")
 	require.NoError(t, err)
 	hub, err := store.CreateProject(t.Context(), "hub-project")
 	require.NoError(t, err)
-	daemonServer := daemon.NewServer(daemon.ServerConfig{DB: store, StartedAt: time.Now().UTC()})
+	daemonServer := daemon.NewServer(httpd.Config{DB: store, StartedAt: time.Now().UTC()})
 	t.Cleanup(func() { require.NoError(t, daemonServer.Close()) })
 	httpServer := httptest.NewServer(daemonServer.Handler())
 	t.Cleanup(httpServer.Close)
@@ -116,46 +119,46 @@ func TestWorkflowToolsRoundTripAgainstDaemon(t *testing.T) {
 	require.NoError(t, err)
 	session := connectTestServerWithOptions(t, Options{Client: client, Scope: scope, Actor: "example-agent", Version: "test-version"})
 
-	created := callWorkflowTool(t, session, "kata.create", map[string]any{
+	created := callWorkflowTool(t, session, "kata_create", map[string]any{
 		"project": "spoke-project", "title": "Workflow issue", "priority": 1, "idempotency_key": "workflow-issue",
 	})
 	qualified := created["issue"].(map[string]any)["qualified_ref"].(string)
-	next := callWorkflowTool(t, session, "kata.next", map[string]any{"project": "spoke-project"})
+	next := callWorkflowTool(t, session, "kata_next", map[string]any{"project": "spoke-project"})
 	require.Equal(t, qualified, next["issue"].(map[string]any)["qualified_ref"])
 
-	commented := callWorkflowTool(t, session, "kata.comment", map[string]any{
+	commented := callWorkflowTool(t, session, "kata_comment", map[string]any{
 		"ref": qualified, "body": "Initial note", "idempotency_key": "workflow-note",
 	})
 	commentUID := commented["comment"].(map[string]any)["uid"].(string)
-	edited := callWorkflowTool(t, session, "kata.edit_comment", map[string]any{
+	edited := callWorkflowTool(t, session, "kata_edit_comment", map[string]any{
 		"ref": qualified, "comment_ref": commentUID, "body": "Updated note",
 	})
 	require.Equal(t, "Updated note", edited["comment"].(map[string]any)["body"])
-	graph := callWorkflowTool(t, session, "kata.graph", map[string]any{"ref": qualified, "depth": "1"})
+	graph := callWorkflowTool(t, session, "kata_graph", map[string]any{"ref": qualified, "depth": "1"})
 	require.NotEmpty(t, graph["nodes"])
 
-	moved := callWorkflowTool(t, session, "kata.move", map[string]any{"ref": qualified, "to_project": "hub-project"})
+	moved := callWorkflowTool(t, session, "kata_move", map[string]any{"ref": qualified, "to_project": "hub-project"})
 	movedRef := moved["issue"].(map[string]any)["qualified_ref"].(string)
 	require.Contains(t, movedRef, "hub-project#")
-	callWorkflowTool(t, session, "kata.delete", map[string]any{"ref": movedRef, "confirm": "DELETE " + movedRef})
-	callWorkflowTool(t, session, "kata.restore", map[string]any{"ref": movedRef})
-	callWorkflowTool(t, session, "kata.delete", map[string]any{"ref": movedRef, "confirm": "DELETE " + movedRef})
-	redeleted := callWorkflowTool(t, session, "kata.delete", map[string]any{"ref": movedRef, "confirm": "DELETE " + movedRef})
+	callWorkflowTool(t, session, "kata_delete", map[string]any{"ref": movedRef, "confirm": "DELETE " + movedRef})
+	callWorkflowTool(t, session, "kata_restore", map[string]any{"ref": movedRef})
+	callWorkflowTool(t, session, "kata_delete", map[string]any{"ref": movedRef, "confirm": "DELETE " + movedRef})
+	redeleted := callWorkflowTool(t, session, "kata_delete", map[string]any{"ref": movedRef, "confirm": "DELETE " + movedRef})
 	require.Equal(t, false, redeleted["changed"], "retrying a committed delete must reach the daemon's idempotent no-op")
-	purged := callWorkflowTool(t, session, "kata.purge", map[string]any{"ref": movedRef, "confirm": "PURGE " + movedRef})
+	purged := callWorkflowTool(t, session, "kata_purge", map[string]any{"ref": movedRef, "confirm": "PURGE " + movedRef})
 	require.Equal(t, true, purged["purged"])
 
-	completed := callWorkflowTool(t, session, "kata.create", map[string]any{
+	completed := callWorkflowTool(t, session, "kata_create", map[string]any{
 		"project": "spoke-project", "title": "Completed workflow", "idempotency_key": "completed-workflow",
 	})
 	completedRef := completed["issue"].(map[string]any)["qualified_ref"].(string)
-	callWorkflowTool(t, session, "kata.close", map[string]any{
+	callWorkflowTool(t, session, "kata_close", map[string]any{
 		"ref": completedRef, "reason": "done", "message": "Completed the workflow behavior with daemon evidence.",
 		"evidence": []any{map[string]any{"type": "test", "command": "go test ./internal/mcp"}},
 	})
-	waited := callWorkflowTool(t, session, "kata.wait", map[string]any{"refs": []any{completedRef}, "status": "closed", "timeout_seconds": 1})
+	waited := callWorkflowTool(t, session, "kata_wait", map[string]any{"refs": []any{completedRef}, "status": "closed", "timeout_seconds": 1})
 	require.Equal(t, "matched", waited["reason"])
-	audit := callWorkflowTool(t, session, "kata.audit_closes", map[string]any{"project": "spoke-project"})
+	audit := callWorkflowTool(t, session, "kata_audit_closes", map[string]any{"project": "spoke-project"})
 	require.NotEmpty(t, audit["rows"])
 }
 
@@ -167,4 +170,61 @@ func callWorkflowTool(t *testing.T, session *sdkmcp.ClientSession, name string, 
 	structured, ok := result.StructuredContent.(map[string]any)
 	require.True(t, ok, "%T", result.StructuredContent)
 	return structured
+}
+
+func TestAuditClosesTranscriptFilters(t *testing.T) {
+	f := newCronFixture(t)
+	session := transcript.Transcript{Agent: "pi", SessionID: "session-A", URL: "https://agentsview.example/sessions/pi/session-A"}
+	var refs []string
+	for _, title := range []string{"First", "Second"} {
+		issue, _, err := f.store.CreateIssue(t.Context(), db.CreateIssueParams{ProjectID: f.project.ID, Title: title, Author: "operator"})
+		require.NoError(t, err)
+		_, _, _, err = f.store.CloseIssueGuarded(t.Context(), db.CloseIssueParams{
+			IssueID: issue.ID, Actor: "operator", Reason: "done", Transcript: &session,
+		})
+		require.NoError(t, err)
+		_, _, _, err = f.store.SoftDeleteIssue(t.Context(), issue.ID, "operator", "")
+		require.NoError(t, err)
+		refs = append(refs, issue.ShortID)
+	}
+	args := map[string]any{"issue": f.project.Name + "#" + refs[1], "session": session.SessionID, "limit": 1}
+	page := callWorkflowTool(t, f.session, "kata_audit_closes", args)
+	rows := page["rows"].([]any)
+	require.Len(t, rows, 1)
+	row := rows[0].(map[string]any)
+	require.Equal(t, refs[1], row["issue"])
+	require.Equal(t, map[string]any{"agent": session.Agent, "session_id": session.SessionID, "url": session.URL}, row["transcript"])
+	require.NotContains(t, page, "next_cursor")
+	args["session"] = "session-B"
+	require.Empty(t, callWorkflowTool(t, f.session, "kata_audit_closes", args)["rows"])
+}
+
+func TestAuditClosesRejectsBlankSelectors(t *testing.T) {
+	f := newCronFixture(t)
+	for _, key := range []string{"issue", "session"} {
+		result, err := f.session.CallTool(t.Context(), &sdkmcp.CallToolParams{
+			Name: "kata_audit_closes", Arguments: map[string]any{"project": f.project.Name, key: "  "},
+		})
+		require.NoError(t, err)
+		require.True(t, result.IsError)
+		require.Contains(t, result.Content[0].(*sdkmcp.TextContent).Text, key+" must not be blank")
+	}
+}
+
+func TestAuditClosesFiltersRequireDaemonAPI(t *testing.T) {
+	for _, version := range []string{"0.155.0", "0.156.0"} {
+		t.Run(version, func(t *testing.T) {
+			client := reviewClient(t, func(w http.ResponseWriter, r *http.Request) {
+				assert.Equal(t, "/api/v1/health", r.URL.Path)
+				writeJSON(w, map[string]any{"ok": true, "api_schema_version": version})
+			})
+			session := connectTestServerWithOptions(t, Options{Client: client, ProjectID: 1, ProjectName: "spoke-project", Actor: "tester", Version: "test"})
+			for _, key := range []string{"issue", "session"} {
+				result, err := session.CallTool(t.Context(), &sdkmcp.CallToolParams{Name: "kata_audit_closes", Arguments: map[string]any{key: "abc4"}})
+				require.NoError(t, err)
+				require.True(t, result.IsError)
+				require.Contains(t, result.Content[0].(*sdkmcp.TextContent).Text, "requires daemon API 0.158.0 or newer")
+			}
+		})
+	}
 }

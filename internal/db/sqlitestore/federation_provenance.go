@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"go.kenn.io/kata/internal/db"
+	"go.kenn.io/kata/internal/db/feddb"
 )
 
 func scanRootPin(row rowScanner) (db.RootKeyPin, error) {
@@ -83,6 +84,14 @@ func (d *Store) RootAuthority(ctx context.Context, projectUID string) (db.RootKe
 	return scanRootPin(d.QueryRowContext(ctx, `SELECT project_uid,authority_uid,key_id,public_key,active FROM federation_root_keys WHERE project_uid=? AND active=1`, projectUID))
 }
 
+// RootAuthorityKey reads a retained public root key for a project.
+func (d *Store) RootAuthorityKey(ctx context.Context, projectUID, keyID string) (db.RootKeyPin, error) {
+	if !db.ProjectAttributionVisible(ctx, projectUID) {
+		return db.RootKeyPin{}, db.ErrNotFound
+	}
+	return scanRootPin(d.QueryRowContext(ctx, `SELECT project_uid,authority_uid,key_id,public_key,active FROM federation_root_keys WHERE project_uid=? AND key_id=?`, projectUID, keyID))
+}
+
 func readReceipt(row rowScanner) (db.AttributionReceipt, error) {
 	var raw string
 	if err := row.Scan(&raw); err != nil {
@@ -147,7 +156,7 @@ func rootSigningKeyErrorTx(ctx context.Context, tx *sql.Tx, projectID int64) err
 	if err := tx.QueryRowContext(ctx, `SELECT name FROM projects WHERE id=?`, projectID).Scan(&name); err != nil {
 		return fmt.Errorf("read project for root signing key error: %w", err)
 	}
-	return &db.RootSigningKeyError{Project: name}
+	return &db.RootSigningKeyError{ProjectID: projectID, Project: name}
 }
 
 func issueRootReceiptTx(ctx context.Context, tx *sql.Tx, projectID int64, event db.RemoteEvent, signer db.RootAttributionSigner, actor, ingress string, notifyUI bool) (db.AttributionReceipt, error) {
@@ -203,6 +212,9 @@ func issueRootReceiptTx(ctx context.Context, tx *sql.Tx, projectID int64, event 
 }
 
 func persistReceiptTx(ctx context.Context, tx db.Transaction, receipt db.AttributionReceipt, refs []db.EntityProvenance, notifyUI bool) error {
+	if _, err := tx.ExecContext(ctx, `DELETE FROM meta WHERE key=?`, db.DisplacedRelayReceiptKey(receipt.ProjectUID, receipt.EventUID)); err != nil {
+		return err
+	}
 	previous, err := readReceipt(tx.QueryRowContext(ctx, `SELECT receipt FROM federation_event_provenance WHERE project_uid=? AND event_uid=?`, receipt.ProjectUID, receipt.EventUID))
 	if err == nil {
 		oldJSON, _ := json.Marshal(previous)
@@ -504,7 +516,7 @@ func (d *Store) recordNativeRootAttributionTx(ctx context.Context, tx *sql.Tx, e
 	if err != nil {
 		return err
 	}
-	if db.RootAttributionOwner(ctx) {
+	if feddb.RootAttributionOwner(ctx) {
 		actor = event.Actor // Existing actor convention on an admitted owner boundary.
 	} else if err := d.ProjectAccessTransactionFence(actor, []string{event.ProjectUID})(ctx, tx); err != nil {
 		return err

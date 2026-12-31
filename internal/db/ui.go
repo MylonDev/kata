@@ -1,11 +1,20 @@
 package db
 
 import (
+	"cmp"
 	"context"
-	"encoding/json/v2"
-
-	"go.kenn.io/kata/internal/metadata"
+	"slices"
+	"time"
 )
+
+// UIEventCursorSQL reads the latest visible event or retained reset cursor.
+const UIEventCursorSQL = `SELECT MAX(cursor) FROM (
+ SELECT COALESCE(MAX(id),0) AS cursor FROM events
+ UNION ALL SELECT COALESCE(MAX(purge_reset_after_event_id),0) FROM purge_log
+ UNION ALL SELECT COALESCE(MAX(purge_reset_after_event_id),0) FROM project_purge_log
+ UNION ALL SELECT COALESCE(MAX(CAST(value AS BIGINT)),0) FROM meta WHERE substr(key,1,length('attribution_ui_reset.'))='attribution_ui_reset.'
+ UNION ALL SELECT COALESCE(MAX(CAST(value AS BIGINT)),0) FROM meta WHERE substr(key,1,length('project_stream_reset.'))='project_stream_reset.'
+) AS cursors`
 
 // UIStore is the narrow coherent-read contract used by the browser API.
 type UIStore interface {
@@ -27,17 +36,28 @@ type UISnapshotQuery struct {
 	Labels           []string
 	Relationships    []string
 	Text             string
+	TextMatchIDs     []int64 // match Text by meaning; other filters still apply
 	SelectedIssueUID string
 	IncludeGraph     bool
 	IncludeHistory   bool
-	LocalDate        string
-	TimeZone         string
+	// IncludeDescendants adds every readable descendant of the returned
+	// collection issues, whatever the collection's filters, with each
+	// descendant's parent link. Issues already in the collection are left out.
+	IncludeDescendants bool
+	LocalDate          string
+	TimeZone           string
 	// ReadyAt is the daemon-selected time used by the synthetic ready status.
 	// It is part of the snapshot cache identity so timed readiness can change
 	// without a database event.
 	ReadyAt         string
 	DefaultTimezone string
 	Limit           int
+	// ClosedLimit, when positive, returns every matching open issue but only
+	// the ClosedLimit most recently closed matching issues, and reports the
+	// number of matching closed issues in UISnapshotData.ClosedTotal. Views
+	// that filter rows after the query (today, upcoming, deadlines, delegated)
+	// do not support it.
+	ClosedLimit int
 	// AllowedIssueIDs is nil for unrestricted callers. A non-nil slice is
 	// applied before ordering and limiting every issue collection.
 	AllowedIssueIDs []int64
@@ -61,6 +81,8 @@ type UIIssue struct {
 	Labels          []string `json:"labels"`
 	ScheduledOnDate string   `json:"scheduled_on_date,omitempty"`
 	DeadlineOnDate  string   `json:"deadline_on_date,omitempty"`
+	// CommentCount is filled for snapshot collection issues only.
+	CommentCount int64 `json:"comment_count,omitempty"`
 }
 
 // MatchUICalendarView evaluates date-sensitive browser collection predicates
@@ -93,28 +115,15 @@ func MatchUICalendarView(
 }
 
 // ProjectUIPlanningDates gives a selected issue the same dates as collection rows.
-func ProjectUIPlanningDates(issue *UIIssue, query UISnapshotQuery) error {
-	dates := resolvePlanningCalendarDates(string(issue.Metadata), &query.TimeZone, query.DefaultTimezone, query.DefaultTimezone)
+func ProjectUIPlanningDates(issue *UIIssue, query UISnapshotQuery, scheduledDefaultTimezone string) error {
+	dates := resolvePlanningCalendarDates(string(issue.Metadata), &query.TimeZone, scheduledDefaultTimezone, query.DefaultTimezone)
 	// A legacy schedule may be unreadable; it must not hide the selected issue.
 	if dates.deadlineErr != nil {
 		return dates.deadlineErr
 	}
-	issue.ScheduledOnDate = selectedZonedScheduleDate(issue.Metadata, dates.scheduledOn)
+	issue.ScheduledOnDate = dates.scheduledOn
 	issue.DeadlineOnDate = dates.deadlineOn
 	return nil
-}
-
-func selectedZonedScheduleDate(raw JSONBlob, date string) string {
-	var value struct {
-		ScheduledOn string `json:"scheduled_on"`
-	}
-	if json.Unmarshal([]byte(raw), &value) != nil {
-		return ""
-	}
-	if _, zone := metadata.SplitScheduleZone(value.ScheduledOn); zone != "" {
-		return date
-	}
-	return ""
 }
 
 // UILink enriches a stored link with stable display references for each end.
@@ -124,6 +133,10 @@ type UILink struct {
 	FromStatus      string `json:"from_status" doc:"Current status of the from_issue_uid issue."`
 	ToQualifiedID   string `json:"to_qualified_id"`
 	ToStatus        string `json:"to_status" doc:"Current status of the to_issue_uid issue."`
+	// Only the selected issue's links carry titles, so a large collection's
+	// links stay small.
+	FromTitle string `json:"from_title,omitempty" doc:"Current title of the from_issue_uid issue. Present only in selected.links."`
+	ToTitle   string `json:"to_title,omitempty" doc:"Current title of the to_issue_uid issue. Present only in selected.links."`
 }
 
 // UIGraphEdge carries a canonical directed edge when one endpoint is not
@@ -145,10 +158,12 @@ type UIGraphUnresolvedRef struct {
 
 // UISnapshotData is captured wholly inside one backend read transaction.
 type UISnapshotData struct {
-	CommentGraph        CommentGraphData       `json:"-"`
-	Cursor              int64                  `json:"cursor"`
-	Projects            []UIProject            `json:"projects"`
-	Issues              []UIIssue              `json:"issues"`
+	CommentGraph CommentGraphData `json:"-"`
+	Cursor       int64            `json:"cursor"`
+	Projects     []UIProject      `json:"projects"`
+	Issues       []UIIssue        `json:"issues"`
+	// ClosedTotal counts matching closed issues when ClosedLimit is set.
+	ClosedTotal         *int                   `json:"closed_total,omitempty"`
 	CollectionLinks     []UILink               `json:"collection_links"`
 	SelectedIssue       *UIIssue               `json:"selected_issue,omitempty"`
 	SelectedState       string                 `json:"selected_state,omitempty"`
@@ -161,6 +176,8 @@ type UISnapshotData struct {
 	GraphLinks          []UILink               `json:"graph_links"`
 	GraphEdges          []UIGraphEdge          `json:"graph_edges"`
 	GraphUnresolvedRefs []UIGraphUnresolvedRef `json:"graph_unresolved_refs"`
+	DescendantIssues    []UIIssue              `json:"descendant_issues,omitempty"`
+	DescendantLinks     []UILink               `json:"descendant_links,omitempty"`
 	// AuthorityReused reports that catalog and collection rows were omitted
 	// because ReuseAuthorityCursor matched inside the consistent read.
 	AuthorityReused bool `json:"-"`
@@ -169,6 +186,7 @@ type UISnapshotData struct {
 // UIReferencesQuery bounds and filters browser reference choices.
 type UIReferencesQuery struct {
 	Query      string
+	Status     string
 	ProjectUID string
 	IssueUIDs  []string
 	Limit      int
@@ -214,4 +232,59 @@ func RecordExposedUILinks(ctx context.Context, links []UILink) {
 		RecordExposedIssue(ctx, link.FromIssueID)
 		RecordExposedIssue(ctx, link.ToIssueID)
 	}
+}
+
+// UILinkEndpointIDs returns the issue IDs at both ends of links.
+func UILinkEndpointIDs(links []UILink) []int64 {
+	ids := make([]int64, 0, 2*len(links))
+	for _, link := range links {
+		ids = append(ids, link.FromIssueID, link.ToIssueID)
+	}
+	return ids
+}
+
+// SetUILinkTitles names both ends of each link from titles keyed by issue ID.
+func SetUILinkTitles(links []UILink, titles map[int64]string) {
+	for i := range links {
+		links[i].FromTitle = titles[links[i].FromIssueID]
+		links[i].ToTitle = titles[links[i].ToIssueID]
+	}
+}
+
+// PageClosedUIIssues keeps the first openLimit open issues in order (all of
+// them when openLimit is not positive) and the closedLimit most recently
+// closed issues, newest close first, and returns how many closed issues there
+// were. Stores that filter rows in Go after the query use it so a closed limit
+// pages the same way as the SQL path.
+func PageClosedUIIssues(issues []UIIssue, openLimit, closedLimit int) ([]UIIssue, int) {
+	paged := make([]UIIssue, 0, len(issues))
+	var closed []UIIssue
+	for _, issue := range issues {
+		if issue.Status == "closed" {
+			closed = append(closed, issue)
+			continue
+		}
+		if openLimit <= 0 || len(paged) < openLimit {
+			paged = append(paged, issue)
+		}
+	}
+	slices.SortStableFunc(closed, func(a, b UIIssue) int {
+		at, bt := closedTime(a), closedTime(b)
+		if c := bt.Compare(at); c != 0 {
+			return c
+		}
+		return cmp.Compare(b.ID, a.ID)
+	})
+	total := len(closed)
+	if len(closed) > closedLimit {
+		closed = closed[:closedLimit]
+	}
+	return append(paged, closed...), total
+}
+
+func closedTime(issue UIIssue) time.Time {
+	if issue.ClosedAt == nil {
+		return time.Time{}
+	}
+	return *issue.ClosedAt
 }

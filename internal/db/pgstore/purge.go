@@ -24,6 +24,9 @@ func (s *Store) PurgeIssue(ctx context.Context, issueID int64, actor string, rea
 		if err != nil {
 			return err
 		}
+		if err := publications.EnsureNoPending(ctx, tx, issue.ProjectID, issue.ID); err != nil {
+			return err
+		}
 		var projectName string
 		if err := tx.QueryRowContext(ctx,
 			`SELECT name FROM projects WHERE id = $1`, issue.ProjectID).Scan(&projectName); err != nil {
@@ -42,12 +45,8 @@ func (s *Store) PurgeIssue(ctx context.Context, issueID int64, actor string, rea
 		}
 		// Keep manifests downloadable until the current live peer namespace
 		// drains. Retired epochs and revoked enrollments remain history.
-		var pendingRelay bool
-		if err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM federation_relay_outbox o JOIN federation_enrollments e ON e.relay_binding_uid=o.binding_uid AND e.relay_reset_epoch=o.reset_epoch WHERE o.project_uid=$1 AND o.acknowledged=0 AND e.revoked_at IS NULL) OR EXISTS(SELECT 1 FROM federation_enrollments e JOIN meta m ON m.key=$2 || e.relay_binding_uid WHERE e.project_id=$3 AND e.revoked_at IS NULL AND (m.value::jsonb->'translation'->'authority'->>'epoch')::bigint>e.relay_reset_epoch)`, issue.ProjectUID, db.RelayResetMetadataPrefix+issue.ProjectUID+".", issue.ProjectID).Scan(&pendingRelay); err != nil {
+		if err := rejectPendingRelayResetTx(ctx, tx, db.Project{ID: issue.ProjectID, UID: issue.ProjectUID}); err != nil {
 			return err
-		}
-		if pendingRelay {
-			return db.ErrFederationResetBlockedByPendingPush
 		}
 
 		eventsWhere := `(e.issue_id = $1 OR e.issue_uid = $2 OR ((e.related_issue_id = $1 OR e.related_issue_uid = $2) AND e.type NOT IN ('issue.links_changed', 'issue.commented')))`
@@ -74,6 +73,10 @@ func (s *Store) PurgeIssue(ctx context.Context, issueID int64, actor string, rea
 		affectedProjects, err := db.PurgeResetProjects(ctx, tx, issue)
 		if err != nil {
 			return err
+		}
+		unlinkedProjects, err := db.PurgeUnlinkedProjects(ctx, tx, issue.ProjectID, issue.ID)
+		if err != nil {
+			return mapSQLError(err, nil)
 		}
 		//nolint:gosec // G202: eventsWhere uses a fixed dialect expression; values are bound.
 		if _, err := tx.ExecContext(ctx, `DELETE FROM events WHERE id IN
@@ -143,6 +146,9 @@ WHERE id = $1 AND last_materialized_uid = $4`,
 		if err := db.RecordProjectStreamResets(ctx, tx, affectedProjects, value); err != nil {
 			return err
 		}
+		if err := db.RecordProjectUnlinkResets(ctx, tx, unlinkedProjects, value); err != nil {
+			return mapSQLError(err, nil)
+		}
 		purgeUID, err := katauid.New()
 		if err != nil {
 			return fmt.Errorf("generate purge uid: %w", err)
@@ -164,6 +170,9 @@ WHERE id = $1 AND last_materialized_uid = $4`,
 		}
 		// Portable vectors are issue data even when their input is stale.
 		if _, err := tx.ExecContext(ctx, `DELETE FROM federation_embedding_artifacts WHERE issue_uid=$1`, issue.UID); err != nil {
+			return mapSQLError(err, nil)
+		}
+		if err := db.DeletePrivateIssueMark(ctx, tx, issue.UID); err != nil {
 			return mapSQLError(err, nil)
 		}
 		if _, err := tx.ExecContext(ctx, `DELETE FROM issues WHERE id = $1`, issue.ID); err != nil {

@@ -1,17 +1,16 @@
 package tui
 
 import (
-	"context"
 	"fmt"
 	"strings"
-	"time"
 
 	"charm.land/bubbles/v2/textinput"
 	tea "charm.land/bubbletea/v2"
+	"go.kenn.io/kata/internal/tui/tuiclient"
 )
 
 type federationHubSpokesState struct {
-	enrollments     []FederationEnrollment
+	enrollments     []tuiclient.FederationEnrollment
 	cursor          int
 	gen             uint64
 	loading         bool
@@ -24,7 +23,7 @@ type federationHubSpokesState struct {
 
 type federationSpokesLoadedMsg struct {
 	connGen, gen uint64
-	enrollments  []FederationEnrollment
+	enrollments  []tuiclient.FederationEnrollment
 	err          error
 }
 
@@ -42,7 +41,7 @@ func (m Model) loadFederationSpokes() (Model, tea.Cmd) {
 	api := m.api
 	connGen, gen := m.connGen, m.federation.spokes.gen
 	return m, func() tea.Msg {
-		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		ctx, cancel := tuiclient.RequestContext(api)
 		defer cancel()
 		rows, err := api.ListFederationEnrollments(ctx)
 		return federationSpokesLoadedMsg{connGen: connGen, gen: gen, enrollments: rows, err: err}
@@ -63,9 +62,9 @@ func (m Model) handleFederationSpokesLoaded(msg federationSpokesLoadedMsg) Model
 }
 
 // A name belongs to the instance across all of its project enrollments.
-func (m Model) federationHubSpokes() []FederationEnrollment {
+func (m Model) federationHubSpokes() []tuiclient.FederationEnrollment {
 	seen := make(map[string]bool)
-	var rows []FederationEnrollment
+	var rows []tuiclient.FederationEnrollment
 	for _, row := range m.federation.spokes.enrollments {
 		if !seen[row.SpokeInstanceUID] {
 			seen[row.SpokeInstanceUID] = true
@@ -122,7 +121,7 @@ func (m Model) startFederationSpokeName(instanceUID, name string) (Model, tea.Cm
 
 func (m Model) routeFederationSpokeNameKey(msg tea.KeyPressMsg) (Model, tea.Cmd) {
 	if msg.String() == "ctrl+c" {
-		return m, tea.Quit
+		return m, m.quitCmd()
 	}
 	if m.federation.spokes.saving {
 		return m, nil
@@ -145,7 +144,7 @@ func (m Model) routeFederationSpokeNameKey(msg tea.KeyPressMsg) (Model, tea.Cmd)
 		api := m.api
 		connGen, gen := m.connGen, m.federation.spokes.gen
 		return m, func() tea.Msg {
-			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			ctx, cancel := tuiclient.RequestContext(api)
 			defer cancel()
 			name, err := api.NameFederationSpoke(ctx, uid, name)
 			return federationSpokeNamedMsg{connGen: connGen, gen: gen, instanceUID: uid, name: name, err: err}

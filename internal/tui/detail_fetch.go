@@ -3,10 +3,10 @@ package tui
 import (
 	"context"
 	"sync/atomic"
-	"time"
 
 	tea "charm.land/bubbletea/v2"
 	"go.kenn.io/kata/internal/recurrence/recurrenceclient"
+	"go.kenn.io/kata/internal/tui/tuiclient"
 )
 
 // nextDetailFetchRequestSeq orders detail requests independently of the
@@ -23,15 +23,15 @@ var nextDetailFetchRequestSeq atomic.Uint64
 func fetchIssue(api detailAPI, projectID int64, ref string, gen int64, parents ...context.Context) tea.Cmd {
 	requestSeq := nextDetailFetchRequestSeq.Add(1)
 	return func() tea.Msg {
-		ctx, cancel := detailReadContext(parents)
+		ctx, cancel := detailReadContext(api, parents)
 		defer cancel()
 		if err := ctx.Err(); err != nil {
 			return detailFetchedMsg{gen: gen, requestSeq: requestSeq, err: err}
 		}
 		detail, err := api.GetIssueDetail(ctx, projectID, ref)
-		var issue *Issue
-		var parent *IssueRef
-		var children []Issue
+		var issue *tuiclient.Issue
+		var parent *tuiclient.IssueRef
+		var children []tuiclient.Issue
 		var rec *recurrenceclient.View
 		var recErr error
 		if detail != nil {
@@ -54,7 +54,7 @@ func fetchIssue(api detailAPI, projectID int64, ref string, gen int64, parents .
 func fetchComments(api detailAPI, projectID int64, ref string, gen int64, parents ...context.Context) tea.Cmd {
 	requestSeq := nextDetailFetchRequestSeq.Add(1)
 	return func() tea.Msg {
-		ctx, cancel := detailReadContext(parents)
+		ctx, cancel := detailReadContext(api, parents)
 		defer cancel()
 		if err := ctx.Err(); err != nil {
 			return commentsFetchedMsg{gen: gen, requestSeq: requestSeq, err: err}
@@ -69,7 +69,7 @@ func fetchComments(api detailAPI, projectID int64, ref string, gen int64, parent
 func fetchEvents(api detailAPI, projectID int64, ref string, gen int64, parents ...context.Context) tea.Cmd {
 	requestSeq := nextDetailFetchRequestSeq.Add(1)
 	return func() tea.Msg {
-		ctx, cancel := detailReadContext(parents)
+		ctx, cancel := detailReadContext(api, parents)
 		defer cancel()
 		if err := ctx.Err(); err != nil {
 			return eventsFetchedMsg{gen: gen, requestSeq: requestSeq, err: err}
@@ -83,7 +83,7 @@ func fetchEvents(api detailAPI, projectID int64, ref string, gen int64, parents 
 func fetchLinks(api detailAPI, projectID int64, ref string, gen int64, parents ...context.Context) tea.Cmd {
 	requestSeq := nextDetailFetchRequestSeq.Add(1)
 	return func() tea.Msg {
-		ctx, cancel := detailReadContext(parents)
+		ctx, cancel := detailReadContext(api, parents)
 		defer cancel()
 		if err := ctx.Err(); err != nil {
 			return linksFetchedMsg{gen: gen, requestSeq: requestSeq, err: err}
@@ -93,10 +93,10 @@ func fetchLinks(api detailAPI, projectID int64, ref string, gen int64, parents .
 	}
 }
 
-func detailReadContext(parents []context.Context) (context.Context, context.CancelFunc) {
+func detailReadContext(api any, parents []context.Context) (context.Context, context.CancelFunc) {
 	parent := context.Background()
 	if len(parents) > 0 {
 		parent = parents[0]
 	}
-	return context.WithTimeout(parent, 5*time.Second)
+	return context.WithTimeout(parent, tuiclient.RequestTimeoutFor(api))
 }

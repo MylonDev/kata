@@ -1,9 +1,8 @@
- Project: example-project                                       kata カタ · dev
-kata カタ [jobs] runs workflows
+ kata カタ [jobs] runs workflows                 Project: example-project · dev
  /daily▏                                                                  1 job
 
   Job            State   Trigger           Action             Last loaded run
-▶ Daily summary  enabled 0 7 * * *         workflow Summary … succeeded 1h ago
+▶ Daily summary  enabled Daily 07:00       workflow Summary … succeeded 1h ago
 
 
 
@@ -20,5 +19,6 @@ kata カタ [jobs] runs workflows
 
 
 
- j/k move▕ ↵/l open▕ / filter▕ n/e new/edit▕ h/esc kata▕ r refresh▕ 1-4 tabs
- ? help  ▕ q quit
+
+ j/k move▕ ↵/l open▕ / filter▕ n/e new/edit        ▕ h/esc kata▕ r refresh
+ 1-4 tabs▕ ? help  ▕ q quit  ▕ Tab/S-Tab cycle tabs

@@ -16,17 +16,20 @@ import (
 	"github.com/stretchr/testify/require"
 	"go.kenn.io/kata"
 	"go.kenn.io/kata/internal/testenv"
+	"go.kenn.io/kata/internal/testenv/pgenv"
+	"go.kenn.io/kata/pkg/client/generated"
 )
 
 func TestServicePostgresEmbeddingSearch(t *testing.T) {
 	ctx := t.Context()
-	dsn, cleanup := testenv.NewPostgresWithPgvectorContainer(t, ctx)
+	dsn, cleanup := pgenv.NewPostgresWithPgvectorContainer(t, ctx)
 	t.Cleanup(cleanup)
 	var providerCalls atomic.Int32
 	var deniedTextCalls atomic.Int32
 	var deniedQueryCalls atomic.Int32
 	var allowDenied atomic.Bool
 	var deniedUID atomic.Value
+	const dims = 4096
 	endpoint := testenv.NewEmbeddingServer(t, func(input string) []float32 {
 		if strings.Contains(input, "private indexing example") {
 			deniedTextCalls.Add(1)
@@ -34,15 +37,18 @@ func TestServicePostgresEmbeddingSearch(t *testing.T) {
 		if input == "private semantic query" {
 			deniedQueryCalls.Add(1)
 		}
+		// Only the last component distinguishes the documents and queries.
+		v := make([]float32, dims)
+		v[0] = 1
 		switch {
 		case input == "database contention" || strings.Contains(input, "serialize concurrent writers"):
-			return []float32{1, 0}
+			v[dims-1] = 1
 		case strings.Contains(input, "deadlock"):
-			return []float32{0, 1}
+			v[dims-1] = -1
 		}
-		return []float32{1, 1}
+		return v
 	}, func() { providerCalls.Add(1) })
-	cfg := kata.Config{DSN: dsn, Auth: kata.AuthConfig{TrustCallerAuthentication: true}, Embeddings: kata.EmbeddingsConfig{BaseURL: endpoint.URL, Model: "test-model", Dims: 2, TrustPrivateNetwork: true}, EmbeddingProjectAllowed: func(_ context.Context, uid string) (bool, error) {
+	cfg := kata.Config{DSN: dsn, Auth: kata.AuthConfig{TrustCallerAuthentication: true}, Embeddings: kata.EmbeddingsConfig{BaseURL: endpoint.URL, Model: "test-model", Dims: dims, TrustPrivateNetwork: true}, EmbeddingProjectAllowed: func(_ context.Context, uid string) (bool, error) {
 		return uid != deniedUID.Load() || allowDenied.Load(), nil
 	}}
 	service, err := kata.New(ctx, cfg)
@@ -115,6 +121,7 @@ func TestServicePostgresEmbeddingSearch(t *testing.T) {
 	}, 15*time.Second, 100*time.Millisecond)
 	require.Equal(t, beforeRestart, providerCalls.Load())
 	require.True(t, topResult("database contention", "semantic", "serialize concurrent writers")())
+	require.True(t, topResult("deadlock", "semantic", "fix deadlock")())
 }
 
 // searchTitles reports status 0 on transport errors so it can poll inside
@@ -146,4 +153,63 @@ func searchTitles(ctx context.Context, server *httptest.Server, projectID int64,
 		titles[i] = r.Issue.Title
 	}
 	return resp.StatusCode, titles, string(body)
+}
+
+func TestServicePostgresCommentSearch(t *testing.T) {
+	ctx := t.Context()
+	dsn, cleanup := pgenv.NewPostgresWithPgvectorContainer(t, ctx)
+	t.Cleanup(cleanup)
+	endpoint := testenv.NewEmbeddingServer(t, func(text string) []float32 {
+		if text == "avoid overload" || text == "use bounded concurrency" {
+			return []float32{1, 0}
+		}
+		return []float32{0, 1}
+	})
+	service, err := kata.New(ctx, kata.Config{DSN: dsn, Auth: kata.AuthConfig{TrustCallerAuthentication: true},
+		Embeddings: kata.EmbeddingsConfig{Comments: true, BaseURL: endpoint.URL, Model: "test-model", Dims: 2, TrustPrivateNetwork: true}})
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, service.Close()) })
+	server := httptest.NewServer(service.Handler())
+	t.Cleanup(server.Close)
+	projectID := createProject(t, server.URL, "example").Project.ID
+	issue := createAccessIssue(t, server, projectID, "worker pool")
+	postJSON(t, server.Client(), fmt.Sprintf("%s/api/v1/projects/%d/issues/%s/comments", server.URL, projectID, issue.Issue.UID),
+		`{"actor":"tester","body":"use bounded concurrency"}`, nil)
+	client, err := generated.NewDefaultClient(server.URL)
+	require.NoError(t, err)
+	runCtx, cancel := context.WithCancel(ctx)
+	done := make(chan struct{})
+	var runErr error
+	go func() {
+		defer close(done)
+		runErr = service.RunSemanticIndex(runCtx)
+	}()
+	t.Cleanup(func() {
+		cancel()
+		<-done
+		require.NoError(t, runErr)
+	})
+
+	// Only a completed cycle guarantees the comment vectors are visible.
+	tick := time.NewTicker(100 * time.Millisecond)
+	defer tick.Stop()
+	for {
+		select {
+		case <-done:
+			t.Fatalf("indexer exited before the first cycle completed: %v", runErr)
+		case <-ctx.Done():
+			t.Fatal(ctx.Err())
+		case <-tick.C:
+		}
+		health, err := client.Health(ctx)
+		require.NoError(t, err)
+		require.NotNil(t, health.Embeddings)
+		require.False(t, health.Embeddings.ErrorPresent != nil && *health.Embeddings.ErrorPresent, "indexing failed: %+v", health.Embeddings)
+		if health.Embeddings.LastSuccessAt != nil {
+			break
+		}
+	}
+	status, titles, bodyText := searchTitles(ctx, server, projectID, "avoid overload", "semantic")
+	require.Equal(t, http.StatusOK, status, bodyText)
+	require.Equal(t, []string{"worker pool"}, titles)
 }

@@ -15,16 +15,16 @@ func (m Model) helpRows() [][]helplayout.HelpItem {
 		return modalHelpRows(m.modal, m.move.step())
 	}
 	if m.input.kind != inputNone {
-		return inputHelpRows(m.input)
+		return inputHelpRows(m.input, m.daemonSearchHint())
 	}
 	if m.layout == splitlayout.Split {
 		return m.splitHelpRows()
 	}
 	switch m.view {
 	case viewDetail:
-		return m.detail.detailHelpRows(m.deleteHidden())
+		return m.detail.detailHelpRows(m.deleteHidden(), m.writesHidden())
 	case viewList:
-		return m.list.queueHelpRows(m.deleteHidden(), m.moveHidden())
+		return m.list.queueHelpRows(m.deleteHidden(), m.moveHidden(), m.writesHidden())
 	case viewCredentials:
 		return credentialsHelpRows()
 	}
@@ -36,9 +36,9 @@ func (m Model) queueHelpRows() [][]helplayout.HelpItem {
 		return modalHelpRows(m.modal, m.move.step())
 	}
 	if m.input.kind != inputNone {
-		return inputHelpRows(m.input)
+		return inputHelpRows(m.input, m.daemonSearchHint())
 	}
-	return m.list.queueHelpRows(m.deleteHidden(), m.moveHidden())
+	return m.list.queueHelpRows(m.deleteHidden(), m.moveHidden(), m.writesHidden())
 }
 
 func (m Model) detailHelpRows() [][]helplayout.HelpItem {
@@ -46,9 +46,9 @@ func (m Model) detailHelpRows() [][]helplayout.HelpItem {
 		return modalHelpRows(m.modal, m.move.step())
 	}
 	if m.input.kind != inputNone {
-		return inputHelpRows(m.input)
+		return inputHelpRows(m.input, m.daemonSearchHint())
 	}
-	return m.detail.detailHelpRows(m.deleteHidden())
+	return m.detail.detailHelpRows(m.deleteHidden(), m.writesHidden())
 }
 
 func (m Model) splitHelpRows() [][]helplayout.HelpItem {
@@ -56,12 +56,12 @@ func (m Model) splitHelpRows() [][]helplayout.HelpItem {
 		return modalHelpRows(m.modal, m.move.step())
 	}
 	if m.input.kind != inputNone {
-		return inputHelpRows(m.input)
+		return inputHelpRows(m.input, m.daemonSearchHint())
 	}
 	if m.focus == focusDetail {
-		return m.detail.detailHelpRows(m.deleteHidden())
+		return m.detail.detailHelpRows(m.deleteHidden(), m.writesHidden())
 	}
-	return m.list.queueHelpRows(m.deleteHidden(), m.moveHidden())
+	return m.list.queueHelpRows(m.deleteHidden(), m.moveHidden(), m.writesHidden())
 }
 
 func listHelpRows(lm listModel, chrome viewChrome) [][]helplayout.HelpItem {
@@ -69,9 +69,9 @@ func listHelpRows(lm listModel, chrome viewChrome) [][]helplayout.HelpItem {
 		return modalHelpRows(chrome.modal, chrome.moveStep)
 	}
 	if chrome.input.kind != inputNone {
-		return inputHelpRows(chrome.input)
+		return inputHelpRows(chrome.input, chrome.daemonSearch)
 	}
-	return appendUndoHint(lm.queueHelpRows(chrome.deleteHidden, chrome.moveHidden), chrome.undoAvailable)
+	return appendUndoHint(lm.queueHelpRows(chrome.deleteHidden, chrome.moveHidden, chrome.writesHidden), chrome.undoAvailable && !chrome.writesHidden)
 }
 
 func detailHelpRows(dm detailModel, chrome viewChrome) [][]helplayout.HelpItem {
@@ -79,9 +79,9 @@ func detailHelpRows(dm detailModel, chrome viewChrome) [][]helplayout.HelpItem {
 		return modalHelpRows(chrome.modal, chrome.moveStep)
 	}
 	if chrome.input.kind != inputNone {
-		return inputHelpRows(chrome.input)
+		return inputHelpRows(chrome.input, chrome.daemonSearch)
 	}
-	return appendUndoHint(dm.detailHelpRows(chrome.deleteHidden), chrome.undoAvailable)
+	return appendUndoHint(dm.detailHelpRows(chrome.deleteHidden, chrome.writesHidden), chrome.undoAvailable && !chrome.writesHidden)
 }
 
 func appendUndoHint(rows [][]helplayout.HelpItem, available bool) [][]helplayout.HelpItem {
@@ -94,28 +94,29 @@ func appendUndoHint(rows [][]helplayout.HelpItem, available bool) [][]helplayout
 	return out
 }
 
-func inputHelpRows(input inputState) [][]helplayout.HelpItem {
+func inputHelpRows(input inputState, daemon daemonSearchHint) [][]helplayout.HelpItem {
 	if input.kind == inputSearchBar && input.searchFocus == searchFocusResults {
-		return [][]helplayout.HelpItem{{
+		row := []helplayout.HelpItem{
 			{Key: "↑↓", Description: "move"},
 			{Key: "enter", Description: "apply"},
 			{Key: "esc", Description: "query"},
 			{Key: "/", Description: "query"},
-		}}
+		}
+		return [][]helplayout.HelpItem{withDaemonSearchHint(row, daemon)}
 	}
 	if input.kind == inputSearchBar {
-		return [][]helplayout.HelpItem{{
+		row := []helplayout.HelpItem{
 			{Key: "↑↓/enter", Description: "results"},
 			{Key: "esc", Description: "cancel"},
 			{Key: "ctrl+u", Description: "clear"},
-		}}
+		}
+		return [][]helplayout.HelpItem{withDaemonSearchHint(row, daemon)}
 	}
 	kind := input.kind
 	switch {
+	case input.saving:
+		return nil
 	case kind.isPanelPrompt():
-		if input.saving {
-			return nil
-		}
 		return [][]helplayout.HelpItem{{
 			{Key: "enter", Description: "commit"},
 			{Key: "esc", Description: "cancel"},
@@ -127,9 +128,6 @@ func inputHelpRows(input inputState) [][]helplayout.HelpItem {
 			{Key: "ctrl+r", Description: "reset"},
 		}}
 	case kind == inputDeleteForm:
-		if input.saving {
-			return nil
-		}
 		return [][]helplayout.HelpItem{{
 			{Key: "enter", Description: "delete"},
 			{Key: "esc", Description: "cancel"},
@@ -153,6 +151,13 @@ func inputHelpRows(input inputState) [][]helplayout.HelpItem {
 	return nil
 }
 
+func withDaemonSearchHint(row []helplayout.HelpItem, daemon daemonSearchHint) []helplayout.HelpItem {
+	if !daemon.available {
+		return row
+	}
+	return append(row, daemon.helpItem())
+}
+
 func saveCancelFieldControls() []helplayout.HelpItem {
 	return []helplayout.HelpItem{
 		{Key: "ctrl+o", Description: "save"},
@@ -161,7 +166,7 @@ func saveCancelFieldControls() []helplayout.HelpItem {
 	}
 }
 
-func (lm listModel) queueHelpRows(hideDelete, hideMove bool) [][]helplayout.HelpItem {
+func (lm listModel) queueHelpRows(hideDelete, hideMove, hideWrites bool) [][]helplayout.HelpItem {
 	row, ok := lm.targetQueueRow()
 	items := []helplayout.HelpItem{
 		{Key: "↑↓", Description: "move"},
@@ -176,8 +181,10 @@ func (lm listModel) queueHelpRows(hideDelete, hideMove bool) [][]helplayout.Help
 	if lm.viewMode != issueListViewFlat && len(lm.expandableKeys()) > 0 {
 		items = append(items, helplayout.HelpItem{Key: "E", Description: "all"})
 	}
-	items = append(items, helplayout.HelpItem{Key: "n", Description: "new"})
-	if ok {
+	if !hideWrites {
+		items = append(items, helplayout.HelpItem{Key: "n", Description: "new"})
+	}
+	if ok && !hideWrites {
 		items = append(items, helplayout.HelpItem{Key: "N", Description: "child"})
 	}
 	items = append(items,
@@ -193,17 +200,23 @@ func (lm listModel) queueHelpRows(hideDelete, hideMove bool) [][]helplayout.Help
 		helplayout.HelpItem{Key: "v", Description: "view"},
 		helplayout.HelpItem{Key: "o", Description: "order"},
 		helplayout.HelpItem{Key: "c", Description: "clear"},
-		helplayout.HelpItem{Key: "x", Description: "close"},
-		helplayout.HelpItem{Key: "d", Description: "dates"},
 	)
+	if !hideWrites {
+		items = append(items,
+			helplayout.HelpItem{Key: "x", Description: "close"},
+			helplayout.HelpItem{Key: "d", Description: "dates"},
+		)
+	}
 	if ok && !hideDelete {
 		items = append(items, helplayout.HelpItem{Key: "X", Description: "delete"})
 	}
 	if ok && !hideMove {
 		items = append(items, helplayout.HelpItem{Key: "M", Description: "move"})
 	}
+	if !hideWrites {
+		items = append(items, helplayout.HelpItem{Key: "!", Description: "priority"})
+	}
 	items = append(items,
-		helplayout.HelpItem{Key: "!", Description: "priority"},
 		helplayout.HelpItem{Key: "D", Description: "daemons"},
 		helplayout.HelpItem{Key: "F", Description: "federation"},
 		helplayout.HelpItem{Key: "C", Description: "credentials"},
@@ -212,6 +225,14 @@ func (lm listModel) queueHelpRows(hideDelete, hideMove bool) [][]helplayout.Help
 		helplayout.HelpItem{Key: "q", Description: "quit"},
 	)
 	return [][]helplayout.HelpItem{items}
+}
+
+// detailWriteKeys are the detail actions that change the issue; credentials
+// that cannot write do not see them.
+var detailWriteKeys = map[string]bool{
+	"e": true, "c": true, "+": true, "-": true, "a": true, "A": true, "t": true,
+	"x": true, "r": true, "d": true, "O": true, "p": true, "b": true, "l": true,
+	"!": true, "N": true, "U": true,
 }
 
 // detailHelpRows is the persistent footer for the detail view. The
@@ -226,7 +247,7 @@ func (lm listModel) queueHelpRows(hideDelete, hideMove bool) [][]helplayout.Help
 // child / N new child / p parent) but keeps the same action surface
 // because the same mutations apply to the parent issue regardless
 // of which section the cursor is on.
-func (dm detailModel) detailHelpRows(hideDelete bool) [][]helplayout.HelpItem {
+func (dm detailModel) detailHelpRows(hideDelete, hideWrites bool) [][]helplayout.HelpItem {
 	actions := []helplayout.HelpItem{
 		{Key: "e", Description: "edit"},
 		{Key: "c", Description: "comment"},
@@ -256,6 +277,29 @@ func (dm detailModel) detailHelpRows(hideDelete bool) [][]helplayout.HelpItem {
 		dates := slices.IndexFunc(actions, func(item helplayout.HelpItem) bool { return item.Key == "d" })
 		actions = slices.Insert(actions, dates+1, helplayout.HelpItem{Key: "X", Description: "delete"})
 	}
+	if dm.attachmentsEnabled {
+		related := slices.IndexFunc(actions, func(item helplayout.HelpItem) bool { return item.Key == "l" })
+		actions = slices.Insert(actions, related+1, helplayout.HelpItem{Key: "U", Description: "attach"})
+	}
+	if hideWrites {
+		actions = slices.DeleteFunc(actions, func(item helplayout.HelpItem) bool {
+			return detailWriteKeys[item.Key]
+		})
+	}
+	if _, ok := dm.focusedAttachment(); ok {
+		nav := []helplayout.HelpItem{
+			{Key: "↑↓", Description: "scroll"},
+			{Key: "j/k", Description: "attachment"},
+			{Key: "w", Description: "save"},
+			{Key: "del/⌫", Description: "unlink"},
+			{Key: "↹", Description: "section"},
+			{Key: "pgup/pgdn", Description: "page"},
+		}
+		if hideWrites {
+			nav = slices.DeleteFunc(nav, func(item helplayout.HelpItem) bool { return item.Key == "del/⌫" })
+		}
+		return [][]helplayout.HelpItem{append(nav, actions...)}
+	}
 	if dm.detailFocus == focusChildren && len(dm.children) > 0 {
 		nav := []helplayout.HelpItem{
 			{Key: "↑↓", Description: "scroll"},
@@ -284,6 +328,16 @@ func modalHelpRows(kind modalKind, step moveStep) [][]helplayout.HelpItem {
 	case modalQuitConfirm:
 		return [][]helplayout.HelpItem{{
 			{Key: "y", Description: "confirm"},
+			{Key: "n/esc", Description: "cancel"},
+		}}
+	case modalUnlinkAttachment:
+		return [][]helplayout.HelpItem{{
+			{Key: "y", Description: "unlink"},
+			{Key: "n/esc", Description: "cancel"},
+		}}
+	case modalReplaceParent:
+		return [][]helplayout.HelpItem{{
+			{Key: "y", Description: "replace"},
 			{Key: "n/esc", Description: "cancel"},
 		}}
 	case modalReopenBacklog:
@@ -372,4 +426,19 @@ func convertAndReflowHelpRows(
 	width int,
 ) [][]helplayout.HelpItem {
 	return helplayout.ReflowRows(rows, width, helprender.ColumnGap)
+}
+
+func (m Model) activeModalHelpRows() [][]helplayout.HelpItem {
+	if m.modal != modalCronAction {
+		return modalHelpRows(m.modal, m.move.step())
+	}
+	switch a := m.cron.action; {
+	case a.request():
+		return [][]helplayout.HelpItem{{{Key: "y", Description: "send/retry"}, {Key: "n/esc", Description: "dismiss"}}}
+	case a.archiving():
+		return [][]helplayout.HelpItem{{{Key: "y", Description: a.dialogVerbLower()}, {Key: "n/esc", Description: "cancel"}}}
+	case a.allowDiscard:
+		return [][]helplayout.HelpItem{{{Key: "y", Description: "resume"}, {Key: "d", Description: "discard missed"}, {Key: "n/esc", Description: "cancel"}}}
+	}
+	return [][]helplayout.HelpItem{{{Key: "y", Description: "resume"}, {Key: "n/esc", Description: "cancel"}}}
 }

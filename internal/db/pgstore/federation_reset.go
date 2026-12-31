@@ -6,6 +6,7 @@ import (
 	"errors"
 
 	"go.kenn.io/kata/internal/db"
+	"go.kenn.io/kata/internal/db/feddb"
 )
 
 // ResetFederatedProject clears one replica projection and rewinds its pull boundary.
@@ -115,7 +116,7 @@ func rejectLegacyFederationResetTx(ctx context.Context, tx *sql.Tx, projectID in
 		return db.ErrFederationResetBlockedByExternalRoot
 	}
 	if errors.Is(err, sql.ErrNoRows) {
-		return nil
+		return feddb.RequireRepresentableWorkflows(ctx, tx, projectID)
 	}
 	return mapSQLError(err, nil)
 }
@@ -129,10 +130,19 @@ func clearRelayProjectTx(ctx context.Context, tx *sql.Tx, projectID int64, proje
 	if _, err := tx.ExecContext(ctx, `DELETE FROM events WHERE project_id=$1 AND NOT (type IN (`+db.RelayResetRetainedEventTypesSQL()+`) AND issue_uid IS NULL AND issue_id IS NULL AND NOT EXISTS(SELECT 1 FROM federation_event_provenance p WHERE p.project_uid=$2 AND p.event_uid=events.uid))`, projectID, projectUID); err != nil {
 		return mapSQLError(err, nil)
 	}
+	if err := db.ClearReplacedIssueMoves(ctx, tx, projectID); err != nil {
+		return mapSQLError(err, nil)
+	}
+	if err := db.DetachProjectIssueEvents(ctx, tx, projectID); err != nil {
+		return mapSQLError(err, nil)
+	}
 	return clearFederatedProjectionTx(ctx, tx, projectID)
 }
 
 func clearFederatedProjectTx(ctx context.Context, tx *sql.Tx, projectID int64, originInstanceUID string) error {
+	if err := reserveFederationResetTx(ctx, tx, projectID); err != nil {
+		return err
+	}
 	if err := db.ClearFederatedMovedIssueHistory(ctx, tx, projectID, originInstanceUID, true); err != nil {
 		return err
 	}
@@ -143,6 +153,12 @@ func clearFederatedProjectTx(ctx context.Context, tx *sql.Tx, projectID int64, o
 }
 
 func clearFederatedProjectionTx(ctx context.Context, tx *sql.Tx, projectID int64) error {
+	if err := feddb.SaveFederationRecurrences(ctx, tx, projectID); err != nil {
+		return err
+	}
+	if err := publications.EnsureNoPending(ctx, tx, projectID, 0); err != nil {
+		return err
+	}
 	if _, err := tx.ExecContext(ctx, `DELETE FROM cron_runs WHERE project_id=$1`, projectID); err != nil {
 		return err
 	}
@@ -153,18 +169,19 @@ func clearFederatedProjectionTx(ctx context.Context, tx *sql.Tx, projectID int64
 		}
 	}
 
+	// Delete terminal requests first so the remaining rows protect their issues.
 	statements := []struct {
 		query string
 		args  []any
 	}{
-		{`DELETE FROM pending_claim_requests WHERE project_id=$1`, []any{projectID}},
+		{`DELETE FROM pending_claim_requests WHERE project_id=$1 AND (resolved_at IS NOT NULL OR rejected_at IS NOT NULL)`, []any{projectID}},
 		{`DELETE FROM issue_claims WHERE project_id=$1`, []any{projectID}},
 		{`DELETE FROM issue_labels WHERE issue_id IN (SELECT id FROM issues WHERE project_id=$1)`, []any{projectID}},
 		{`DELETE FROM comments WHERE issue_id IN (SELECT id FROM issues WHERE project_id=$1)`, []any{projectID}},
 		{`DELETE FROM links
 WHERE from_issue_id IN (SELECT id FROM issues WHERE project_id=$1)
    OR to_issue_id IN (SELECT id FROM issues WHERE project_id=$1)`, []any{projectID}},
-		{`DELETE FROM issues WHERE project_id=$1`, []any{projectID}},
+		{`DELETE FROM issues WHERE project_id=$1 AND NOT EXISTS (SELECT 1 FROM pending_claim_requests r WHERE r.issue_id=issues.id)`, []any{projectID}},
 	}
 	for _, statement := range statements {
 		if _, err := tx.ExecContext(ctx, statement.query, statement.args...); err != nil {

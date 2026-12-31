@@ -105,37 +105,50 @@ func (s *Store) EditIssue(ctx context.Context, params db.EditIssueParams) (db.Is
 
 // UpdateOwner changes assignment state, treating an equal value as a no-op.
 func (s *Store) UpdateOwner(ctx context.Context, issueID int64, owner *string, actor string) (db.Issue, *db.Event, bool, error) {
-	return s.updateOwner(ctx, issueID, owner, actor, nil)
+	return s.UpdateOwnerGuarded(ctx, db.UpdateOwnerParams{
+		IssueID: issueID, Owner: owner, Actor: actor,
+	})
 }
 
 // UnassignOwner clears ownership only when expectedOwner is nil or matches the
 // current owner. A mismatch returns the current issue without an event.
 func (s *Store) UnassignOwner(ctx context.Context, issueID int64, actor string, expectedOwner *string) (db.Issue, *db.Event, bool, error) {
-	return s.updateOwner(ctx, issueID, nil, actor, expectedOwner)
+	return s.UpdateOwnerGuarded(ctx, db.UpdateOwnerParams{
+		IssueID: issueID, Actor: actor, ExpectedOwner: expectedOwner,
+	})
 }
 
-func (s *Store) updateOwner(ctx context.Context, issueID int64, owner *string, actor string, expectedOwner *string) (db.Issue, *db.Event, bool, error) {
-	return s.updateIssueAttribute(ctx, issueID, actor, func(current db.Issue, updatedAt string) (string, any, string, string, bool, error) {
-		if expectedOwner != nil && !equalStringPointers(current.Owner, expectedOwner) {
+// UpdateOwnerGuarded changes or clears ownership with optional revision and
+// expected-owner guards.
+func (s *Store) UpdateOwnerGuarded(ctx context.Context, p db.UpdateOwnerParams) (db.Issue, *db.Event, bool, error) {
+	return s.updateIssueAttribute(ctx, p.IssueID, p.Actor, p.IfMatchRev, func(current db.Issue, updatedAt string) (string, any, string, string, bool, error) {
+		if p.ExpectedOwner != nil && !equalStringPointers(current.Owner, p.ExpectedOwner) {
 			return "", nil, "", "", false, db.ErrOwnerMismatch
 		}
-		if equalStringPointers(current.Owner, owner) && current.AssignmentExpiresOn == nil {
+		if equalStringPointers(current.Owner, p.Owner) && current.AssignmentExpiresOn == nil {
 			return "", nil, "", "", false, nil
 		}
-		payload := map[string]any{"owner": owner, "updated_at": updatedAt}
+		payload := map[string]any{"owner": p.Owner, "updated_at": updatedAt}
 		eventType := "issue.unassigned"
-		if owner != nil {
+		if p.Owner != nil {
 			eventType = "issue.assigned"
 		}
 		body, err := json.Marshal(payload)
-		return "owner", owner, eventType, string(body), true, err
+		return "owner", p.Owner, eventType, string(body), true, err
 	})
 }
 
 // UpdatePriority changes priority state, treating an equal value as a no-op.
 func (s *Store) UpdatePriority(ctx context.Context, issueID int64, priority *int64, actor string) (db.Issue, *db.Event, bool, error) {
-	return s.updateIssueAttribute(ctx, issueID, actor, func(current db.Issue, updatedAt string) (string, any, string, string, bool, error) {
-		if equalIntPointers(current.Priority, priority) {
+	return s.UpdatePriorityGuarded(ctx, db.UpdatePriorityParams{
+		IssueID: issueID, Priority: priority, Actor: actor,
+	})
+}
+
+// UpdatePriorityGuarded changes priority state with an optional revision guard.
+func (s *Store) UpdatePriorityGuarded(ctx context.Context, p db.UpdatePriorityParams) (db.Issue, *db.Event, bool, error) {
+	return s.updateIssueAttribute(ctx, p.IssueID, p.Actor, p.IfMatchRev, func(current db.Issue, updatedAt string) (string, any, string, string, bool, error) {
+		if equalIntPointers(current.Priority, p.Priority) {
 			return "", nil, "", "", false, nil
 		}
 		payload := map[string]any{"updated_at": updatedAt}
@@ -143,12 +156,12 @@ func (s *Store) UpdatePriority(ctx context.Context, issueID int64, priority *int
 		if current.Priority != nil {
 			payload["old_priority"] = *current.Priority
 		}
-		if priority != nil {
-			payload["priority"] = *priority
+		if p.Priority != nil {
+			payload["priority"] = *p.Priority
 			eventType = "issue.priority_set"
 		}
 		body, err := json.Marshal(payload)
-		return "priority", priority, eventType, string(body), true, err
+		return "priority", p.Priority, eventType, string(body), true, err
 	})
 }
 
@@ -165,6 +178,7 @@ func (s *Store) updateIssueAttribute(
 	ctx context.Context,
 	issueID int64,
 	actor string,
+	ifMatchRev *int64,
 	plan issueAttributePlan,
 ) (db.Issue, *db.Event, bool, error) {
 	var issue db.Issue
@@ -177,6 +191,9 @@ func (s *Store) updateIssueAttribute(
 			return err
 		}
 		issue = current
+		if ifMatchRev != nil && *ifMatchRev != current.Revision {
+			return &db.RevisionConflictError{CurrentRevision: current.Revision}
+		}
 		updatedAt := mutationTimestamp()
 		column, value, eventType, payload, shouldChange, err := plan(current, updatedAt)
 		if err != nil {
@@ -191,7 +208,7 @@ func (s *Store) updateIssueAttribute(
 		case "owner":
 			query = `UPDATE issues SET owner = $1, assignment_expires_on = NULL, revision = revision + 1, updated_at = $2 WHERE id = $3`
 		case "priority":
-			query = `UPDATE issues SET priority = $1, updated_at = $2 WHERE id = $3`
+			query = `UPDATE issues SET priority = $1, revision = revision + 1, updated_at = $2 WHERE id = $3`
 		default:
 			return fmt.Errorf("unsupported issue attribute %q", column)
 		}
@@ -212,15 +229,30 @@ func (s *Store) updateIssueAttribute(
 // ClaimOwner atomically acquires or renews an assignment. Expired assignments
 // are cleared and recorded before the new assignment is written.
 func (s *Store) ClaimOwner(ctx context.Context, p db.ClaimOwnerParams) (db.ClaimResult, error) {
-	p.Actor = strings.TrimSpace(p.Actor)
 	if p.TTL < 0 {
 		return db.ClaimResult{}, fmt.Errorf("assignment timeout must not be negative")
 	}
+	p.Now = db.ClaimNow(p.Now)
+	var result db.ClaimResult
+	err := s.withSerializableTx(ctx, func(tx *sql.Tx) error {
+		result = db.ClaimResult{}
+		current, project, err := lockedIssueTx(ctx, tx, p.IssueID, false)
+		if err != nil {
+			return err
+		}
+		result, err = s.claimOwnerTx(ctx, tx, p, current, project)
+		return err
+	})
+	return result, err
+}
+
+// claimOwnerTx writes the assignment and its events from the locked issue.
+func (s *Store) claimOwnerTx(
+	ctx context.Context, tx *sql.Tx, p db.ClaimOwnerParams,
+	current db.Issue, project db.Project,
+) (db.ClaimResult, error) {
+	p.Actor = strings.TrimSpace(p.Actor)
 	now := p.Now
-	if now.IsZero() {
-		now = time.Now()
-	}
-	now = now.UTC()
 	updatedAt := formatStoredTime(now)
 	var newExpiry *time.Time
 	var newExpiryText any
@@ -230,88 +262,84 @@ func (s *Store) ClaimOwner(ctx context.Context, p db.ClaimOwnerParams) (db.Claim
 		newExpiryText = formatStoredTime(expiresOn)
 	}
 
-	var result db.ClaimResult
-	err := s.withSerializableTx(ctx, func(tx *sql.Tx) error {
-		result = db.ClaimResult{}
-		current, project, err := lockedIssueTx(ctx, tx, p.IssueID, false)
-		if err != nil {
-			return err
+	result := db.ClaimResult{Issue: current}
+	var previousOwner *string
+	if current.Owner != nil {
+		owner := *current.Owner
+		previousOwner = &owner
+	}
+	appendEvent := func(eventType, eventActor string, payload map[string]any) error {
+		body, marshalErr := json.Marshal(payload)
+		if marshalErr != nil {
+			return marshalErr
 		}
+		created, insertErr := s.insertEventTx(ctx, tx,
+			issueEventInput(current, project, eventType, eventActor, string(body)))
+		if insertErr == nil {
+			result.Events = append(result.Events, created)
+		}
+		return insertErr
+	}
+
+	if current.Owner != nil && current.AssignmentExpiresOn != nil && !current.AssignmentExpiresOn.After(now) {
+		oldOwner := *current.Owner
+		oldExpiry := formatStoredTime(*current.AssignmentExpiresOn)
+		if _, err := tx.ExecContext(ctx, `UPDATE issues
+			SET owner = NULL, assignment_expires_on = NULL, revision = revision + 1, updated_at = $1
+			WHERE id = $2`, updatedAt, current.ID); err != nil {
+			return result, mapSQLError(err, nil)
+		}
+		if err := appendEvent("issue.assignment_expired", "system", map[string]any{
+			"previous_owner": oldOwner, "owner": nil,
+			"assignment_expires_on": oldExpiry, "updated_at": updatedAt,
+		}); err != nil {
+			return result, err
+		}
+		current.Owner = nil
+		current.AssignmentExpiresOn = nil
+	}
+
+	if p.IfUnowned && current.Owner != nil {
+		result.CurrentOwner = current.Owner
+		return result, db.ErrAlreadyAssigned
+	}
+	if current.Owner != nil && *current.Owner == p.Actor && p.TTL == 0 {
 		result.Issue = current
-		var previousOwner *string
-		if current.Owner != nil {
-			owner := *current.Owner
-			previousOwner = &owner
-		}
-		appendEvent := func(eventType, eventActor string, payload map[string]any) error {
-			body, marshalErr := json.Marshal(payload)
-			if marshalErr != nil {
-				return marshalErr
-			}
-			created, insertErr := s.insertEventTx(ctx, tx,
-				issueEventInput(current, project, eventType, eventActor, string(body)))
-			if insertErr == nil {
-				result.Events = append(result.Events, created)
-			}
-			return insertErr
-		}
+		return result, nil
+	}
+	if current.Owner != nil && *current.Owner != p.Actor && !p.Force {
+		result.CurrentOwner = current.Owner
+		return result, db.ErrAlreadyAssigned
+	}
 
-		if current.Owner != nil && current.AssignmentExpiresOn != nil && !current.AssignmentExpiresOn.After(now) {
-			oldOwner := *current.Owner
-			oldExpiry := formatStoredTime(*current.AssignmentExpiresOn)
-			if _, err := tx.ExecContext(ctx, `UPDATE issues
-				SET owner = NULL, assignment_expires_on = NULL, revision = revision + 1, updated_at = $1
-				WHERE id = $2`, updatedAt, current.ID); err != nil {
-				return mapSQLError(err, nil)
-			}
-			if err := appendEvent("issue.assignment_expired", "system", map[string]any{
-				"previous_owner": oldOwner, "owner": nil,
-				"assignment_expires_on": oldExpiry, "updated_at": updatedAt,
-			}); err != nil {
-				return err
-			}
-			current.Owner = nil
-			current.AssignmentExpiresOn = nil
-		}
-
-		if p.IfUnowned && current.Owner != nil {
-			result.CurrentOwner = current.Owner
-			return db.ErrAlreadyAssigned
-		}
-		if current.Owner != nil && *current.Owner == p.Actor && p.TTL == 0 {
-			result.Issue = current
-			return nil
-		}
-		if current.Owner != nil && *current.Owner != p.Actor && !p.Force {
-			result.CurrentOwner = current.Owner
-			return db.ErrAlreadyAssigned
-		}
-
-		eventType := "issue.assigned"
-		payload := map[string]any{"owner": p.Actor, "updated_at": updatedAt}
-		if newExpiry != nil {
-			payload["assignment_expires_on"] = formatStoredTime(*newExpiry)
-		}
-		if current.Owner != nil && *current.Owner == p.Actor && current.AssignmentExpiresOn != nil {
-			eventType = "issue.assignment_renewed"
-			payload["old_assignment_expires_on"] = formatStoredTime(*current.AssignmentExpiresOn)
-		}
-		if _, err := tx.ExecContext(ctx,
-			`UPDATE issues SET owner = $1, assignment_expires_on = $2, revision = revision + 1, updated_at = $3 WHERE id = $4`,
-			p.Actor, newExpiryText, updatedAt, current.ID); err != nil {
-			return mapSQLError(err, nil)
-		}
-		if err := appendEvent(eventType, p.Actor, payload); err != nil {
-			return err
-		}
-		result.Changed = true
-		result.PreviousOwner = previousOwner
-		result.Issue, err = scanIssue(ctx, tx.QueryRowContext(ctx, issueSelect+` WHERE i.id = $1`, current.ID))
-		if err == nil {
-			result.Event = &result.Events[len(result.Events)-1]
-		}
-		return err
-	})
+	eventType := "issue.assigned"
+	payload := map[string]any{"owner": p.Actor, "updated_at": updatedAt}
+	if p.IdempotencyKey != "" {
+		payload["idempotency_key"] = p.IdempotencyKey
+		payload["idempotency_fingerprint"] = p.IdempotencyFingerprint
+	}
+	if newExpiry != nil {
+		payload["assignment_expires_on"] = formatStoredTime(*newExpiry)
+	}
+	if current.Owner != nil && *current.Owner == p.Actor && current.AssignmentExpiresOn != nil {
+		eventType = "issue.assignment_renewed"
+		payload["old_assignment_expires_on"] = formatStoredTime(*current.AssignmentExpiresOn)
+	}
+	if _, err := tx.ExecContext(ctx,
+		`UPDATE issues SET owner = $1, assignment_expires_on = $2, revision = revision + 1, updated_at = $3 WHERE id = $4`,
+		p.Actor, newExpiryText, updatedAt, current.ID); err != nil {
+		return result, mapSQLError(err, nil)
+	}
+	if err := appendEvent(eventType, p.Actor, payload); err != nil {
+		return result, err
+	}
+	result.Changed = true
+	result.PreviousOwner = previousOwner
+	var err error
+	result.Issue, err = scanIssue(ctx, tx.QueryRowContext(ctx, issueSelect+` WHERE i.id = $1`, current.ID))
+	if err == nil {
+		result.Event = &result.Events[len(result.Events)-1]
+	}
 	return result, err
 }
 
@@ -373,6 +401,11 @@ func (s *Store) closeIssueWithEvents(
 		if err != nil {
 			return err
 		}
+		if s.closeAfterLockStage != nil {
+			if err := s.closeAfterLockStage(ctx); err != nil {
+				return err
+			}
+		}
 		if p.ExpectedProjectID != 0 && current.ProjectID != p.ExpectedProjectID {
 			return db.ErrIssueProjectChanged
 		}
@@ -397,12 +430,21 @@ func (s *Store) closeIssueWithEvents(
 		if hasOpenChildren {
 			return db.ErrOpenChildren
 		}
-		if err := db.CheckEvidenceTargetsTx(ctx, tx, p.Evidence); err != nil {
+		if err := db.CheckEvidenceTargetsTx(ctx, tx, p.Evidence, p.EvidenceChain); err != nil {
 			return err
 		}
 		evidence, err := db.ResolveAttachmentEvidence(current, p.Evidence)
 		if err != nil {
 			return err
+		}
+		if err := db.ValidateFileEvidence(evidence); err != nil {
+			return err
+		}
+		if err := s.checkCloseVerificationTx(ctx, tx, current, p.Reason, evidence, p.VerificationFenceEventID); err != nil {
+			if errors.Is(err, db.ErrConfirmationRequired) || errors.Is(err, db.ErrVerificationStale) {
+				return err
+			}
+			return mapSQLError(err, nil)
 		}
 		closedAt := mutationTimestamp()
 		if _, err := tx.ExecContext(ctx, `UPDATE issues SET status = 'closed', revision = revision + 1, closed_reason = $1,
@@ -423,6 +465,7 @@ func (s *Store) closeIssueWithEvents(
 		body, err := json.Marshal(struct {
 			Reason                 string                 `json:"reason"`
 			ClosedAt               string                 `json:"closed_at"`
+			ActorSubject           string                 `json:"actor_subject,omitempty"`
 			Message                string                 `json:"message,omitempty"`
 			Evidence               []db.Evidence          `json:"evidence,omitempty"`
 			Transcript             *transcript.Transcript `json:"transcript,omitempty"`
@@ -431,7 +474,7 @@ func (s *Store) closeIssueWithEvents(
 			IdempotencyKey         string                 `json:"idempotency_key,omitempty"`
 			IdempotencyFingerprint string                 `json:"idempotency_fingerprint,omitempty"`
 		}{
-			Reason: p.Reason, ClosedAt: closedAt, Message: p.Message, Evidence: evidence,
+			Reason: p.Reason, ClosedAt: closedAt, ActorSubject: db.CloseActorSubject(p.ActorSubject), Message: p.Message, Evidence: evidence,
 			Transcript: p.Transcript,
 			ParentUID:  parentUID, ParentShortID: parentShortID,
 			IdempotencyKey: p.IdempotencyKey, IdempotencyFingerprint: p.IdempotencyFingerprint,
@@ -461,15 +504,10 @@ func (s *Store) closeIssueWithEvents(
 		if len(auditEvents) > 0 {
 			lastEventID = auditEvents[len(auditEvents)-1].ID
 		}
-		if p.Reason == "done" && current.RecurrenceID != nil && current.OccurrenceKey != nil {
-			if _, err := s.materializeNextTx(
-				ctx, tx, *current.RecurrenceID, *current.OccurrenceKey, p.Actor,
-			); err != nil {
-				return fmt.Errorf("materialize next recurrence: %w", err)
-			}
-			generated, err := eventsAfterTx(ctx, tx, lastEventID)
+		if p.Reason == "done" {
+			generated, err := s.advanceRecurrenceTx(ctx, tx, current, p.Actor, lastEventID)
 			if err != nil {
-				return fmt.Errorf("load recurrence materialization events: %w", err)
+				return err
 			}
 			events = append(events, generated...)
 		}
@@ -497,14 +535,57 @@ func (s *Store) closeIssueWithEvents(
 	return issue, events, changed, err
 }
 
-// ReopenIssue clears close state; an already-open issue is a no-op.
-func (s *Store) ReopenIssue(ctx context.Context, issueID int64, actor string) (db.Issue, *db.Event, bool, error) {
-	return s.transitionIssue(ctx, issueID, actor, false)
+func (s *Store) checkCloseVerificationTx(
+	ctx context.Context,
+	tx *sql.Tx,
+	current db.Issue,
+	reason string,
+	evidence []db.Evidence,
+	fenceEventID *int64,
+) error {
+	bind := func(n int) string { return fmt.Sprintf("$%d", n) }
+	if fenceEventID == nil {
+		return db.CheckCloseVerificationTx(ctx, tx, current, reason, evidence, nil, `(payload::jsonb->>'from_project_uid')`, bind)
+	}
+	// Acquire the event sequence lock before checking the fence and keep it
+	// through close commit. Every concurrent event writer and purge holds this
+	// lock before committing, so reading the fence on a fresh READ COMMITTED
+	// connection sees all mutations committed after this transaction's
+	// serializable snapshot began and prevents new ones until close commits.
+	if err := lockEventSequenceTx(ctx, tx); err != nil {
+		return err
+	}
+	if s.eventClockDB == nil {
+		return errors.New("postgres event clock reader is unavailable")
+	}
+	reader, err := s.eventClockDB.BeginTx(ctx, &sql.TxOptions{Isolation: sql.LevelReadCommitted, ReadOnly: true})
+	if err != nil {
+		return err
+	}
+	defer func() { _ = reader.Rollback() }()
+	if _, err := reader.ExecContext(ctx, `LOCK TABLE events IN ACCESS SHARE MODE NOWAIT`); err != nil {
+		return err
+	}
+	if err := db.CheckCloseVerificationTx(ctx, reader, current, reason, evidence, fenceEventID, `(payload::jsonb->>'from_project_uid')`, bind); err != nil {
+		return err
+	}
+	return reader.Commit()
 }
 
-// SoftDeleteIssue hides an issue while retaining all dependent state.
-func (s *Store) SoftDeleteIssue(ctx context.Context, issueID int64, actor string) (db.Issue, *db.Event, bool, error) {
-	return s.transitionIssue(ctx, issueID, actor, true)
+// ReopenIssue clears close state; an already-open issue is a no-op.
+func (s *Store) ReopenIssue(ctx context.Context, issueID int64, actor string) (db.Issue, *db.Event, bool, error) {
+	return s.transitionIssue(ctx, issueID, actor, "", nil, false)
+}
+
+// ReopenIssueGuarded clears close state with an optional revision guard.
+func (s *Store) ReopenIssueGuarded(ctx context.Context, p db.ReopenIssueParams) (db.Issue, *db.Event, bool, error) {
+	return s.transitionIssue(ctx, p.IssueID, p.Actor, "", p.IfMatchRev, false)
+}
+
+// SoftDeleteIssue hides an issue while retaining all dependent state. A
+// non-empty reason is recorded on its issue.soft_deleted event.
+func (s *Store) SoftDeleteIssue(ctx context.Context, issueID int64, actor, reason string) (db.Issue, *db.Event, bool, error) {
+	return s.transitionIssue(ctx, issueID, actor, reason, nil, true)
 }
 
 // RestoreIssue makes a soft-deleted issue visible again.
@@ -542,7 +623,7 @@ func (s *Store) RestoreIssue(ctx context.Context, issueID int64, actor string) (
 	return issue, event, changed, err
 }
 
-func (s *Store) transitionIssue(ctx context.Context, issueID int64, actor string, deleteIssue bool) (db.Issue, *db.Event, bool, error) {
+func (s *Store) transitionIssue(ctx context.Context, issueID int64, actor, deleteReason string, ifMatchRev *int64, deleteIssue bool) (db.Issue, *db.Event, bool, error) {
 	var issue db.Issue
 	var event *db.Event
 	var changed bool
@@ -551,6 +632,14 @@ func (s *Store) transitionIssue(ctx context.Context, issueID int64, actor string
 		current, project, err := lockedIssueTx(ctx, tx, issueID, deleteIssue)
 		if err != nil {
 			return err
+		}
+		if ifMatchRev != nil && *ifMatchRev != current.Revision {
+			return &db.RevisionConflictError{CurrentRevision: current.Revision}
+		}
+		if deleteIssue {
+			if err := publications.EnsureNoPending(ctx, tx, current.ProjectID, current.ID); err != nil {
+				return err
+			}
 		}
 		if deleteIssue && current.DeletedAt != nil || !deleteIssue && current.Status == "open" {
 			issue = current
@@ -573,6 +662,9 @@ func (s *Store) transitionIssue(ctx context.Context, issueID int64, actor string
 		if deleteIssue {
 			eventType = "issue.soft_deleted"
 			payload = map[string]any{"deleted_at": at}
+			if deleteReason != "" {
+				payload["reason"] = deleteReason
+			}
 			statement = `UPDATE issues SET deleted_at = $1, updated_at = $1 WHERE id = $2`
 		}
 		if _, err := tx.ExecContext(ctx, statement, at, current.ID); err != nil {

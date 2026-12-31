@@ -55,10 +55,11 @@ export interface KataFixture {
     credentials: BrowserCredentials,
     input: Record<string, unknown> & { title: string },
   ): Promise<SeededIssue>
+  seedLogbook(first?: number): void
   restart(): Promise<void>
   restartReadonly(): Promise<void>
   restartIdentity(enabled?: boolean): Promise<void>
-  prepareSyncDiagnostic(): Promise<void>
+  prepareSyncDiagnostic(name?: string): Promise<void>
   recordSyncDiagnosticError(): void
   clearSyncDiagnosticError(): void
   runSyncDiagnostic(shell: 'bash' | 'pwsh', command: string, legacy?: boolean): string
@@ -103,6 +104,20 @@ export const test = base.extend<{ kata: KataFixture; diagnosticKata: KataFixture
 
 export { expect }
 
+export async function storedCredentials(page: Page): Promise<BrowserCredentials> {
+  const credentials = await page.evaluate(() => {
+    const value = sessionStorage.getItem('kata.web.session.v1')
+    if (!value) return null
+    const parsed = JSON.parse(value) as { session?: unknown; csrf?: unknown }
+    return {
+      session: typeof parsed.session === 'string' ? parsed.session : '',
+      csrf: typeof parsed.csrf === 'string' ? parsed.csrf : '',
+    }
+  })
+  if (!credentials?.session || !credentials.csrf) throw new Error('browser session was not stored')
+  return credentials
+}
+
 async function startProductionFixture(): Promise<RunningFixture> {
   const binary = process.env.KATA_WEB_E2E_BINARY
   if (!binary) throw new Error('shared browser test daemon binary is unavailable')
@@ -113,7 +128,7 @@ async function startProductionFixture(): Promise<RunningFixture> {
   const remoteWorkspace = join(root, 'remote-workspace')
   await Promise.all([mkdir(home), mkdir(workspace), mkdir(remoteHome), mkdir(remoteWorkspace)])
 
-  const environment = {
+  const environment: NodeJS.ProcessEnv = {
     ...createDevChildEnvironment(process.env, {
       home,
       workspace,
@@ -214,8 +229,33 @@ listen = "127.0.0.1:${port}"
     origin,
     projectID: project.id,
     projectUID: project.uid,
-    async prepareSyncDiagnostic() {
-      const name = `spoke \\"project"’s'\\`
+    seedLogbook(first = 1) {
+      const database = new DatabaseSync(join(home, 'kata.db'))
+      try {
+        // The search triggers call kata_fold, which only the daemon registers.
+        // Lowercasing matches it for these ASCII rows.
+        database.function('kata_fold', { deterministic: true }, (text) =>
+          typeof text === 'string' ? text.toLowerCase() : null,
+        )
+        database.exec(`WITH RECURSIVE rows(n) AS (VALUES(${first}) UNION ALL SELECT n+1 FROM rows WHERE n<1001)
+          INSERT INTO issues(uid, project_id, short_id, title, status, closed_reason, closed_at, author)
+          SELECT printf('%026d', n), ${project.id}, printf('%04d', n), printf('Completed %04d', n),
+                 'closed', 'done', strftime('%Y-%m-%dT12:00:00Z', '2023-01-01', '+' || n || ' days'), 'user-a'
+          FROM rows;
+          INSERT INTO issues(uid, project_id, short_id, title, status, closed_reason, closed_at, author)
+          SELECT '0000000000000000000000ABCD', id, 'abcd', 'Other project close',
+                 'closed', 'done', '2026-01-01T12:00:00Z', 'user-a'
+          FROM projects WHERE name='example-inbox';
+          UPDATE issues SET closed_at=(SELECT closed_at FROM issues WHERE short_id='0902')
+            WHERE short_id='0901' AND project_id=${project.id};
+          INSERT INTO links(from_issue_id,to_issue_id,from_issue_uid,to_issue_uid,type,author)
+            SELECT c.id,p.id,c.uid,p.uid,'parent','user-a' FROM issues c, issues p
+            WHERE c.short_id='0901' AND p.short_id='0902' AND c.project_id=${project.id} AND p.project_id=${project.id}`)
+      } finally {
+        database.close()
+      }
+    },
+    async prepareSyncDiagnostic(name = `spoke \\"project"’s'\\`) {
       run(binary, ['projects', 'rename', 'example-project', name], workspace, environment)
     },
     recordSyncDiagnosticError() {
@@ -281,18 +321,7 @@ listen = "127.0.0.1:${port}"
     async launch(page, route = '/kata?view=all-open') {
       await page.goto(`${origin}${route}`)
       await expect(page.getByRole('region', { name: 'Kata workspace' })).toBeVisible()
-      const credentials = await page.evaluate(() => {
-        const value = sessionStorage.getItem('kata.web.session.v1')
-        if (!value) return null
-        const parsed = JSON.parse(value) as { session?: unknown; csrf?: unknown }
-        return {
-          session: typeof parsed.session === 'string' ? parsed.session : '',
-          csrf: typeof parsed.csrf === 'string' ? parsed.csrf : '',
-        }
-      })
-      if (!credentials?.session || !credentials.csrf)
-        throw new Error('browser session was not stored')
-      return credentials
+      return storedCredentials(page)
     },
     async loginOwner(page, route) {
       const login = await page.request.post(`${origin}/api/v1/ui/session/login`, {

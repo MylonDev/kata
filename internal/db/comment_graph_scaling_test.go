@@ -5,6 +5,7 @@ import (
 	"database/sql/driver"
 	"fmt"
 	"os"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -26,7 +27,7 @@ func TestSelectedCommentGraphWorkIgnoresUnrelatedBodies(t *testing.T) {
 					`CREATE TABLE projects(id INTEGER PRIMARY KEY,uid TEXT,name TEXT,deleted_at TEXT)`,
 					`CREATE TABLE issues(id INTEGER PRIMARY KEY,uid TEXT,short_id TEXT,project_id INTEGER,deleted_at TEXT)`,
 					`CREATE TABLE comments(id INTEGER PRIMARY KEY,uid TEXT,issue_id INTEGER,author TEXT,body TEXT,created_at TEXT,teammate TEXT,reply_to_uid TEXT,reply_kind TEXT,edited_at TEXT)`,
-					`CREATE TABLE events(type TEXT,related_issue_uid TEXT,payload TEXT)`,
+					`CREATE TABLE events(uid TEXT,origin_instance_uid TEXT,type TEXT,issue_uid TEXT,related_issue_uid TEXT,hlc_physical_ms INTEGER,hlc_counter INTEGER,created_at TEXT,payload TEXT)`,
 					`CREATE TABLE purge_log(issue_uid TEXT)`,
 					`INSERT INTO projects VALUES(1,'01M40000000000000000000001','example-project',NULL)`,
 					`INSERT INTO issues VALUES(1,'01M40000000000000000000002','0002',1,NULL),(2,'01M40000000000000000000003','0003',1,NULL)`,
@@ -64,7 +65,7 @@ func TestSelectedCommentGraphWorkIgnoresUnrelatedBodies(t *testing.T) {
 					graph, err := ReadCommentGraphTx(ctx, tx, CommentGraphQuery{ProjectID: 1, SelectedIssueID: 1, Reference: reference},
 						func(int) string { return "?" },
 						func(value string) (time.Time, error) { return time.Parse(time.RFC3339Nano, value) },
-						`json_extract(e.payload,'$.reply_to_uid')`, "NULL")
+						`json_extract(e.payload,'$.reply_to_uid')`, SQLiteCommentUIDExpr, "NULL", nil)
 					require.NoError(t, err)
 					require.Equal(t, "01M40000000000000000000004", graph.Comments[0].Comment.UID)
 					if reference == nil {
@@ -77,9 +78,9 @@ func TestSelectedCommentGraphWorkIgnoresUnrelatedBodies(t *testing.T) {
 							require.Equal(t, singleCommentSuffixArgs, suffixArgs, "suffix lookup arguments stay fixed as selected comments grow")
 						}
 						require.ElementsMatch(t, expected, graph.CommentUIDsByProject[1])
-						require.LessOrEqual(t, work.rows, 2*selected+1, "handle rows stay bounded as unrelated comments grow")
+						require.LessOrEqual(t, work.rows, 3*selected+1, "handle and contributor rows stay bounded as unrelated comments grow")
 						require.Equal(t, 22*selected, work.bodyBytes, "unrelated bodies must not be consumed and discarded")
-						require.LessOrEqual(t, work.queries, 2, "unrelated pending targets must not trigger endpoint lookups")
+						require.LessOrEqual(t, work.queries, 3, "unrelated pending targets must not trigger endpoint lookups")
 					} else {
 						require.Len(t, graph.Comments, 1)
 						require.Zero(t, work.bodyBytes)
@@ -105,7 +106,7 @@ func TestReadCommentGraphPendingTargetWork(t *testing.T) {
 			`CREATE TABLE projects(id INTEGER PRIMARY KEY,uid TEXT,name TEXT,deleted_at TEXT)`,
 			`CREATE TABLE issues(id INTEGER PRIMARY KEY,uid TEXT,short_id TEXT,project_id INTEGER,deleted_at TEXT)`,
 			`CREATE TABLE comments(id INTEGER PRIMARY KEY,uid TEXT,issue_id INTEGER,author TEXT,body TEXT,created_at TEXT,teammate TEXT,reply_to_uid TEXT,reply_kind TEXT,edited_at TEXT)`,
-			`CREATE TABLE events(type TEXT,related_issue_uid TEXT,payload TEXT)`,
+			`CREATE TABLE events(uid TEXT,origin_instance_uid TEXT,type TEXT,issue_uid TEXT,related_issue_uid TEXT,hlc_physical_ms INTEGER,hlc_counter INTEGER,created_at TEXT,payload TEXT)`,
 			`CREATE TABLE purge_log(issue_uid TEXT)`,
 			`INSERT INTO projects VALUES(1,'01M40000000000000000000001','example-project',NULL)`,
 			`INSERT INTO issues VALUES(1,'01M40000000000000000000002','0002',1,NULL)`,
@@ -127,7 +128,7 @@ func TestReadCommentGraphPendingTargetWork(t *testing.T) {
 		graph, err := ReadCommentGraphTx(ctx, tx, CommentGraphQuery{ProjectID: 1, SelectedIssueID: 1},
 			func(int) string { return "?" },
 			func(value string) (time.Time, error) { return time.Parse(time.RFC3339Nano, value) },
-			`json_extract(e.payload,'$.reply_to_uid')`, "NULL")
+			`json_extract(e.payload,'$.reply_to_uid')`, SQLiteCommentUIDExpr, "NULL", nil)
 		require.NoError(t, err)
 		require.Len(t, graph.Comments, replies)
 		require.Equal(t, map[string]CommentGraphTarget{targetUID: {Status: "pending"}}, graph.Targets)
@@ -157,7 +158,7 @@ func TestSelectedCommentGraphUsesLookupIndexes(t *testing.T) {
 		`INSERT INTO issues(id,uid,short_id,project_id,title,author) VALUES(1,'01M40000000000000000000002','0002',1,'Selected','worker')`,
 		`INSERT INTO comments(uid,issue_id,author,body) VALUES('01M40000000000000000000004',1,'worker','Selected comment')`,
 		`INSERT INTO comments(uid,issue_id,author,body) VALUES('01M40000000000000000000005',1,'worker','Second comment'),('01M40000000000000000000006',1,'worker','Third comment')`,
-		`WITH RECURSIVE n(x) AS (VALUES(1000) UNION ALL SELECT x+1 FROM n WHERE x<1999) INSERT INTO issues(id,uid,short_id,project_id,title,author) SELECT x,printf('01M4%022d',x),printf('%04d',x),1,'Other','worker' FROM n`,
+		`WITH RECURSIVE n(x) AS (VALUES(1000) UNION ALL SELECT x+1 FROM n WHERE x<1050) INSERT INTO issues(id,uid,short_id,project_id,title,author) SELECT x,printf('01M4%022d',x),printf('%04d',x),1,'Other','worker' FROM n`,
 		`INSERT INTO comments(uid,issue_id,author,body) VALUES('01m40000000000000000abcdef',1,'worker','Target')`,
 		`INSERT INTO comments(uid,issue_id,author,body) SELECT printf('01M5%022d',id),id,'worker','Unrelated' FROM issues WHERE id>=1000`,
 	} {
@@ -172,7 +173,12 @@ func TestSelectedCommentGraphUsesLookupIndexes(t *testing.T) {
 		{
 			name:    "selected issue",
 			query:   CommentGraphQuery{ProjectID: 1, SelectedIssueID: 1},
-			indexes: []string{"idx_comments_reply_to", "idx_comments_uid_handle"},
+			indexes: []string{"idx_comments_reply_to", "idx_comments_uid_handle", "idx_events_issue_uid_id"},
+		},
+		{
+			name:    "selected issue with verdict closure",
+			query:   CommentGraphQuery{ProjectID: 1, SelectedIssueID: 1, VerdictClosure: true},
+			indexes: []string{"idx_comments_reply_to", "idx_comments_uid_handle", "idx_events_issue_uid_id"},
 		},
 		{
 			name:    "full UID reference",
@@ -199,7 +205,7 @@ func TestSelectedCommentGraphUsesLookupIndexes(t *testing.T) {
 			graph, err := ReadCommentGraphTx(ctx, tx, tc.query,
 				func(int) string { return "?" },
 				func(value string) (time.Time, error) { return time.Parse(time.RFC3339Nano, value) },
-				`json_extract(e.payload,'$.reply_to_uid')`, "NULL")
+				`json_extract(e.payload,'$.reply_to_uid')`, SQLiteCommentUIDExpr, "NULL", nil)
 			require.NoError(t, err)
 			if tc.query.Reference != nil {
 				require.Len(t, graph.Comments, 1)
@@ -220,7 +226,20 @@ func TestSelectedCommentGraphUsesLookupIndexes(t *testing.T) {
 				}
 				require.NoError(t, rows.Err())
 				require.NoError(t, rows.Close())
+				if tc.query.VerdictClosure && index < 2 {
+					start := slices.Index(plan, "RECURSIVE STEP")
+					require.NotEqual(t, -1, start)
+					end := slices.Index(plan[start+1:], "SCAN selected")
+					if index == 1 {
+						end = slices.Index(plan[start+1:], "SCAN chain")
+					}
+					require.NotEqual(t, -1, end)
+					require.Contains(t, strings.Join(plan[start+1:start+1+end], "\n"), "USING INDEX idx_comments_reply_to (reply_to_uid=?)")
+				}
 				require.Contains(t, strings.Join(plan, "\n"), "INDEX "+tc.indexes[index])
+				if tc.query.VerdictClosure && index == 0 {
+					require.NotContains(t, strings.Join(plan, "\n"), "idx_issues_project_updated")
+				}
 				if tc.query.Reference != nil {
 					require.NotContains(t, strings.Join(plan, "\n"), "idx_comments_issue")
 				}

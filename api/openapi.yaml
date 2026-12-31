@@ -121,6 +121,46 @@ components:
         - identity
         - kind
       type: object
+    AllCronJobsResponseBody:
+      additionalProperties: true
+      properties:
+        jobs:
+          items:
+            $ref: "#/components/schemas/CronJob"
+          type: array
+        last_runs:
+          additionalProperties:
+            $ref: "#/components/schemas/CronRun"
+          description: Each listed job's latest run by creation time, then UID, keyed by job UID; a job that never ran has no entry
+          type: object
+        projects:
+          items:
+            $ref: "#/components/schemas/CronFleetProject"
+          type: array
+      required:
+        - jobs
+        - last_runs
+        - projects
+      type: object
+    AllCronRunsResponseBody:
+      additionalProperties: true
+      properties:
+        filters:
+          $ref: "#/components/schemas/CronRunFilters"
+        next_before_uid:
+          type: string
+        projects:
+          items:
+            $ref: "#/components/schemas/CronFleetProject"
+          type: array
+        runs:
+          items:
+            $ref: "#/components/schemas/CronRun"
+          type: array
+      required:
+        - runs
+        - projects
+      type: object
     ArtifactIdentity:
       additionalProperties: true
       properties:
@@ -195,6 +235,8 @@ components:
           type: string
         origin:
           type: string
+        sha256:
+          type: string
         size:
           format: int64
           type: integer
@@ -232,6 +274,8 @@ components:
           type: string
         time:
           type: string
+        transcript:
+          $ref: "#/components/schemas/TranscriptResponse"
       required:
         - time
         - actor
@@ -252,6 +296,11 @@ components:
     AuthInfoOut:
       additionalProperties: true
       properties:
+        access:
+          enum:
+            - read
+            - write
+          type: string
         actor:
           type: string
         allowed_actions:
@@ -272,6 +321,41 @@ components:
       required:
         - kind
       type: object
+    BeatCronRuntimeBody:
+      additionalProperties: false
+      properties:
+        actor:
+          type: string
+        adapter:
+          type: string
+        adapter_version:
+          type: string
+        interval_seconds:
+          default: 60
+          format: int64
+          maximum: 3600
+          minimum: 10
+          type: integer
+        label:
+          type: string
+        state:
+          default: active
+          enum:
+            - active
+            - stopping
+          type: string
+      required:
+        - label
+        - adapter
+      type: object
+    BeatCronRuntimeResponseBody:
+      additionalProperties: true
+      properties:
+        runtime:
+          $ref: "#/components/schemas/Runtime"
+      required:
+        - runtime
+      type: object
     BindExternalRootRequestBody:
       additionalProperties: false
       properties:
@@ -286,6 +370,17 @@ components:
       required:
         - connector
         - external
+      type: object
+    BlockingCycle:
+      additionalProperties: true
+      properties:
+        path:
+          description: The first issue blocks the second via the added link. Each issue blocks the next, and the last blocks the first.
+          items:
+            $ref: "#/components/schemas/IssueRef"
+          type: array
+      required:
+        - path
       type: object
     CaptureTelemetryEventRequestBody:
       additionalProperties: false
@@ -375,6 +470,9 @@ components:
           type: string
         purpose:
           type: string
+        queued_age_seconds:
+          format: int64
+          type: integer
         reason:
           type: string
         ttl_seconds:
@@ -401,6 +499,171 @@ components:
       required:
         - granted
         - holder
+      type: object
+    ClaimNextReadyIssueRequestBody:
+      additionalProperties: false
+      properties:
+        actor:
+          type: string
+        exclude_labels:
+          items:
+            type: string
+          type: array
+        labels:
+          items:
+            type: string
+          type: array
+        ttl_seconds:
+          format: int64
+          maximum: 86400
+          minimum: 60
+          type: integer
+      required:
+        - ttl_seconds
+      type: object
+    ClaimNextReadyIssueResponseBody:
+      additionalProperties: true
+      properties:
+        changed:
+          type: boolean
+        held:
+          description: True if the issue was open and its unexpired owner was the caller's actor name when the daemon answered, even if it was released or expired and claimed again under that name. Concurrent runs that need to tell their claims apart should use different actor names. Start work only when it is true. The issue can still be reassigned before the reply arrives.
+          type: boolean
+        issue:
+          additionalProperties: true
+          properties:
+            accountable_actor:
+              type: string
+            assignment_expires_on:
+              format: date-time
+              type: string
+            author:
+              type: string
+            authority_uid:
+              type: string
+            blocked:
+              type: boolean
+            blocked_by:
+              items:
+                $ref: "#/components/schemas/LinkPeer"
+              type: array
+            blocks:
+              items:
+                $ref: "#/components/schemas/LinkPeer"
+              type: array
+            body:
+              type: string
+            child_counts:
+              $ref: "#/components/schemas/ChildCounts"
+            closed_at:
+              format: date-time
+              type: string
+            closed_reason:
+              type: string
+            content_revision:
+              format: int64
+              type: integer
+            created_at:
+              format: date-time
+              type: string
+            deadline_on_date:
+              description: deadline_on as a YYYY-MM-DD calendar date; date-only values keep their written date; other values use their saved zone, then the issue timezone, then the daemon timezone, then UTC; omitted when deadline_on is absent or unreadable.
+              type: string
+            deleted_at:
+              format: date-time
+              type: string
+            id:
+              format: int64
+              type: integer
+            labels:
+              items:
+                type: string
+              type: array
+            metadata:
+              additionalProperties: true
+              type: object
+            occurrence_key:
+              type: string
+            oversized:
+              description: Set on a compact row too large to send whole; the row then carries only the issue's identity and status.
+              type: boolean
+            owner:
+              type: string
+            parent:
+              $ref: "#/components/schemas/LinkPeer"
+            priority:
+              format: int64
+              type: integer
+            project_id:
+              format: int64
+              type: integer
+            project_uid:
+              type: string
+            qualified_id:
+              type: string
+            recurrence_id:
+              format: int64
+              type: integer
+            related:
+              items:
+                $ref: "#/components/schemas/LinkPeer"
+              type: array
+            revision:
+              format: int64
+              type: integer
+            scheduled_on_date:
+              description: scheduled_on as a YYYY-MM-DD calendar date; date-only values keep their written date; other values use their saved zone, then the issue timezone, then (for a recurring occurrence without one) the recurrence timezone, then the daemon timezone, then UTC; omitted when scheduled_on is absent or unreadable.
+              type: string
+            short_id:
+              type: string
+            source_actor:
+              type: string
+            status:
+              type: string
+            successor:
+              $ref: "#/components/schemas/IssueRef"
+              description: "For an issue closed as duplicate or superseded: the issue its close names, when the caller may see it."
+            teammate:
+              type: string
+            title:
+              type: string
+            uid:
+              type: string
+            updated_at:
+              format: date-time
+              type: string
+            verification:
+              enum:
+                - verified
+                - pending
+                - legacy
+              type: string
+            web_url:
+              description: Browser URL for this issue in the owning daemon.
+              type: string
+          required:
+            - qualified_id
+            - id
+            - uid
+            - project_id
+            - short_id
+            - title
+            - body
+            - status
+            - author
+            - metadata
+            - revision
+            - content_revision
+            - created_at
+            - updated_at
+          type:
+            - object
+            - "null"
+          x-omitempty: false
+      required:
+        - held
+        - issue
+        - changed
       type: object
     ClaimPrincipalOut:
       additionalProperties: true
@@ -469,6 +732,9 @@ components:
           type: string
         lease:
           $ref: "#/components/schemas/IssueClaimOut"
+        timed_claim_actor:
+          description: Actor the hub assigns to a forwarded timed claim.
+          type: string
       required:
         - held
         - holder
@@ -542,11 +808,51 @@ components:
         transcript_selection:
           $ref: "#/components/schemas/TranscriptSelection"
       type: object
+    CollisionItem:
+      additionalProperties: true
+      properties:
+        at:
+          format: date-time
+          type: string
+        local:
+          type: string
+        occurrences:
+          format: int64
+          type: integer
+        peer_count:
+          format: int64
+          type: integer
+        peers:
+          items:
+            $ref: "#/components/schemas/CollisionPeer"
+          type: array
+      required:
+        - at
+        - local
+        - occurrences
+        - peer_count
+        - peers
+      type: object
+    CollisionPeer:
+      additionalProperties: true
+      properties:
+        name:
+          type: string
+        uid:
+          type: string
+      required:
+        - uid
+        - name
+      type: object
     Comment:
       additionalProperties: true
       properties:
         accountable_actor:
           type: string
+        attributed_teammate:
+          type:
+            - string
+            - "null"
         author:
           type: string
         authority_uid:
@@ -592,6 +898,10 @@ components:
     CommentLink:
       additionalProperties: true
       properties:
+        attributed_teammate:
+          type:
+            - string
+            - "null"
         author:
           type: string
         body:
@@ -631,6 +941,10 @@ components:
       properties:
         accountable_actor:
           type: string
+        attributed_teammate:
+          type:
+            - string
+            - "null"
         author:
           type: string
         authority_uid:
@@ -749,6 +1063,18 @@ components:
       required:
         - key_id
       type: object
+    ConfirmedClaim:
+      additionalProperties: true
+      properties:
+        comment:
+          type: string
+        confirmations:
+          format: int64
+          type: integer
+      required:
+        - comment
+        - confirmations
+      type: object
     ConnectFederationBridgeRequestBody:
       additionalProperties: false
       properties:
@@ -771,7 +1097,7 @@ components:
           description: Daemon environment variable holding the signing secret.
           type: string
         signing_key_file:
-          description: Absolute path of an owner-only signing secret file on the daemon.
+          description: Absolute or ~/ path of an owner-only signing secret file on the daemon.
           type: string
         signing_key_id:
           type: string
@@ -870,6 +1196,9 @@ components:
           type: integer
         capabilities:
           type: string
+        certificate:
+          description: PEM certificates to trust instead of system roots for this HTTPS hub.
+          type: string
         hub_project_id:
           format: int64
           type: integer
@@ -909,6 +1238,11 @@ components:
           type: integer
         binding:
           $ref: "#/components/schemas/FederationBindingOut"
+        moved_issues:
+          description: Issues that moved to another local project while this project was disconnected. They stay there and do not sync with the hub.
+          items:
+            $ref: "#/components/schemas/FederationMovedIssueOut"
+          type: array
         project:
           $ref: "#/components/schemas/ProjectOut"
       required:
@@ -951,6 +1285,23 @@ components:
           items:
             $ref: "#/components/schemas/CreateInitialLinkBody"
           type: array
+        lookalike_body:
+          description: "ignore: the body is fixed client text, so the look-alike check compares titles only."
+          enum:
+            - ignore
+            - ""
+          type: string
+        lookalike_exclude_labels:
+          description: Issues carrying any of these labels are left out of the look-alike check.
+          items:
+            type: string
+          type: array
+        lookalikes:
+          description: "report: create the issue and return look-alikes in the response instead of refusing with duplicate_candidates."
+          enum:
+            - report
+            - ""
+          type: string
         metadata:
           additionalProperties: true
           type: object
@@ -1043,6 +1394,11 @@ components:
     CreateTokenRequestBody:
       additionalProperties: false
       properties:
+        access:
+          enum:
+            - read
+            - write
+          type: string
         actor:
           type: string
         expires_in_seconds:
@@ -1071,18 +1427,72 @@ components:
         - token
         - plaintext
       type: object
+    CronAccess:
+      additionalProperties: true
+      properties:
+        define:
+          type: boolean
+        observe:
+          type: boolean
+      required:
+        - define
+        - observe
+      type: object
+    CronAccessResponseBody:
+      additionalProperties: true
+      properties:
+        event:
+          $ref: "#/components/schemas/Event"
+        policy:
+          $ref: "#/components/schemas/ProjectCronAccessPolicy"
+      required:
+        - policy
+      type: object
     CronCapabilitiesResponseBody:
       additionalProperties: true
       properties:
+        access:
+          $ref: "#/components/schemas/CronAccess"
+        controls:
+          items:
+            type: string
+          type: array
         event_features:
           items:
             type: string
           type: array
+        execution:
+          $ref: "#/components/schemas/CronExecutionPolicy"
+        project_pause:
+          additionalProperties: true
+          properties:
+            invalid:
+              type: boolean
+            paused_at:
+              format: date-time
+              type: string
+            paused_by:
+              type: string
+            reason:
+              type: string
+          required:
+            - reason
+          type:
+            - object
+            - "null"
+        project_revision:
+          format: int64
+          type: integer
         project_uid:
           type: string
+        usage:
+          $ref: "#/components/schemas/CronUsageSource"
       required:
+        - project_revision
         - project_uid
         - event_features
+        - project_pause
+        - access
       type: object
     CronDefinitionActionBody:
       additionalProperties: false
@@ -1093,6 +1503,183 @@ components:
           type: string
       required:
         - expected_event_uid
+      type: object
+    CronDefinitionVersion:
+      additionalProperties: true
+      properties:
+        actor:
+          type:
+            - string
+            - "null"
+        current:
+          type: boolean
+        definition:
+          additionalProperties: true
+          type:
+            - object
+            - "null"
+        definition_hlc:
+          $ref: "#/components/schemas/HLC"
+        deleted_at:
+          format: date-time
+          type: string
+        event_uid:
+          type: string
+        name:
+          type: string
+        operation:
+          type: string
+        updated_at:
+          format: date-time
+          type: string
+      required:
+        - event_uid
+        - operation
+        - actor
+        - definition_hlc
+        - name
+        - definition
+        - updated_at
+        - current
+      type: object
+    CronDispatchExplanation:
+      additionalProperties: true
+      properties:
+        evaluated_at:
+          format: date-time
+          type: string
+        gate:
+          $ref: "#/components/schemas/RecurringExplanation"
+        job_uid:
+          type: string
+        last:
+          additionalProperties: true
+          properties:
+            at:
+              format: date-time
+              type: string
+            definition_event_uid:
+              type: string
+            delivered:
+              format: int64
+              type: integer
+            detail:
+              type: string
+            more:
+              type: boolean
+            reason:
+              type: string
+          required:
+            - at
+            - definition_event_uid
+            - reason
+            - delivered
+            - more
+          type:
+            - object
+            - "null"
+          x-omitempty: false
+        last_non_idle:
+          additionalProperties: true
+          properties:
+            at:
+              format: date-time
+              type: string
+            definition_event_uid:
+              type: string
+            delivered:
+              format: int64
+              type: integer
+            detail:
+              type: string
+            more:
+              type: boolean
+            reason:
+              type: string
+          required:
+            - at
+            - definition_event_uid
+            - reason
+            - delivered
+            - more
+          type:
+            - object
+            - "null"
+          x-omitempty: false
+        observing_since:
+          format: date-time
+          type: string
+      required:
+        - job_uid
+        - evaluated_at
+        - gate
+        - last
+        - last_non_idle
+      type: object
+    CronExecutionPolicy:
+      additionalProperties: true
+      properties:
+        member_actor:
+          type: string
+        mode:
+          enum:
+            - none
+            - owned
+            - all
+          type: string
+        replica:
+          type: boolean
+        source:
+          enum:
+            - local
+            - replica_default
+            - project
+          type: string
+      required:
+        - replica
+        - mode
+        - source
+      type: object
+    CronFleetProject:
+      additionalProperties: true
+      properties:
+        id:
+          format: int64
+          type: integer
+        name:
+          type: string
+        uid:
+          type: string
+      required:
+        - id
+        - uid
+        - name
+      type: object
+    CronGrant:
+      additionalProperties: false
+      properties:
+        mode:
+          type: string
+        team_uids:
+          items:
+            type: string
+          type: array
+      required:
+        - mode
+        - team_uids
+      type: object
+    CronGrantResponse:
+      additionalProperties: true
+      properties:
+        mode:
+          type: string
+        team_uids:
+          items:
+            type: string
+          type: array
+      required:
+        - mode
+        - team_uids
       type: object
     CronJob:
       additionalProperties: true
@@ -1111,6 +1698,8 @@ components:
         deleted_at:
           format: date-time
           type: string
+        delivery:
+          $ref: "#/components/schemas/CronJobDelivery"
         id:
           format: int64
           type: integer
@@ -1127,8 +1716,14 @@ components:
         updated_at:
           format: date-time
           type: string
+        updated_by:
+          description: Actor of the winning definition event, or null when that event is not held locally.
+          type:
+            - string
+            - "null"
       required:
         - definition
+        - updated_by
         - id
         - uid
         - project_id
@@ -1228,6 +1823,79 @@ components:
         - overlap
         - catchup
       type: object
+    CronJobDelivery:
+      additionalProperties: true
+      properties:
+        anchor:
+          format: date-time
+          type: string
+        authority:
+          type: string
+        delivers_here:
+          type: boolean
+        error:
+          type: string
+        evaluated_at:
+          format: date-time
+          type: string
+        last_child:
+          $ref: "#/components/schemas/RecurringChild"
+        next_due_at:
+          format: date-time
+          type: string
+        pending:
+          $ref: "#/components/schemas/RecurringDeliveryPending"
+        reason:
+          type: string
+        scan:
+          $ref: "#/components/schemas/RecurringDeliveryScan"
+        state:
+          type: string
+        through:
+          format: date-time
+          type: string
+      required:
+        - state
+        - authority
+        - delivers_here
+        - evaluated_at
+      type: object
+    CronJobEnabledActionBody:
+      additionalProperties: false
+      properties:
+        actor:
+          type: string
+        expected_event_uid:
+          type: string
+      type: object
+    CronJobInputsResponseBody:
+      additionalProperties: true
+      properties:
+        declared_by:
+          type: string
+        definition_event_uid:
+          type: string
+        errors:
+          items:
+            $ref: "#/components/schemas/InputError"
+          type: array
+        inputs:
+          items:
+            $ref: "#/components/schemas/CronResolvedInput"
+          type: array
+        job_uid:
+          type: string
+        workflow_definition_event_uid:
+          type: string
+        workflow_uid:
+          type: string
+      required:
+        - job_uid
+        - definition_event_uid
+        - declared_by
+        - inputs
+        - errors
+      type: object
     CronJobResponseBody:
       additionalProperties: true
       properties:
@@ -1237,8 +1905,177 @@ components:
           type: array
         job:
           $ref: "#/components/schemas/CronJob"
+        passover:
+          additionalProperties: true
+          properties:
+            invalid:
+              type: boolean
+            scope:
+              type: string
+            through:
+              format: date-time
+              type: string
+          type:
+            - object
+            - "null"
       required:
         - job
+        - passover
+      type: object
+    CronJobResumeBody:
+      additionalProperties: false
+      properties:
+        actor:
+          type: string
+        discard_missed:
+          type: boolean
+        expected_event_uid:
+          type: string
+      type: object
+    CronProjectPauseBody:
+      additionalProperties: false
+      properties:
+        actor:
+          type: string
+        reason:
+          type: string
+      type: object
+    CronProjectPauseResponseBody:
+      additionalProperties: true
+      properties:
+        changed:
+          type: boolean
+        project_pause:
+          additionalProperties: true
+          properties:
+            invalid:
+              type: boolean
+            paused_at:
+              format: date-time
+              type: string
+            paused_by:
+              type: string
+            reason:
+              type: string
+          required:
+            - reason
+          type:
+            - object
+            - "null"
+      required:
+        - project_pause
+        - changed
+      type: object
+    CronRequest:
+      additionalProperties: true
+      properties:
+        definition_event_uid:
+          type: string
+        expires_at:
+          format: date-time
+          type: string
+        job_uid:
+          type: string
+        kind:
+          type: string
+        requested_at:
+          format: date-time
+          type: string
+        requested_by:
+          type: string
+        run_uid:
+          type: string
+        state:
+          type: string
+        uid:
+          type: string
+      required:
+        - uid
+        - kind
+        - requested_by
+        - requested_at
+        - expires_at
+      type: object
+    CronRequestBody:
+      additionalProperties: false
+      properties:
+        actor:
+          type: string
+        ttl_seconds:
+          format: int64
+          maximum: 86400
+          minimum: 60
+          type: integer
+        uid:
+          maxLength: 26
+          minLength: 26
+          type: string
+      required:
+        - uid
+      type: object
+    CronRequestListResponseBody:
+      additionalProperties: true
+      properties:
+        requests:
+          items:
+            $ref: "#/components/schemas/CronRequest"
+          type: array
+      required:
+        - requests
+      type: object
+    CronRequestResponseBody:
+      additionalProperties: true
+      properties:
+        event:
+          $ref: "#/components/schemas/Event"
+        replayed:
+          type: boolean
+        request:
+          $ref: "#/components/schemas/CronRequest"
+      required:
+        - request
+        - replayed
+      type: object
+    CronResolvedInput:
+      additionalProperties: true
+      properties:
+        description:
+          type: string
+        max:
+          format: int64
+          type: integer
+        max_length:
+          format: int64
+          type: integer
+        min:
+          format: int64
+          type: integer
+        multiline:
+          type: boolean
+        name:
+          type: string
+        required:
+          type: boolean
+        source:
+          type: string
+        title:
+          type: string
+        type:
+          type: string
+        value:
+          oneOf:
+            - type: string
+            - format: int64
+              type: integer
+            - type: boolean
+        values:
+          items:
+            type: string
+          type: array
+      required:
+        - name
+        - type
+        - source
       type: object
     CronRun:
       additionalProperties: true
@@ -1274,6 +2111,8 @@ components:
         revision:
           format: int64
           type: integer
+        staleness:
+          $ref: "#/components/schemas/RunStaleness"
         started_at:
           format: date-time
           type: string
@@ -1305,6 +2144,96 @@ components:
         - created_at
         - updated_at
       type: object
+    CronRunFilters:
+      additionalProperties: true
+      properties:
+        executor_label:
+          items:
+            type: string
+          type: array
+        issue_uid:
+          items:
+            type: string
+          type: array
+        job_uid:
+          type: string
+        reason:
+          type: string
+        since:
+          format: date-time
+          type: string
+        status:
+          items:
+            type: string
+          type: array
+        teammate:
+          items:
+            type: string
+          type: array
+      type: object
+    CronRunPruneGroup:
+      additionalProperties: true
+      properties:
+        counts:
+          additionalProperties:
+            format: int64
+            type: integer
+          type: object
+        job_uid:
+          type: string
+        name:
+          type: string
+        newest_created_at:
+          format: date-time
+          type: string
+        oldest_created_at:
+          format: date-time
+          type: string
+        pruned:
+          format: int64
+          type: integer
+        retained:
+          format: int64
+          type: integer
+        workflow_uid:
+          type: string
+      required:
+        - pruned
+        - retained
+        - counts
+        - oldest_created_at
+        - newest_created_at
+      type: object
+    CronRunPruneResult:
+      additionalProperties: true
+      properties:
+        dry_run:
+          type: boolean
+        events_deleted:
+          format: int64
+          type: integer
+        groups:
+          items:
+            $ref: "#/components/schemas/CronRunPruneGroup"
+          type: array
+        more:
+          type: boolean
+        pruned:
+          format: int64
+          type: integer
+        replicas_will_rebuild:
+          type: boolean
+        retained:
+          format: int64
+          type: integer
+      required:
+        - dry_run
+        - pruned
+        - retained
+        - events_deleted
+        - more
+        - groups
+      type: object
     CronRunResponseBody:
       additionalProperties: true
       properties:
@@ -1313,9 +2242,81 @@ components:
       required:
         - run
       type: object
+    CronRunStatsResponseBody:
+      additionalProperties: true
+      properties:
+        buckets:
+          items:
+            $ref: "#/components/schemas/RunStatBucket"
+          type: array
+        by_status:
+          additionalProperties:
+            format: int64
+            type: integer
+          type: object
+        consecutive_failures:
+          format: int64
+          type: integer
+        duration_seconds:
+          $ref: "#/components/schemas/DurationStats"
+        job_uid:
+          type: string
+        last_failed_at:
+          format: date-time
+          type:
+            - string
+            - "null"
+        last_succeeded_at:
+          format: date-time
+          type:
+            - string
+            - "null"
+        project_uid:
+          type: string
+        scanned:
+          format: int64
+          type: integer
+        success_rate:
+          format: double
+          type:
+            - number
+            - "null"
+        truncated:
+          type: boolean
+        window:
+          $ref: "#/components/schemas/CronRunStatsWindow"
+        workflow_uid:
+          type: string
+      required:
+        - project_uid
+        - window
+        - truncated
+        - scanned
+        - by_status
+        - success_rate
+        - duration_seconds
+        - last_succeeded_at
+        - last_failed_at
+        - consecutive_failures
+      type: object
+    CronRunStatsWindow:
+      additionalProperties: true
+      properties:
+        since:
+          format: date-time
+          type: string
+        until:
+          format: date-time
+          type: string
+      required:
+        - since
+        - until
+      type: object
     CronRunsResponseBody:
       additionalProperties: true
       properties:
+        filters:
+          $ref: "#/components/schemas/CronRunFilters"
         next_before_uid:
           type: string
         runs:
@@ -1324,6 +2325,89 @@ components:
           type: array
       required:
         - runs
+      type: object
+    CronUsageSource:
+      additionalProperties: true
+      properties:
+        source:
+          enum:
+            - none
+            - agentsview
+          type: string
+      required:
+        - source
+      type: object
+    CronValidationBody:
+      additionalProperties: false
+      properties:
+        actor:
+          description: Accepted for create/update file compatibility; ignored.
+          type: string
+        definition:
+          description: Missing or invalid definitions produce document-stage errors.
+        expected_event_uid:
+          type: string
+        name:
+          description: Missing or empty names produce request-stage errors.
+          type: string
+        uid:
+          type: string
+      type: object
+    CronValidationError:
+      additionalProperties: true
+      properties:
+        code:
+          type: string
+        definition_event_uid:
+          type: string
+        message:
+          type: string
+        stage:
+          type: string
+      required:
+        - stage
+        - code
+        - message
+      type: object
+    CronValidationResult:
+      additionalProperties: true
+      properties:
+        definition:
+          additionalProperties: true
+          type:
+            - object
+            - "null"
+        errors:
+          items:
+            $ref: "#/components/schemas/CronValidationError"
+          type: array
+        name:
+          type: string
+        schedule:
+          $ref: "#/components/schemas/SchedulePreview"
+        valid:
+          type: boolean
+        warnings:
+          items:
+            $ref: "#/components/schemas/CronValidationWarning"
+          type: array
+      required:
+        - valid
+        - name
+        - definition
+        - errors
+        - warnings
+      type: object
+    CronValidationWarning:
+      additionalProperties: true
+      properties:
+        code:
+          type: string
+        message:
+          type: string
+      required:
+        - code
+        - message
       type: object
     CronWorkflow:
       additionalProperties: true
@@ -1358,8 +2442,14 @@ components:
         updated_at:
           format: date-time
           type: string
+        updated_by:
+          description: Actor of the winning definition event, or null when that event is not held locally.
+          type:
+            - string
+            - "null"
       required:
         - definition
+        - updated_by
         - id
         - uid
         - project_id
@@ -1432,6 +2522,10 @@ components:
           items:
             type: string
           type: array
+        argv:
+          items:
+            type: string
+          type: array
         command:
           type: string
         key:
@@ -1457,6 +2551,10 @@ components:
           items:
             type: string
           type: array
+        argv:
+          items:
+            type: string
+          type: array
         command:
           type: string
         key:
@@ -1475,12 +2573,94 @@ components:
         - key
         - kind
       type: object
+    DaemonBackupInput:
+      additionalProperties: false
+      properties:
+        dir:
+          type: string
+        interval:
+          type: string
+        keep:
+          format: int64
+          type: integer
+      required:
+        - dir
+        - interval
+      type: object
+    DaemonBackupSettings:
+      additionalProperties: true
+      properties:
+        dir:
+          type: string
+        error:
+          type: string
+        interval:
+          type: string
+        retain:
+          type: string
+      required:
+        - dir
+        - interval
+        - retain
+      type: object
+    DaemonDocbankSettings:
+      additionalProperties: true
+      properties:
+        can_connect:
+          description: Whether the daemon can restart itself to connect a Docbank.
+          type: boolean
+        connected:
+          type: boolean
+        connecting:
+          type: boolean
+        error:
+          description: Why the last connection attempt failed.
+          type: string
+        vault:
+          description: Vault of the Docbank found on the daemon's machine; absent when connected or none is found.
+          type: string
+      required:
+        - connected
+        - can_connect
+        - connecting
+      type: object
+    DaemonSettings:
+      additionalProperties: true
+      properties:
+        backup:
+          $ref: "#/components/schemas/DaemonBackupSettings"
+        backup_locked:
+          type: boolean
+        docbank:
+          $ref: "#/components/schemas/DaemonDocbankSettings"
+        timezone:
+          type: string
+      required:
+        - timezone
+        - backup
+        - backup_locked
+        - docbank
+      type: object
+    DaemonSettingsInput:
+      additionalProperties: false
+      properties:
+        backup:
+          $ref: "#/components/schemas/DaemonBackupInput"
+        connect_docbank:
+          description: Connect the Docbank on the daemon's machine, as kata docbank setup --yes does, and restart the daemon.
+          type: boolean
+        require_token_identity:
+          type: boolean
+        timezone:
+          type: string
+      type: object
     DestructiveActionRequestBody:
       additionalProperties: false
       properties:
         actor:
           type: string
         reason:
+          description: Why the issue is removed. Delete records it on the issue.soft_deleted event; purge stores it in purge_log.reason.
           type: string
       required:
         - actor
@@ -1664,6 +2844,23 @@ components:
       required:
         - revoked
       type: object
+    DocbankConfigHealth:
+      additionalProperties: true
+      properties:
+        configured:
+          description: Whether a Docbank integration is configured for this daemon.
+          type: boolean
+        state:
+          description: Docbank configuration mode, independent of reachability.
+          enum:
+            - unconfigured
+            - local
+            - remote
+          type: string
+      required:
+        - configured
+        - state
+      type: object
     DocbankDescriptor:
       additionalProperties: true
       properties:
@@ -1685,7 +2882,7 @@ components:
           description: Why the key source cannot supply a key.
           type: string
         credential_source:
-          description: "Key source that failed: file:<path> or env:<NAME>; never the key value."
+          description: "Key source that failed: file or env:<NAME>; never the key value."
           type: string
       required:
         - credential
@@ -1722,14 +2919,61 @@ components:
         - project_uid
         - origin
       type: object
+    DoctorAgentsView:
+      additionalProperties: true
+      properties:
+        api_version:
+          format: int64
+          type: integer
+        state:
+          enum:
+            - "off"
+            - ok
+            - unreachable
+            - unauthorized
+            - not_agentsview
+            - unsupported_version
+          type: string
+      required:
+        - state
+      type: object
     DoctorResponseBody:
       additionalProperties: true
       properties:
+        agentsview:
+          $ref: "#/components/schemas/DoctorAgentsView"
         hooks:
           $ref: "#/components/schemas/Hooks"
       required:
         - hooks
       type: object
+    DurationStats:
+      additionalProperties: true
+      properties:
+        count:
+          format: int64
+          type: integer
+        max:
+          format: double
+          type: number
+        median:
+          format: double
+          type: number
+        min:
+          format: double
+          type: number
+        p95:
+          format: double
+          type: number
+      required:
+        - count
+        - min
+        - median
+        - p95
+        - max
+      type:
+        - object
+        - "null"
     EditCommentRequestBody:
       additionalProperties: false
       properties:
@@ -1768,6 +3012,11 @@ components:
     EditIssueResponseBody:
       additionalProperties: true
       properties:
+        blocking_cycles:
+          description: Distinct cycles of open issues visible after commit, with at most one path per added blocking link.
+          items:
+            $ref: "#/components/schemas/BlockingCycle"
+          type: array
         changed:
           type: boolean
         changes:
@@ -1924,7 +3173,7 @@ components:
           description: Readable missing or rejected credential reason, without provider response bodies.
           type: string
         credential_source:
-          description: "Selected credential source: inline, file:<path>, env:<NAME>, or none; never the key value."
+          description: "Selected credential source: inline, file, env:<NAME>, or none; never the key value."
           type: string
         embedded:
           format: int64
@@ -2085,6 +3334,9 @@ components:
       properties:
         actor:
           type: string
+        attributed_teammate:
+          description: Retained display contributor; independent of routing and receipt identity.
+          type: string
         content_hash:
           type: string
         created_at:
@@ -2152,6 +3404,10 @@ components:
           type: string
         command:
           type: string
+        comment:
+          type: string
+        file:
+          $ref: "#/components/schemas/FileEvidenceRef"
         issue_ref:
           type: string
         paths:
@@ -2411,6 +3667,11 @@ components:
           type: string
         local_account:
           type: string
+        moved_issues:
+          description: Issues that moved to another local project while this project was disconnected. They stay there and do not sync with the hub.
+          items:
+            $ref: "#/components/schemas/FederationMovedIssueOut"
+          type: array
         project_id:
           format: int64
           type: integer
@@ -2535,6 +3796,29 @@ components:
         - reconciled
         - pending
         - conflicted
+      type: object
+    FederationConfigReconciliationStatus:
+      additionalProperties: true
+      properties:
+        last_attempt_at:
+          format: date-time
+          type: string
+        last_error_category:
+          type: string
+        last_error_status:
+          format: int64
+          type: integer
+        next_attempt_at:
+          format: date-time
+          type: string
+        state:
+          description: "pending: awaiting an attempt or retrying a runtime failure. conflict: incompatible configuration, credentials, local binding, or terminal provider decision."
+          enum:
+            - pending
+            - conflict
+          type: string
+      required:
+        - state
       type: object
     FederationEmbeddingArtifactStatus:
       additionalProperties: true
@@ -2682,6 +3966,10 @@ components:
         push_cursor_event_id:
           format: int64
           type: integer
+        refused_events:
+          items:
+            $ref: "#/components/schemas/FederationIngestRefusedEvent"
+          type: array
         superseded_event_uids:
           items:
             type: string
@@ -2713,6 +4001,26 @@ components:
           type: integer
       required:
         - schema_version
+      type: object
+    FederationIngestRefusedEvent:
+      additionalProperties: true
+      properties:
+        code:
+          type: string
+        event_id:
+          format: int64
+          type: integer
+        event_uid:
+          type: string
+        issue_uid:
+          type: string
+        message:
+          type: string
+      required:
+        - event_id
+        - event_uid
+        - code
+        - message
       type: object
     FederationJoinInstructions:
       additionalProperties: true
@@ -2761,6 +4069,24 @@ components:
         - allow_insecure
         - join_command
       type: object
+    FederationMovedIssueOut:
+      additionalProperties: true
+      properties:
+        project_name:
+          description: Local project that holds the issue now.
+          type: string
+        short_id:
+          type: string
+        title:
+          type: string
+        uid:
+          type: string
+      required:
+        - uid
+        - short_id
+        - title
+        - project_name
+      type: object
     FederationProjectStatus:
       additionalProperties: true
       properties:
@@ -2792,6 +4118,13 @@ components:
         has_sync_error:
           description: True when a sync error was recorded and omit_errors removed its text.
           type: boolean
+        history_starts_at:
+          description: When this spoke's copy of the project's history starts. The hub may have older history. Omitted for hubs, relay spokes, and spokes that have not pulled the project yet.
+          format: date-time
+          type: string
+        hub_catalog:
+          description: Name of the hub in this daemon's catalog, recorded when the project joined or was last rebound to a new hub address. Returned only to daemon owners, and only while the stored credential matches the bound hub and hub project.
+          type: string
         hub_project_id:
           format: int64
           type: integer
@@ -2804,6 +4137,11 @@ components:
         last_error_at:
           format: date-time
           type: string
+        last_hub_errors:
+          description: Hub error responses in the last sync error, in order, with the code, message, hint, and data each hub sent. Absent when that error holds no hub error response or when omit_errors removed the error text.
+          items:
+            $ref: "#/components/schemas/ErrorBody"
+          type: array
         last_pull_started_at:
           format: date-time
           type: string
@@ -2861,6 +4199,9 @@ components:
           items:
             $ref: "#/components/schemas/FederationViolationSummary"
           type: array
+        reconciliation:
+          $ref: "#/components/schemas/FederationConfigReconciliationStatus"
+          description: Present while this daemon's declarative federation reconciler has not yet converged this project's mapping.
         relay_checkpoint_bytes:
           description: Measured size in bytes of the signed relay reset checkpoint this root would build for the project now. Present only for hub projects rooted on this daemon.
           format: int64
@@ -2883,7 +4224,7 @@ components:
           type: string
         sync_retry:
           $ref: "#/components/schemas/FederationSyncRetry"
-          description: Present while this daemon's federation runner waits before it contacts the hub for this spoke binding again.
+          description: Present while the federation runner for this database waits to retry this spoke binding, or while a hub-wide pause after a 429 or 503 holds its downloads. Uploads may continue during a hub-wide pause when the project has no failures of its own.
         unresolved_violation_count:
           format: int64
           type: integer
@@ -3055,19 +4396,19 @@ components:
       additionalProperties: true
       properties:
         failures:
-          description: Consecutive attempts that ended for this reason.
+          description: Consecutive attempts by this binding that ended for this reason. 0 when only a hub-wide pause holds it.
           format: int64
           type: integer
         http_status:
-          description: Hub response status of the last attempt.
+          description: Hub response status of the last attempt, or 0 when no answer arrived. When failures is 0, the status of the refusal that set the current hub-wide pause deadline.
           format: int64
           type: integer
         next_attempt_at:
-          description: Earliest time the runner contacts the hub again. The attempt happens on the runner's first pass at or after this time.
+          description: When the current wait ends. The next attempt is on the runner's first pass at or after this time, except that after a refused or reset connection, or a 502 without Retry-After, the next scheduled pass tries even if it comes earlier. When failures is 0, a hub-wide pause holds only downloads, and uploads may continue before it.
           format: date-time
           type: string
         reason:
-          description: "refused: the hub rejected the credential (401 or 403); it waits up to 15 minutes between attempts, or longer when the hub also sent Retry-After, and retries at once when the credential or binding changes. unavailable: the hub throttled the request or was unavailable (429 or 503); it waits up to 5 minutes, or longer when the hub sent Retry-After. relay_cross_project_links: a relay hub refused the project's cross-project issue links."
+          description: "refused: the hub rejected the credential (401 or 403); it waits up to 15 minutes between attempts, or longer when the hub also sent Retry-After, and retries at once when the credential or binding changes. unavailable: the hub gave no answer or returned 429, 500, 502, 503, or 504; it waits one sync interval after a refused or reset connection or a 502. After anything else, including a timeout or a 504, the wait grows up to 5 minutes. Either wait is longer when the sync interval or the hub's Retry-After is longer. relay_cross_project_links: a relay hub refused the project's cross-project issue links."
           enum:
             - refused
             - unavailable
@@ -3186,6 +4527,63 @@ components:
         - writable
         - schema_revision
       type: object
+    FileEvidenceBody:
+      additionalProperties: true
+      properties:
+        content:
+          contentEncoding: base64
+          type: string
+        event_uid:
+          type: string
+        index:
+          format: int64
+          type: integer
+        reference:
+          $ref: "#/components/schemas/FileEvidenceRefResponse"
+        status:
+          type: string
+      required:
+        - event_uid
+        - index
+        - status
+        - reference
+      type: object
+    FileEvidenceRef:
+      additionalProperties: false
+      properties:
+        origin:
+          type: string
+        path:
+          type: string
+        sha256:
+          type: string
+        size:
+          format: int64
+          type: integer
+        source:
+          type: string
+      required:
+        - source
+        - path
+      type: object
+    FileEvidenceRefResponse:
+      additionalProperties: true
+      properties:
+        origin:
+          type: string
+        path:
+          type: string
+        sha256:
+          type: string
+        size:
+          format: int64
+          type: integer
+        source:
+          type: string
+      required:
+        - source
+        - path
+      type: object
     GetIssueMetadataResponseBody:
       additionalProperties: true
       properties:
@@ -3193,6 +4591,41 @@ components:
           $ref: "#/components/schemas/IssueMetadataOut"
       required:
         - issue
+      type: object
+    GlobalSearchHit:
+      additionalProperties: true
+      properties:
+        blocked:
+          description: Whether this issue is actively blocked per the ready predicate.
+          type: boolean
+        issue:
+          $ref: "#/components/schemas/Issue"
+        matched_comment:
+          $ref: "#/components/schemas/SearchComment"
+          description: One matching comment for a local hit found only in comments.
+        matched_in:
+          items:
+            type: string
+          type: array
+        project_name:
+          type: string
+        qualified_id:
+          type: string
+        score:
+          format: double
+          type: number
+        successor:
+          $ref: "#/components/schemas/IssueRef"
+          description: "For an issue closed as duplicate or superseded: the issue its close names, when the caller may see it."
+        web_url:
+          description: Browser URL for this issue in the owning daemon.
+          type: string
+      required:
+        - project_name
+        - qualified_id
+        - issue
+        - score
+        - matched_in
       type: object
     HLC:
       additionalProperties: true
@@ -3221,8 +4654,12 @@ components:
           type: string
         db_path:
           type: string
+        default_timezone:
+          type: string
         docbank:
           $ref: "#/components/schemas/DocbankHealth"
+        docbank_config:
+          $ref: "#/components/schemas/DocbankConfigHealth"
         embeddings:
           $ref: "#/components/schemas/EmbeddingsHealth"
         federation_config:
@@ -3386,6 +4823,16 @@ components:
         - body
         - created_at
       type: object
+    ImportGitHubProjectRequestBody:
+      additionalProperties: false
+      properties:
+        actor:
+          type: string
+        repository:
+          type: string
+      required:
+        - repository
+      type: object
     ImportIssueInput:
       additionalProperties: false
       properties:
@@ -3412,6 +4859,8 @@ components:
         created_at:
           format: date-time
           type: string
+        deadline_on:
+          type: string
         external_id:
           type: string
         labels:
@@ -3427,6 +4876,8 @@ components:
         priority:
           format: int64
           type: integer
+        scheduled_on:
+          type: string
         status:
           enum:
             - open
@@ -3501,8 +4952,13 @@ components:
           $ref: "#/components/schemas/AliasInput"
           description: client-derived alias metadata; only honored when start_path is empty
         name:
-          description: project name; required when start_path is empty
+          description: project name; when start_path is empty it may be omitted only if alias metadata is supplied
           type: string
+        name_candidates:
+          description: client-derived project names for a local alias, shortest first; path-free init without name takes the first available one
+          items:
+            type: string
+          type: array
         reassign:
           type: boolean
         replace:
@@ -3520,12 +4976,27 @@ components:
           type: boolean
         project:
           $ref: "#/components/schemas/ProjectOut"
+        warning:
+          type: string
         workspace_root:
           type: string
       required:
         - created
         - project
         - alias
+      type: object
+    InputError:
+      additionalProperties: true
+      properties:
+        code:
+          type: string
+        message:
+          type: string
+        name:
+          type: string
+      required:
+        - code
+        - message
       type: object
     InstanceResponseBody:
       additionalProperties: true
@@ -3540,6 +5011,8 @@ components:
           type: boolean
         instance_uid:
           type: string
+        issue_publish:
+          type: boolean
         issue_status_sync:
           type: boolean
         issue_subtree_tokens:
@@ -3564,6 +5037,7 @@ components:
         - version
         - schema_version
         - web_ui_capabilities
+        - issue_publish
         - issue_status_sync
         - issue_subtree_tokens
         - auth
@@ -3832,6 +5306,9 @@ components:
           type: string
         status:
           type: string
+        successor:
+          $ref: "#/components/schemas/IssueRef"
+          description: "For an issue closed as duplicate or superseded: the issue its close names, when the caller may see it."
         teammate:
           type: string
         title:
@@ -4115,6 +5592,8 @@ components:
         pending_count:
           format: int64
           type: integer
+        pending_publication:
+          $ref: "#/components/schemas/PendingIssuePublicationOut"
         progress:
           $ref: "#/components/schemas/IssueSyncProgressOut"
         project_id:
@@ -4357,16 +5836,80 @@ components:
     ListCronJobsResponseBody:
       additionalProperties: true
       properties:
+        controls:
+          items:
+            type: string
+          type: array
         jobs:
           items:
             $ref: "#/components/schemas/CronJob"
           type: array
+        last_runs:
+          additionalProperties:
+            $ref: "#/components/schemas/CronRun"
+          description: Each listed job's latest run by creation time, then UID, keyed by job UID; a job that never ran has no entry
+          type: object
+        passovers:
+          additionalProperties:
+            additionalProperties: true
+            properties:
+              invalid:
+                type: boolean
+              scope:
+                type: string
+              through:
+                format: date-time
+                type: string
+            type:
+              - object
+              - "null"
+          type: object
+        project_pause:
+          additionalProperties: true
+          properties:
+            invalid:
+              type: boolean
+            paused_at:
+              format: date-time
+              type: string
+            paused_by:
+              type: string
+            reason:
+              type: string
+          required:
+            - reason
+          type:
+            - object
+            - "null"
       required:
         - jobs
+        - passovers
+        - last_runs
+        - project_pause
+      type: object
+    ListCronVersionsResponseBody:
+      additionalProperties: true
+      properties:
+        next_before_event_uid:
+          type: string
+        skipped_event_uids:
+          items:
+            type: string
+          type: array
+        versions:
+          items:
+            $ref: "#/components/schemas/CronDefinitionVersion"
+          type: array
+      required:
+        - versions
       type: object
     ListCronWorkflowsResponseBody:
       additionalProperties: true
       properties:
+        held_workflow_uids:
+          items:
+            type: string
+          type: array
         workflows:
           items:
             $ref: "#/components/schemas/CronWorkflow"
@@ -4477,6 +6020,9 @@ components:
           type: string
         status:
           type: string
+        successor:
+          $ref: "#/components/schemas/IssueRef"
+          description: "For an issue closed as duplicate or superseded: the issue its close names, when the caller may see it."
         teammate:
           type: string
         title:
@@ -4580,6 +6126,8 @@ components:
     LocalEmbeddingsIndexing:
       additionalProperties: true
       properties:
+        cause:
+          type: string
         done:
           format: int64
           type: integer
@@ -4619,15 +6167,22 @@ components:
       properties:
         can_change:
           type: boolean
-        can_restart:
+        can_turn_off:
           type: boolean
+        dimensions:
+          format: int64
+          type: integer
         download_bytes:
           format: int64
           type: integer
+        endpoint:
+          type: string
         indexing:
           $ref: "#/components/schemas/LocalEmbeddingsIndexing"
         job:
           $ref: "#/components/schemas/LocalEmbeddingsJob"
+        model:
+          type: string
         ollama_available:
           type: boolean
         provider:
@@ -4637,13 +6192,59 @@ components:
             - built_in
             - other
           type: string
-        restart_in_progress:
-          type: boolean
       required:
         - provider
         - download_bytes
         - ollama_available
         - can_change
+      type: object
+    LookalikeCandidate:
+      additionalProperties: true
+      properties:
+        close_message:
+          description: First 160 characters of the close message; omitted for issue-scoped, project-restricted and embedded-host callers.
+          type: string
+        closed_reason:
+          type: string
+        exact_title:
+          description: True when the same-title rule matched; the CLI reference defines it.
+          type: boolean
+        holder:
+          description: Holder of the issue's live lease in a hub or spoke project.
+          type: string
+        labels:
+          items:
+            type: string
+          type: array
+        metadata:
+          additionalProperties: true
+          type: object
+        owner:
+          type: string
+        qualified_id:
+          type: string
+        score:
+          description: Similarity from 0 to 1. An issue matches at 0.7 or more; an exact_title match can score less.
+          format: double
+          type: number
+        short_id:
+          type: string
+        status:
+          type: string
+        title:
+          type: string
+        uid:
+          type: string
+      required:
+        - score
+        - exact_title
+        - metadata
+        - labels
+        - uid
+        - short_id
+        - qualified_id
+        - title
+        - status
       type: object
     MCPEventsArguments:
       additionalProperties: false
@@ -4990,6 +6591,11 @@ components:
           $ref: "#/components/schemas/Event"
         issue:
           $ref: "#/components/schemas/Issue"
+        lookalikes:
+          description: Look-alike issues found for a create sent with lookalikes=report; set only by create.
+          items:
+            $ref: "#/components/schemas/LookalikeCandidate"
+          type: array
         original_event:
           $ref: "#/components/schemas/Event"
         parent_ready:
@@ -4997,6 +6603,14 @@ components:
           description: Open parent with no open children after this close; set only by close.
         reused:
           type: boolean
+        successor:
+          $ref: "#/components/schemas/IssueRef"
+          description: Open issue that replaces the closed one; set only by a close or close preview that also returns unblocked.
+        unblocked:
+          description: Other open issues this close leaves with no open blocker; set only by a close or close preview.
+          items:
+            $ref: "#/components/schemas/IssueRef"
+          type: array
       required:
         - issue
         - event
@@ -5012,6 +6626,12 @@ components:
         message:
           type: string
         re:
+          type: string
+        replace:
+          description: false answers 409 notification_held instead of replacing the recipient's held request; absent means true
+          type: boolean
+        scheduled_on:
+          description: Set the issue schedule atomically with the request; accepts the same dates as kata schedule.
           type: string
         teammate:
           type: string
@@ -5072,6 +6692,7 @@ components:
             - failed
             - cancelled
             - unknown
+            - skipped
           type: string
         summary:
           $ref: "#/components/schemas/Summary"
@@ -5103,6 +6724,24 @@ components:
         - run
         - events
         - replayed
+      type: object
+    OpenRefutation:
+      additionalProperties: true
+      properties:
+        author:
+          type: string
+        refutation:
+          type: string
+        summary:
+          type: string
+        target:
+          type: string
+        teammate:
+          type: string
+      required:
+        - refutation
+        - target
+        - author
       type: object
     PatchIssueMetadataRequestBody:
       additionalProperties: false
@@ -5233,6 +6872,23 @@ components:
         - hub_url
         - hub_project_id
         - hub_project_uid
+      type: object
+    PendingIssuePublicationOut:
+      additionalProperties: true
+      properties:
+        attempt_uid:
+          type: string
+        issue_uid:
+          type: string
+        phase:
+          type: string
+        provider:
+          type: string
+      required:
+        - attempt_uid
+        - provider
+        - issue_uid
+        - phase
       type: object
     PingResponseBody:
       additionalProperties: true
@@ -5365,6 +7021,24 @@ components:
         - alias_kind
         - created_at
       type: object
+    ProjectCronAccessPolicy:
+      additionalProperties: true
+      properties:
+        define:
+          $ref: "#/components/schemas/CronGrantResponse"
+        observe:
+          $ref: "#/components/schemas/CronGrantResponse"
+        project_uid:
+          type: string
+        revision:
+          format: int64
+          type: integer
+      required:
+        - project_uid
+        - define
+        - observe
+        - revision
+      type: object
     ProjectEmbeddingProducer:
       additionalProperties: true
       properties:
@@ -5382,6 +7056,9 @@ components:
         baseline_through_event_id:
           format: int64
           type: integer
+        claim_next_ready:
+          description: Supports claiming the next ready issue from a spoke.
+          type: boolean
         native_cron_writes:
           description: Supports native recurring job writes using direct project-scoped push enrollments.
           type: boolean
@@ -5407,11 +7084,23 @@ components:
         - replay_horizon_event_id
         - baseline_through_event_id
       type: object
+    ProjectNotificationActorResponseBody:
+      additionalProperties: true
+      properties:
+        effective_actor:
+          type: string
+      required:
+        - effective_actor
+      type: object
     ProjectOut:
       additionalProperties: true
       properties:
         active:
           type: boolean
+        aliases:
+          items:
+            $ref: "#/components/schemas/ProjectAlias"
+          type: array
         created_at:
           format: date-time
           type: string
@@ -5584,6 +7273,83 @@ components:
         - open
         - closed
         - last_event_at
+      type: object
+    PruneCronRunsBody:
+      additionalProperties: false
+      properties:
+        actor:
+          type: string
+        before:
+          format: date-time
+          type: string
+        dry_run:
+          default: true
+          type: boolean
+        job_uid:
+          maxLength: 26
+          minLength: 26
+          type: string
+        keep:
+          default: 10
+          format: int64
+          maximum: 1000
+          minimum: 1
+          type: integer
+        limit:
+          default: 5000
+          format: int64
+          maximum: 20000
+          minimum: 1
+          type: integer
+        workflow_uid:
+          maxLength: 26
+          minLength: 26
+          type: string
+      required:
+        - before
+      type: object
+    PublishIssueRequestBody:
+      additionalProperties: false
+      properties:
+        actor:
+          type: string
+        adopt:
+          type: string
+        attempt:
+          type: string
+        issue_ref:
+          minLength: 1
+          type: string
+        message:
+          type: string
+        resolve_not_created:
+          type: boolean
+      required:
+        - issue_ref
+      type: object
+    PublishIssueResponseBody:
+      additionalProperties: true
+      properties:
+        external_id:
+          type: string
+        issue_ref:
+          type: string
+        issue_uid:
+          type: string
+        provider:
+          type: string
+        result:
+          type: string
+        source_key:
+          type: string
+        url:
+          type: string
+      required:
+        - provider
+        - issue_uid
+        - issue_ref
+        - source_key
+        - result
       type: object
     PurgeLog:
       additionalProperties: true
@@ -5953,6 +7719,9 @@ components:
           type: string
         status:
           type: string
+        successor:
+          $ref: "#/components/schemas/IssueRef"
+          description: "For an issue closed as duplicate or superseded: the issue its close names, when the caller may see it."
         teammate:
           type: string
         title:
@@ -6007,6 +7776,33 @@ components:
           type: array
       required:
         - issues
+      type: object
+    ReapCronRunBody:
+      additionalProperties: false
+      properties:
+        actor:
+          type: string
+        expected_revision:
+          format: int64
+          minimum: 1
+          type: integer
+        force:
+          type: boolean
+      required:
+        - expected_revision
+      type: object
+    ReapCronRunResponseBody:
+      additionalProperties: true
+      properties:
+        events:
+          items:
+            $ref: "#/components/schemas/Event"
+          type: array
+        run:
+          $ref: "#/components/schemas/CronRun"
+      required:
+        - run
+        - events
       type: object
     RebindFederationReplicaRequestBody:
       additionalProperties: false
@@ -6155,6 +7951,56 @@ components:
           type: integer
         title:
           type: string
+      type: object
+    RecurringChild:
+      additionalProperties: true
+      properties:
+        scheduled_at:
+          format: date-time
+          type: string
+        uid:
+          type: string
+      required:
+        - uid
+        - scheduled_at
+      type: object
+    RecurringDeliveryPending:
+      additionalProperties: true
+      properties:
+        count:
+          format: int64
+          type: integer
+        more:
+          type: boolean
+        oldest:
+          format: date-time
+          type: string
+      required:
+        - count
+        - more
+      type: object
+    RecurringDeliveryScan:
+      additionalProperties: true
+      properties:
+        cursor:
+          format: date-time
+          type: string
+        until:
+          format: date-time
+          type: string
+      required:
+        - until
+        - cursor
+      type: object
+    RecurringExplanation:
+      additionalProperties: true
+      properties:
+        detail:
+          type: string
+        reason:
+          type: string
+      required:
+        - reason
       type: object
     RelayAcceptance:
       additionalProperties: true
@@ -6328,6 +8174,7 @@ components:
         source_hash:
           type: string
         source_uid:
+          description: A receipt uses its event UID; a revised receipt appends a colon and the SHA-256 digest of the signed receipt and requires relay_receipt_revision_v1.
           type: string
         stream:
           type: string
@@ -6381,6 +8228,7 @@ components:
         source_hash:
           type: string
         source_uid:
+          description: A receipt uses its event UID; a revised receipt appends a colon and the SHA-256 digest of the signed receipt and requires relay_receipt_revision_v1.
           type: string
         stream:
           type: string
@@ -6499,6 +8347,54 @@ components:
         - snapshot_digest
         - hop_baselines
       type: object
+    RelayRootKeyPin:
+      additionalProperties: false
+      properties:
+        authority_uid:
+          type: string
+        key_id:
+          type: string
+        project_uid:
+          type: string
+        public_key:
+          contentEncoding: base64
+          type: string
+        retired:
+          type: boolean
+      required:
+        - project_uid
+        - authority_uid
+        - key_id
+        - public_key
+      type: object
+    RelayRootKeyTransition:
+      additionalProperties: false
+      properties:
+        next:
+          $ref: "#/components/schemas/RelayRootKeyPin"
+        previous_key_id:
+          type: string
+        signature:
+          contentEncoding: base64
+          type: string
+        version:
+          format: int64
+          type: integer
+      required:
+        - version
+        - previous_key_id
+        - next
+      type: object
+    RelayRootKeyTransitionsRequestBody:
+      additionalProperties: false
+      properties:
+        transitions:
+          items:
+            $ref: "#/components/schemas/RelayRootKeyTransition"
+          type: array
+      required:
+        - transitions
+      type: object
     RelayStreamCursors:
       additionalProperties: true
       properties:
@@ -6606,6 +8502,38 @@ components:
           type: string
       required:
         - actor
+      type: object
+    RetainedEvidence:
+      additionalProperties: true
+      properties:
+        account:
+          type: string
+        attachment:
+          $ref: "#/components/schemas/Attachment"
+        attachment_id:
+          type: string
+        command:
+          type: string
+        comment:
+          type: string
+        file:
+          $ref: "#/components/schemas/FileEvidenceRefResponse"
+        issue_ref:
+          type: string
+        paths:
+          items:
+            type: string
+          type: array
+        rationale:
+          type: string
+        sha:
+          type: string
+        type:
+          type: string
+        url:
+          type: string
+      required:
+        - type
       type: object
     RetryFederationQuarantineRequestBody:
       additionalProperties: false
@@ -6840,11 +8768,298 @@ components:
         - status
         - import
       type: object
+    RunSession:
+      additionalProperties: true
+      properties:
+        agent:
+          type: string
+        candidates:
+          items:
+            type: string
+          type: array
+        canonical_session_id:
+          type: string
+        cost_microdollars:
+          format: int64
+          type: integer
+        cost_source:
+          type: string
+        models:
+          items:
+            type: string
+          type: array
+        session_id:
+          type: string
+        state:
+          enum:
+            - priced
+            - unpriced
+            - no_usage
+            - not_found
+            - ambiguous
+            - unauthorized
+            - unavailable
+            - agent_mismatch
+            - unsupported_version
+            - budget_exhausted
+          type: string
+        step:
+          type: string
+        total_output_tokens:
+          format: int64
+          type: integer
+        unpriced_models:
+          items:
+            type: string
+          type: array
+        url:
+          type: string
+      required:
+        - agent
+        - session_id
+        - state
+      type: object
+    RunStaleness:
+      additionalProperties: true
+      properties:
+        basis:
+          enum:
+            - timeout_seconds
+            - default
+          type: string
+        stale:
+          type: boolean
+        stale_at:
+          format: date-time
+          type: string
+      required:
+        - stale
+        - stale_at
+        - basis
+      type: object
+    RunStatBucket:
+      additionalProperties: true
+      properties:
+        by_status:
+          additionalProperties:
+            format: int64
+            type: integer
+          type: object
+        date:
+          type: string
+        median_duration_seconds:
+          format: double
+          type:
+            - number
+            - "null"
+      required:
+        - date
+        - by_status
+        - median_duration_seconds
+      type: object
+    RunUsage:
+      additionalProperties: true
+      properties:
+        cost_microdollars:
+          format: int64
+          type: integer
+        estimated:
+          type: boolean
+        fetched_at:
+          format: date-time
+          type: string
+        run_uid:
+          type: string
+        sessions:
+          items:
+            $ref: "#/components/schemas/RunSession"
+          type: array
+        sessions_incomplete:
+          type: boolean
+        state:
+          enum:
+            - complete
+            - partial
+            - unknown
+            - no_sessions
+          type: string
+      required:
+        - run_uid
+        - sessions_incomplete
+        - fetched_at
+        - sessions
+        - state
+        - estimated
+      type: object
+    Runtime:
+      additionalProperties: true
+      properties:
+        actor:
+          type: string
+        adapter:
+          type: string
+        adapter_version:
+          type: string
+        expires_at:
+          format: date-time
+          type: string
+        first_seen_at:
+          format: date-time
+          type: string
+        interval_seconds:
+          default: 60
+          format: int64
+          maximum: 3600
+          minimum: 10
+          type: integer
+        label:
+          type: string
+        last_seen_at:
+          format: date-time
+          type: string
+        runtime_uid:
+          type: string
+        state:
+          default: active
+          enum:
+            - active
+            - stopping
+          type: string
+        status:
+          enum:
+            - live
+            - expired
+          type: string
+      required:
+        - runtime_uid
+        - actor
+        - first_seen_at
+        - last_seen_at
+        - expires_at
+        - status
+        - label
+        - adapter
+      type: object
+    RuntimeInventory:
+      additionalProperties: true
+      properties:
+        daemon_started_at:
+          format: date-time
+          type: string
+        runtimes:
+          items:
+            $ref: "#/components/schemas/Runtime"
+          type: array
+        warnings:
+          items:
+            $ref: "#/components/schemas/RuntimeWarning"
+          type: array
+      required:
+        - daemon_started_at
+        - runtimes
+        - warnings
+      type: object
+    RuntimeWarning:
+      additionalProperties: true
+      properties:
+        adapter:
+          type: string
+        code:
+          type: string
+        message:
+          type: string
+      required:
+        - code
+        - message
+      type: object
+    ScheduleFire:
+      additionalProperties: true
+      properties:
+        at:
+          format: date-time
+          type: string
+        local:
+          type: string
+      required:
+        - at
+        - local
+      type: object
+    SchedulePreview:
+      additionalProperties: true
+      properties:
+        basis:
+          type: string
+        collisions:
+          $ref: "#/components/schemas/ValidationCollisions"
+        delivery:
+          type: string
+        from:
+          format: date-time
+          type: string
+        next:
+          items:
+            $ref: "#/components/schemas/ScheduleFire"
+          type: array
+        zone:
+          type: string
+      required:
+        - delivery
+        - basis
+        - zone
+        - from
+        - next
+      type: object
+    SearchAllResponseBody:
+      additionalProperties: true
+      properties:
+        complete:
+          type: boolean
+        mode:
+          type: string
+        next_cursor:
+          type: string
+        query:
+          type: string
+        results:
+          items:
+            $ref: "#/components/schemas/GlobalSearchHit"
+          type: array
+        total:
+          format: int64
+          type: integer
+        truncated:
+          type: boolean
+      required:
+        - query
+        - mode
+        - results
+        - complete
+        - truncated
+      type: object
+    SearchComment:
+      additionalProperties: true
+      properties:
+        excerpt:
+          description: Plain text around a matched term, limited to 160 characters.
+          type: string
+        handle:
+          description: "Comment handle as shown by kata show (c: followed by a unique suffix)."
+          type: string
+      required:
+        - handle
+        - excerpt
+      type: object
     SearchHit:
       additionalProperties: true
       properties:
+        blocked:
+          description: Whether this issue is actively blocked per the ready predicate.
+          type: boolean
         issue:
           $ref: "#/components/schemas/Issue"
+        matched_comment:
+          $ref: "#/components/schemas/SearchComment"
+          description: One matching comment for a local hit found only in comments.
         matched_in:
           items:
             type: string
@@ -6852,6 +9067,9 @@ components:
         score:
           format: double
           type: number
+        successor:
+          $ref: "#/components/schemas/IssueRef"
+          description: "For an issue closed as duplicate or superseded: the issue its close names, when the caller may see it."
         web_url:
           description: Browser URL for this issue in the owning daemon.
           type: string
@@ -6891,6 +9109,52 @@ components:
         - complete
         - truncated
       type: object
+    Session:
+      additionalProperties: false
+      properties:
+        agent:
+          type: string
+        session_id:
+          type: string
+        step:
+          maxLength: 256
+          minLength: 1
+          type: string
+      required:
+        - agent
+        - session_id
+      type: object
+    SessionResponse:
+      additionalProperties: true
+      properties:
+        agent:
+          type: string
+        session_id:
+          type: string
+        step:
+          maxLength: 256
+          minLength: 1
+          type: string
+      required:
+        - agent
+        - session_id
+      type: object
+    SetCronAccessRequestBody:
+      additionalProperties: false
+      properties:
+        define:
+          $ref: "#/components/schemas/CronGrant"
+        observe:
+          $ref: "#/components/schemas/CronGrant"
+        revision:
+          format: int64
+          minimum: 0
+          type: integer
+      required:
+        - define
+        - observe
+        - revision
+      type: object
     SetFederationSpokeNameRequestBody:
       additionalProperties: false
       properties:
@@ -6921,6 +9185,99 @@ components:
       required:
         - visibility
         - team_uids
+      type: object
+    ShowCronJobResponseBody:
+      additionalProperties: true
+      properties:
+        job:
+          $ref: "#/components/schemas/CronJob"
+        last_run:
+          additionalProperties: true
+          description: The job's latest run by creation time, then UID; null when it never ran
+          properties:
+            actor:
+              type: string
+            created_at:
+              format: date-time
+              type: string
+            definition_event_uid:
+              type: string
+            ended_at:
+              format: date-time
+              type: string
+            executor_label:
+              type: string
+            id:
+              format: int64
+              type: integer
+            issue_short_id:
+              type: string
+            issue_uid:
+              type: string
+            job_name:
+              type: string
+            job_uid:
+              type: string
+            occurrence_key:
+              type: string
+            project_id:
+              format: int64
+              type: integer
+            revision:
+              format: int64
+              type: integer
+            staleness:
+              $ref: "#/components/schemas/RunStaleness"
+            started_at:
+              format: date-time
+              type: string
+            status:
+              type: string
+            summary:
+              $ref: "#/components/schemas/SummaryResponse"
+            teammate:
+              type: string
+            uid:
+              type: string
+            updated_at:
+              format: date-time
+              type: string
+            workflow_definition_event_uid:
+              type: string
+            workflow_name:
+              type: string
+            workflow_uid:
+              type: string
+          required:
+            - id
+            - uid
+            - project_id
+            - actor
+            - status
+            - summary
+            - revision
+            - created_at
+            - updated_at
+          type:
+            - object
+            - "null"
+        passover:
+          additionalProperties: true
+          properties:
+            invalid:
+              type: boolean
+            scope:
+              type: string
+            through:
+              format: date-time
+              type: string
+          type:
+            - object
+            - "null"
+      required:
+        - job
+        - passover
+        - last_run
       type: object
     ShowIssueOut:
       additionalProperties: true
@@ -6990,6 +9347,9 @@ components:
           type: string
         status:
           type: string
+        successor:
+          $ref: "#/components/schemas/IssueRef"
+          description: "For an issue closed as duplicate or superseded: the issue its close names, when the caller may see it."
         teammate:
           type: string
         title:
@@ -7040,6 +9400,12 @@ components:
           items:
             $ref: "#/components/schemas/ClaimViolationOut"
           type: array
+        close_event_uid:
+          type: string
+        close_evidence:
+          items:
+            $ref: "#/components/schemas/RetainedEvidence"
+          type: array
         comments:
           items:
             $ref: "#/components/schemas/CommentOut"
@@ -7078,6 +9444,11 @@ components:
           items:
             $ref: "#/components/schemas/PendingClaimOut"
           type: array
+        timed_claim_actor:
+          description: Actor the hub assigns to a forwarded timed claim, when known.
+          type: string
+        verification:
+          $ref: "#/components/schemas/Verification"
         web_url:
           description: Browser URL for this issue in the owning daemon.
           type: string
@@ -7137,11 +9508,32 @@ components:
         input_tokens:
           format: int64
           type: integer
+        log_ref:
+          type: string
         message:
           type: string
         output_tokens:
           format: int64
           type: integer
+        reason:
+          type: string
+        sessions:
+          items:
+            $ref: "#/components/schemas/Session"
+          maxItems: 64
+          minItems: 1
+          type: array
+        sessions_incomplete:
+          const: true
+          type: boolean
+        steps:
+          items:
+            $ref: "#/components/schemas/SummaryStep"
+          type: array
+        trigger:
+          type: string
+        usage:
+          $ref: "#/components/schemas/SummaryUsage"
         version:
           format: int64
           type: integer
@@ -7154,16 +9546,125 @@ components:
         input_tokens:
           format: int64
           type: integer
+        log_ref:
+          type: string
         message:
           type: string
         output_tokens:
           format: int64
           type: integer
+        reason:
+          type: string
+        sessions:
+          items:
+            $ref: "#/components/schemas/SessionResponse"
+          maxItems: 64
+          minItems: 1
+          type: array
+        sessions_incomplete:
+          const: true
+          type: boolean
+        steps:
+          items:
+            $ref: "#/components/schemas/SummaryStepResponse"
+          type: array
+        trigger:
+          type: string
+        usage:
+          $ref: "#/components/schemas/SummaryUsageResponse"
         version:
           format: int64
           type: integer
       required:
         - version
+      type: object
+    SummaryStep:
+      additionalProperties: false
+      properties:
+        attempts:
+          format: int64
+          type: integer
+        ended_at:
+          type: string
+        exit_code:
+          format: int32
+          type: integer
+        key:
+          type: string
+        message:
+          type: string
+        reason:
+          type: string
+        started_at:
+          type: string
+        status:
+          type: string
+      required:
+        - key
+        - status
+      type: object
+    SummaryStepResponse:
+      additionalProperties: true
+      properties:
+        attempts:
+          format: int64
+          type: integer
+        ended_at:
+          type: string
+        exit_code:
+          format: int32
+          type: integer
+        key:
+          type: string
+        message:
+          type: string
+        reason:
+          type: string
+        started_at:
+          type: string
+        status:
+          type: string
+      required:
+        - key
+        - status
+      type: object
+    SummaryUsage:
+      additionalProperties: false
+      properties:
+        cache_read_tokens:
+          format: int64
+          type: integer
+        cache_write_tokens:
+          format: int64
+          type: integer
+        cost_micros:
+          format: int64
+          type: integer
+        currency:
+          type: string
+        model:
+          type: string
+      required:
+        - model
+      type: object
+    SummaryUsageResponse:
+      additionalProperties: true
+      properties:
+        cache_read_tokens:
+          format: int64
+          type: integer
+        cache_write_tokens:
+          format: int64
+          type: integer
+        cost_micros:
+          format: int64
+          type: integer
+        currency:
+          type: string
+        model:
+          type: string
+      required:
+        - model
       type: object
     Team:
       additionalProperties: true
@@ -7193,6 +9694,11 @@ components:
     TokenOut:
       additionalProperties: true
       properties:
+        access:
+          enum:
+            - read
+            - write
+          type: string
         actor:
           type: string
         created_at:
@@ -7234,6 +9740,7 @@ components:
         - last_used_at
         - revoked_at
         - state
+        - access
       type: object
     TokenScopeIn:
       additionalProperties: false
@@ -7269,6 +9776,23 @@ components:
       type: object
     Transcript:
       additionalProperties: false
+      properties:
+        agent:
+          maxLength: 32
+          pattern: ^[a-z0-9][a-z0-9-]*$
+          type: string
+        session_id:
+          maxLength: 128
+          pattern: ^[a-zA-Z0-9][a-zA-Z0-9._-]{0,127}$
+          type: string
+        url:
+          type: string
+      required:
+        - agent
+        - session_id
+      type: object
+    TranscriptResponse:
+      additionalProperties: true
       properties:
         agent:
           maxLength: 32
@@ -7361,11 +9885,16 @@ components:
           type: string
         close_requires_evidence:
           type: boolean
+        daemon_settings:
+          type: boolean
         expires_at:
           format: date-time
           type: string
         scope:
           $ref: "#/components/schemas/TokenScopeOut"
+        search_by_meaning:
+          description: Snapshot text search also lists tasks that match by meaning, from every project on this computer.
+          type: boolean
         token_audit_read:
           type: boolean
         updates:
@@ -7379,6 +9908,49 @@ components:
         - writable
         - updates
         - actor_policy
+      type: object
+    UIDescendants:
+      additionalProperties: true
+      properties:
+        issues:
+          description: Every readable descendant of a collection issue that is not itself in collection, whatever its status. An issue the principal cannot read hides its own descendants too.
+          items:
+            $ref: "#/components/schemas/UIIssue"
+          type: array
+        links:
+          description: "The parent link of each issue in issues: from_issue_uid is the descendant and to_issue_uid its parent, in collection or in issues."
+          items:
+            $ref: "#/components/schemas/UILink"
+          type: array
+      required:
+        - issues
+        - links
+      type: object
+    UIFolder:
+      additionalProperties: true
+      properties:
+        name:
+          type: string
+        path:
+          type: string
+      required:
+        - name
+        - path
+      type: object
+    UIFoldersResponseBody:
+      additionalProperties: true
+      properties:
+        folders:
+          items:
+            $ref: "#/components/schemas/UIFolder"
+          type: array
+        parent:
+          type: string
+        path:
+          type: string
+      required:
+        - path
+        - folders
       type: object
     UIGraph:
       additionalProperties: true
@@ -7439,6 +10011,73 @@ components:
         - kind
         - other_uid
       type: object
+    UIHistoryEvent:
+      additionalProperties: true
+      properties:
+        actor:
+          type: string
+        attributed_teammate:
+          type: string
+        content_hash:
+          type: string
+        created_at:
+          format: date-time
+          type: string
+        hlc_counter:
+          format: int64
+          type: integer
+        hlc_physical_ms:
+          format: int64
+          type: integer
+        id:
+          format: int64
+          type: integer
+        issue_id:
+          format: int64
+          type: integer
+        issue_short_id:
+          type: string
+        issue_uid:
+          type: string
+        origin_instance_uid:
+          type: string
+        payload:
+          type: string
+        project_id:
+          format: int64
+          type: integer
+        project_name:
+          type: string
+        project_uid:
+          type: string
+        related_issue_id:
+          format: int64
+          type: integer
+        related_issue_short_id:
+          type: string
+        related_issue_uid:
+          type: string
+        transcript_url:
+          type: string
+        type:
+          type: string
+        uid:
+          type: string
+      required:
+        - id
+        - uid
+        - origin_instance_uid
+        - project_id
+        - project_uid
+        - project_name
+        - type
+        - actor
+        - payload
+        - hlc_physical_ms
+        - hlc_counter
+        - content_hash
+        - created_at
+      type: object
     UIIssue:
       additionalProperties: true
       properties:
@@ -7458,6 +10097,9 @@ components:
           type: string
         closed_reason:
           type: string
+        comment_count:
+          format: int64
+          type: integer
         content_revision:
           format: int64
           type: integer
@@ -7611,6 +10253,9 @@ components:
         from_status:
           description: Current status of the from_issue_uid issue.
           type: string
+        from_title:
+          description: Current title of the from_issue_uid issue. Present only in selected.links.
+          type: string
         id:
           format: int64
           type: integer
@@ -7623,6 +10268,9 @@ components:
           type: string
         to_status:
           description: Current status of the to_issue_uid issue.
+          type: string
+        to_title:
+          description: Current title of the to_issue_uid issue. Present only in selected.links.
           type: string
         type:
           type: string
@@ -7702,7 +10350,7 @@ components:
           $ref: "#/components/schemas/Event"
         history:
           items:
-            $ref: "#/components/schemas/Event"
+            $ref: "#/components/schemas/UIHistoryEvent"
           type: array
         issue:
           $ref: "#/components/schemas/UIIssue"
@@ -7737,6 +10385,10 @@ components:
           items:
             $ref: "#/components/schemas/UIProject"
           type: array
+        closed_total:
+          description: Number of matching closed issues, present only when closed_limit is set.
+          format: int64
+          type: integer
         collection:
           items:
             $ref: "#/components/schemas/UIIssue"
@@ -7751,8 +10403,17 @@ components:
         cursor:
           format: int64
           type: integer
+        descendants:
+          $ref: "#/components/schemas/UIDescendants"
+          description: Present only when include_descendants is true.
         graph:
           $ref: "#/components/schemas/UIGraph"
+        list_reused:
+          description: When true, catalog, collection, and collection_links are empty arrays. Keep those fields from the matching list.
+          type: boolean
+        list_version:
+          description: Opaque validator for this list across issue selections.
+          type: string
         origin:
           type: string
         origin_stable:
@@ -7816,9 +10477,63 @@ components:
         - events
         - changed
       type: object
+    ValidationCollisions:
+      additionalProperties: true
+      properties:
+        items:
+          items:
+            $ref: "#/components/schemas/CollisionItem"
+          type: array
+        skipped:
+          format: int64
+          type: integer
+        truncated:
+          type: boolean
+        until:
+          format: date-time
+          type: string
+      required:
+        - until
+        - items
+        - skipped
+        - truncated
+      type: object
+    VerdictEvidence:
+      additionalProperties: true
+      properties:
+        comment:
+          type: string
+        type:
+          type: string
+      required:
+        - type
+        - comment
+      type: object
+    Verification:
+      additionalProperties: true
+      properties:
+        confirmed:
+          items:
+            $ref: "#/components/schemas/ConfirmedClaim"
+          type: array
+        evidence:
+          items:
+            $ref: "#/components/schemas/VerdictEvidence"
+          type: array
+        open_refutations:
+          items:
+            $ref: "#/components/schemas/OpenRefutation"
+          type: array
+        required:
+          type: boolean
+      required:
+        - required
+        - confirmed
+        - open_refutations
+      type: object
 info:
   title: kata
-  version: 0.71.0
+  version: 0.160.0
 openapi: 3.1.0
 paths:
   /api/v1/audit/closes:
@@ -7846,10 +10561,26 @@ paths:
           schema:
             description: "RFC3339 timestamp (default: now)"
             type: string
-        - explode: false
+        - description: Filter by the actor who closed the issue
+          explode: false
           in: query
           name: actor
           schema:
+            description: Filter by the actor who closed the issue
+            type: string
+        - description: Issue reference in the audited project
+          explode: false
+          in: query
+          name: issue
+          schema:
+            description: Issue reference in the audited project
+            type: string
+        - description: Exact session_id recorded on the close
+          explode: false
+          in: query
+          name: session
+          schema:
+            description: Exact session_id recorded on the close
             type: string
         - description: filter to closes of children of parent <ref>
           explode: false
@@ -8028,6 +10759,224 @@ paths:
               schema:
                 $ref: "#/components/schemas/ErrorEnvelope"
           description: Error
+  /api/v1/cron/jobs:
+    get:
+      operationId: listAllCronJobs
+      parameters:
+        - explode: true
+          in: query
+          name: project_ids
+          schema:
+            items:
+              format: int64
+              type: integer
+            type: array
+        - description: List only jobs whose latest run has any of these statuses, or never_ran for jobs without runs; repeat the parameter for several
+          explode: true
+          in: query
+          name: status
+          schema:
+            description: List only jobs whose latest run has any of these statuses, or never_ran for jobs without runs; repeat the parameter for several
+            items:
+              enum:
+                - running
+                - succeeded
+                - failed
+                - cancelled
+                - unknown
+                - skipped
+                - never_ran
+              type: string
+            maxItems: 7
+            type: array
+        - explode: false
+          in: query
+          name: include_deleted
+          schema:
+            type: boolean
+      responses:
+        "200":
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/AllCronJobsResponseBody"
+          description: OK
+        default:
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorEnvelope"
+          description: Error
+  /api/v1/cron/runs:
+    get:
+      operationId: listAllCronRuns
+      parameters:
+        - explode: true
+          in: query
+          name: project_ids
+          schema:
+            items:
+              format: int64
+              type: integer
+            type: array
+        - description: Structured reason code, or an exact legacy reason first line
+          explode: false
+          in: query
+          name: reason
+          schema:
+            description: Structured reason code, or an exact legacy reason first line
+            type: string
+        - explode: false
+          in: query
+          name: job_uid
+          schema:
+            type: string
+        - explode: false
+          in: query
+          name: limit
+          schema:
+            format: int64
+            maximum: 100
+            minimum: 0
+            type: integer
+        - explode: false
+          in: query
+          name: before_uid
+          schema:
+            type: string
+        - description: List only runs with any of these statuses; repeat the parameter for several
+          explode: true
+          in: query
+          name: status
+          schema:
+            description: List only runs with any of these statuses; repeat the parameter for several
+            items:
+              enum:
+                - running
+                - succeeded
+                - failed
+                - cancelled
+                - unknown
+                - skipped
+              type: string
+            maxItems: 6
+            type: array
+        - description: Repeatable; matches any listed issue UID
+          explode: true
+          in: query
+          name: issue_uid
+          schema:
+            description: Repeatable; matches any listed issue UID
+            items:
+              type: string
+            type: array
+        - description: Repeatable; matches any listed executor label
+          explode: true
+          in: query
+          name: executor_label
+          schema:
+            description: Repeatable; matches any listed executor label
+            items:
+              type: string
+            type: array
+        - description: Repeatable; matches any listed teammate
+          explode: true
+          in: query
+          name: teammate
+          schema:
+            description: Repeatable; matches any listed teammate
+            items:
+              type: string
+            type: array
+        - description: Inclusive recording time (created_at) as an RFC 3339 instant; when repeated, the latest applies
+          explode: true
+          in: query
+          name: since
+          schema:
+            description: Inclusive recording time (created_at) as an RFC 3339 instant; when repeated, the latest applies
+            items:
+              type: string
+            type: array
+      responses:
+        "200":
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/AllCronRunsResponseBody"
+          description: OK
+        default:
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorEnvelope"
+          description: Error
+  /api/v1/daemon/settings:
+    get:
+      operationId: getDaemonSettings
+      responses:
+        "200":
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/DaemonSettings"
+          description: OK
+        "403":
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorEnvelope"
+          description: Forbidden
+        "404":
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorEnvelope"
+          description: Not Found
+        "500":
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorEnvelope"
+          description: Internal Server Error
+    put:
+      operationId: saveDaemonSettings
+      requestBody:
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/DaemonSettingsInput"
+        required: true
+      responses:
+        "200":
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/DaemonSettings"
+          description: OK
+        "403":
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorEnvelope"
+          description: Forbidden
+        "404":
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorEnvelope"
+          description: Not Found
+        "422":
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorEnvelope"
+          description: Unprocessable Entity
+        "500":
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorEnvelope"
+          description: Internal Server Error
   /api/v1/digest:
     get:
       operationId: digestGlobal
@@ -8109,6 +11058,39 @@ paths:
                 $ref: "#/components/schemas/ErrorEnvelope"
           description: Error
   /api/v1/embeddings/local:
+    delete:
+      operationId: turnOffLocalEmbeddings
+      responses:
+        "202":
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/LocalEmbeddingsStatus"
+          description: Accepted
+        "403":
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorEnvelope"
+          description: Forbidden
+        "404":
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorEnvelope"
+          description: Not Found
+        "409":
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorEnvelope"
+          description: Conflict
+        "500":
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorEnvelope"
+          description: Internal Server Error
     get:
       operationId: getLocalEmbeddings
       responses:
@@ -8163,40 +11145,28 @@ paths:
               schema:
                 $ref: "#/components/schemas/ErrorEnvelope"
           description: Internal Server Error
-  /api/v1/embeddings/local/restart:
-    post:
-      operationId: restartLocalEmbeddings
-      responses:
-        "202":
-          description: Accepted
-        "403":
-          content:
-            application/json:
-              schema:
-                $ref: "#/components/schemas/ErrorEnvelope"
-          description: Forbidden
-        "404":
-          content:
-            application/json:
-              schema:
-                $ref: "#/components/schemas/ErrorEnvelope"
-          description: Not Found
-        "409":
-          content:
-            application/json:
-              schema:
-                $ref: "#/components/schemas/ErrorEnvelope"
-          description: Conflict
-        "500":
-          content:
-            application/json:
-              schema:
-                $ref: "#/components/schemas/ErrorEnvelope"
-          description: Internal Server Error
   /api/v1/events:
     get:
       operationId: pollEvents
       parameters:
+        - description: Include event types starting with any of these literal, case-sensitive prefixes. Repeat for multiple prefixes.
+          explode: true
+          in: query
+          name: type
+          schema:
+            description: Include event types starting with any of these literal, case-sensitive prefixes. Repeat for multiple prefixes.
+            items:
+              type: string
+            type: array
+        - description: Exclude event types starting with any of these literal, case-sensitive prefixes. Exclusions win. Reset signals always pass.
+          explode: true
+          in: query
+          name: exclude_type
+          schema:
+            description: Exclude event types starting with any of these literal, case-sensitive prefixes. Exclusions win. Reset signals always pass.
+            items:
+              type: string
+            type: array
         - explode: false
           in: query
           name: after_id
@@ -8256,6 +11226,24 @@ paths:
           schema:
             format: int64
             type: integer
+        - description: Include event types starting with any of these literal, case-sensitive prefixes. Repeat for multiple prefixes.
+          explode: true
+          in: query
+          name: type
+          schema:
+            description: Include event types starting with any of these literal, case-sensitive prefixes. Repeat for multiple prefixes.
+            items:
+              type: string
+            type: array
+        - description: Exclude event types starting with any of these literal, case-sensitive prefixes. Exclusions win. Reset signals always pass.
+          explode: true
+          in: query
+          name: exclude_type
+          schema:
+            description: Exclude event types starting with any of these literal, case-sensitive prefixes. Exclusions win. Reset signals always pass.
+            items:
+              type: string
+            type: array
       responses:
         "200":
           content:
@@ -8708,6 +11696,13 @@ paths:
           name: compact
           schema:
             description: Leave out issue bodies and keep only the metadata keys meta filters name, so a large issue cannot make the page too large to read
+            type: boolean
+        - description: Leave out issue bodies while keeping metadata whole
+          explode: false
+          in: query
+          name: omit_body
+          schema:
+            description: Leave out issue bodies while keeping metadata whole
             type: boolean
         - explode: false
           in: query
@@ -9273,6 +12268,57 @@ paths:
               schema:
                 $ref: "#/components/schemas/ErrorEnvelope"
           description: Error
+  /api/v1/projects/{project_id}/cron/access:
+    get:
+      operationId: getCronAccess
+      parameters:
+        - in: path
+          name: project_id
+          required: true
+          schema:
+            format: int64
+            type: integer
+      responses:
+        "200":
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/CronAccessResponseBody"
+          description: OK
+        default:
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorEnvelope"
+          description: Error
+    put:
+      operationId: setCronAccess
+      parameters:
+        - in: path
+          name: project_id
+          required: true
+          schema:
+            format: int64
+            type: integer
+      requestBody:
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/SetCronAccessRequestBody"
+        required: true
+      responses:
+        "200":
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/CronAccessResponseBody"
+          description: OK
+        default:
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorEnvelope"
+          description: Error
   /api/v1/projects/{project_id}/cron/capabilities:
     get:
       operationId: getCronCapabilities
@@ -9315,6 +12361,29 @@ paths:
           name: include_deleted
           schema:
             type: boolean
+        - description: List only jobs whose latest run has any of these statuses, or never_ran for jobs without runs; repeat the parameter for several
+          explode: true
+          in: query
+          name: status
+          schema:
+            description: List only jobs whose latest run has any of these statuses, or never_ran for jobs without runs; repeat the parameter for several
+            items:
+              enum:
+                - running
+                - succeeded
+                - failed
+                - cancelled
+                - unknown
+                - skipped
+                - never_ran
+              type: string
+            maxItems: 7
+            type: array
+        - explode: false
+          in: query
+          name: include
+          schema:
+            type: string
       responses:
         "200":
           content:
@@ -9360,6 +12429,77 @@ paths:
               schema:
                 $ref: "#/components/schemas/ErrorEnvelope"
           description: Error
+  /api/v1/projects/{project_id}/cron/jobs/validate:
+    post:
+      operationId: validateCronJob
+      parameters:
+        - in: path
+          name: project_id
+          required: true
+          schema:
+            format: int64
+            type: integer
+        - description: RFC3339 preview start; defaults to daemon now.
+          explode: false
+          in: query
+          name: from
+          schema:
+            description: RFC3339 preview start; defaults to daemon now.
+            type: string
+        - description: Number of next fires, from 1 through 100; defaults to 5.
+          explode: false
+          in: query
+          name: count
+          schema:
+            default: 5
+            description: Number of next fires, from 1 through 100; defaults to 5.
+            format: int64
+            maximum: 100
+            minimum: 1
+            type: integer
+      requestBody:
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/CronValidationBody"
+        required: true
+      responses:
+        "200":
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/CronValidationResult"
+          description: OK
+        "400":
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorEnvelope"
+          description: Bad Request
+        "404":
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorEnvelope"
+          description: Not Found
+        "413":
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorEnvelope"
+          description: Request Entity Too Large
+        "422":
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorEnvelope"
+          description: Unprocessable Entity
+        "500":
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorEnvelope"
+          description: Internal Server Error
   /api/v1/projects/{project_id}/cron/jobs/{cron_uid}:
     delete:
       operationId: archiveCronJob
@@ -9412,12 +12552,17 @@ paths:
           required: true
           schema:
             type: string
+        - explode: false
+          in: query
+          name: include
+          schema:
+            type: string
       responses:
         "200":
           content:
             application/json:
               schema:
-                $ref: "#/components/schemas/CronJobResponseBody"
+                $ref: "#/components/schemas/ShowCronJobResponseBody"
           description: OK
         default:
           content:
@@ -9455,6 +12600,133 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/CronJobResponseBody"
+          description: OK
+        default:
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorEnvelope"
+          description: Error
+  /api/v1/projects/{project_id}/cron/jobs/{cron_uid}/dispatch:
+    get:
+      operationId: explainCronJobDispatch
+      parameters:
+        - in: path
+          name: project_id
+          required: true
+          schema:
+            format: int64
+            type: integer
+        - in: path
+          name: cron_uid
+          required: true
+          schema:
+            type: string
+      responses:
+        "200":
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/CronDispatchExplanation"
+          description: OK
+        default:
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorEnvelope"
+          description: Error
+  /api/v1/projects/{project_id}/cron/jobs/{cron_uid}/inputs:
+    get:
+      operationId: getCronJobInputs
+      parameters:
+        - in: path
+          name: project_id
+          required: true
+          schema:
+            format: int64
+            type: integer
+        - in: path
+          name: cron_uid
+          required: true
+          schema:
+            type: string
+      responses:
+        "200":
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/CronJobInputsResponseBody"
+          description: OK
+        default:
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorEnvelope"
+          description: Error
+  /api/v1/projects/{project_id}/cron/jobs/{cron_uid}/pause:
+    post:
+      operationId: pauseCronJob
+      parameters:
+        - in: header
+          name: Authorization
+          schema:
+            type: string
+        - in: path
+          name: project_id
+          required: true
+          schema:
+            format: int64
+            type: integer
+        - in: path
+          name: cron_uid
+          required: true
+          schema:
+            type: string
+      requestBody:
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/CronJobEnabledActionBody"
+      responses:
+        "200":
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/CronJobResponseBody"
+          description: OK
+        default:
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorEnvelope"
+          description: Error
+  /api/v1/projects/{project_id}/cron/jobs/{cron_uid}/requests:
+    post:
+      operationId: requestCronJobRun
+      parameters:
+        - in: path
+          name: project_id
+          required: true
+          schema:
+            format: int64
+            type: integer
+        - in: path
+          name: cron_uid
+          required: true
+          schema:
+            type: string
+      requestBody:
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/CronRequestBody"
+        required: true
+      responses:
+        "200":
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/CronRequestResponseBody"
           description: OK
         default:
           content:
@@ -9500,6 +12772,190 @@ paths:
               schema:
                 $ref: "#/components/schemas/ErrorEnvelope"
           description: Error
+  /api/v1/projects/{project_id}/cron/jobs/{cron_uid}/resume:
+    post:
+      operationId: resumeCronJob
+      parameters:
+        - in: header
+          name: Authorization
+          schema:
+            type: string
+        - in: path
+          name: project_id
+          required: true
+          schema:
+            format: int64
+            type: integer
+        - in: path
+          name: cron_uid
+          required: true
+          schema:
+            type: string
+      requestBody:
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/CronJobResumeBody"
+      responses:
+        "200":
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/CronJobResponseBody"
+          description: OK
+        default:
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorEnvelope"
+          description: Error
+  /api/v1/projects/{project_id}/cron/jobs/{cron_uid}/versions:
+    get:
+      operationId: listCronJobVersions
+      parameters:
+        - in: path
+          name: project_id
+          required: true
+          schema:
+            format: int64
+            type: integer
+        - in: path
+          name: cron_uid
+          required: true
+          schema:
+            type: string
+        - explode: false
+          in: query
+          name: limit
+          schema:
+            default: 20
+            format: int64
+            maximum: 100
+            minimum: 0
+            type: integer
+        - explode: false
+          in: query
+          name: before_event_uid
+          schema:
+            type: string
+      responses:
+        "200":
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ListCronVersionsResponseBody"
+          description: OK
+        default:
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorEnvelope"
+          description: Error
+  /api/v1/projects/{project_id}/cron/pause:
+    delete:
+      operationId: resumeCronProject
+      parameters:
+        - in: path
+          name: project_id
+          required: true
+          schema:
+            format: int64
+            type: integer
+        - explode: false
+          in: query
+          name: discard_missed
+          schema:
+            type: boolean
+        - in: header
+          name: If-Match
+          schema:
+            type: string
+      requestBody:
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/CronProjectPauseBody"
+      responses:
+        "200":
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/CronProjectPauseResponseBody"
+          description: OK
+        default:
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorEnvelope"
+          description: Error
+    put:
+      operationId: pauseCronProject
+      parameters:
+        - in: path
+          name: project_id
+          required: true
+          schema:
+            format: int64
+            type: integer
+        - explode: false
+          in: query
+          name: discard_missed
+          schema:
+            type: boolean
+        - in: header
+          name: If-Match
+          schema:
+            type: string
+      requestBody:
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/CronProjectPauseBody"
+      responses:
+        "200":
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/CronProjectPauseResponseBody"
+          description: OK
+        default:
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorEnvelope"
+          description: Error
+  /api/v1/projects/{project_id}/cron/requests:
+    get:
+      operationId: listCronRequests
+      parameters:
+        - in: path
+          name: project_id
+          required: true
+          schema:
+            format: int64
+            type: integer
+        - explode: false
+          in: query
+          name: state
+          schema:
+            enum:
+              - pending
+              - answered
+              - expired
+            type: string
+      responses:
+        "200":
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/CronRequestListResponseBody"
+          description: OK
+        default:
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorEnvelope"
+          description: Error
   /api/v1/projects/{project_id}/cron/runs:
     get:
       operationId: listCronRuns
@@ -9510,6 +12966,13 @@ paths:
           schema:
             format: int64
             type: integer
+        - description: Structured reason code, or an exact legacy reason first line
+          explode: false
+          in: query
+          name: reason
+          schema:
+            description: Structured reason code, or an exact legacy reason first line
+            type: string
         - explode: false
           in: query
           name: job_uid
@@ -9528,12 +12991,151 @@ paths:
           name: before_uid
           schema:
             type: string
+        - description: List only runs with any of these statuses; repeat the parameter for several
+          explode: true
+          in: query
+          name: status
+          schema:
+            description: List only runs with any of these statuses; repeat the parameter for several
+            items:
+              enum:
+                - running
+                - succeeded
+                - failed
+                - cancelled
+                - unknown
+                - skipped
+              type: string
+            maxItems: 6
+            type: array
+        - description: Repeatable; matches any listed issue UID
+          explode: true
+          in: query
+          name: issue_uid
+          schema:
+            description: Repeatable; matches any listed issue UID
+            items:
+              type: string
+            type: array
+        - description: Repeatable; matches any listed executor label
+          explode: true
+          in: query
+          name: executor_label
+          schema:
+            description: Repeatable; matches any listed executor label
+            items:
+              type: string
+            type: array
+        - description: Repeatable; matches any listed teammate
+          explode: true
+          in: query
+          name: teammate
+          schema:
+            description: Repeatable; matches any listed teammate
+            items:
+              type: string
+            type: array
+        - description: Inclusive recording time (created_at) as an RFC 3339 instant; when repeated, the latest applies
+          explode: true
+          in: query
+          name: since
+          schema:
+            description: Inclusive recording time (created_at) as an RFC 3339 instant; when repeated, the latest applies
+            items:
+              type: string
+            type: array
       responses:
         "200":
           content:
             application/json:
               schema:
                 $ref: "#/components/schemas/CronRunsResponseBody"
+          description: OK
+        default:
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorEnvelope"
+          description: Error
+  /api/v1/projects/{project_id}/cron/runs/actions/prune:
+    post:
+      operationId: pruneCronRuns
+      parameters:
+        - in: path
+          name: project_id
+          required: true
+          schema:
+            format: int64
+            type: integer
+        - in: header
+          name: X-Kata-Confirm
+          schema:
+            type: string
+      requestBody:
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/PruneCronRunsBody"
+        required: true
+      responses:
+        "200":
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/CronRunPruneResult"
+          description: OK
+        default:
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorEnvelope"
+          description: Error
+  /api/v1/projects/{project_id}/cron/runs/stats:
+    get:
+      operationId: getCronRunStats
+      parameters:
+        - in: path
+          name: project_id
+          required: true
+          schema:
+            format: int64
+            type: integer
+        - explode: false
+          in: query
+          name: job_uid
+          schema:
+            type: string
+        - explode: false
+          in: query
+          name: workflow_uid
+          schema:
+            type: string
+        - explode: false
+          in: query
+          name: since
+          schema:
+            type: string
+        - explode: false
+          in: query
+          name: until
+          schema:
+            type: string
+        - explode: false
+          in: query
+          name: bucket
+          schema:
+            type: string
+        - explode: false
+          in: query
+          name: timezone
+          schema:
+            type: string
+      responses:
+        "200":
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/CronRunStatsResponseBody"
           description: OK
         default:
           content:
@@ -9602,6 +13204,159 @@ paths:
               schema:
                 $ref: "#/components/schemas/ErrorEnvelope"
           description: Error
+  /api/v1/projects/{project_id}/cron/runs/{run_uid}/cancel-request:
+    post:
+      operationId: requestCronRunCancel
+      parameters:
+        - in: path
+          name: project_id
+          required: true
+          schema:
+            format: int64
+            type: integer
+        - in: path
+          name: run_uid
+          required: true
+          schema:
+            type: string
+      requestBody:
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/CronRequestBody"
+        required: true
+      responses:
+        "200":
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/CronRequestResponseBody"
+          description: OK
+        default:
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorEnvelope"
+          description: Error
+  /api/v1/projects/{project_id}/cron/runs/{run_uid}/reap:
+    post:
+      operationId: reapCronRun
+      parameters:
+        - in: path
+          name: project_id
+          required: true
+          schema:
+            format: int64
+            type: integer
+        - in: path
+          name: run_uid
+          required: true
+          schema:
+            type: string
+      requestBody:
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/ReapCronRunBody"
+        required: true
+      responses:
+        "200":
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ReapCronRunResponseBody"
+          description: OK
+        default:
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorEnvelope"
+          description: Error
+  /api/v1/projects/{project_id}/cron/runs/{run_uid}/usage:
+    get:
+      operationId: getCronRunUsage
+      parameters:
+        - in: path
+          name: project_id
+          required: true
+          schema:
+            format: int64
+            type: integer
+        - in: path
+          name: run_uid
+          required: true
+          schema:
+            type: string
+      responses:
+        "200":
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/RunUsage"
+          description: OK
+        default:
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorEnvelope"
+          description: Error
+  /api/v1/projects/{project_id}/cron/runtimes:
+    get:
+      operationId: listCronRuntimes
+      parameters:
+        - in: path
+          name: project_id
+          required: true
+          schema:
+            format: int64
+            type: integer
+      responses:
+        "200":
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/RuntimeInventory"
+          description: OK
+        default:
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorEnvelope"
+          description: Error
+  /api/v1/projects/{project_id}/cron/runtimes/{runtime_uid}:
+    put:
+      operationId: beatCronRuntime
+      parameters:
+        - in: path
+          name: project_id
+          required: true
+          schema:
+            format: int64
+            type: integer
+        - in: path
+          name: runtime_uid
+          required: true
+          schema:
+            type: string
+      requestBody:
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/BeatCronRuntimeBody"
+        required: true
+      responses:
+        "200":
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/BeatCronRuntimeResponseBody"
+          description: OK
+        default:
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorEnvelope"
+          description: Error
   /api/v1/projects/{project_id}/cron/workflows:
     get:
       operationId: listCronWorkflows
@@ -9658,6 +13413,59 @@ paths:
               schema:
                 $ref: "#/components/schemas/ErrorEnvelope"
           description: Error
+  /api/v1/projects/{project_id}/cron/workflows/validate:
+    post:
+      operationId: validateCronWorkflow
+      parameters:
+        - in: path
+          name: project_id
+          required: true
+          schema:
+            format: int64
+            type: integer
+      requestBody:
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/CronValidationBody"
+        required: true
+      responses:
+        "200":
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/CronValidationResult"
+          description: OK
+        "400":
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorEnvelope"
+          description: Bad Request
+        "404":
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorEnvelope"
+          description: Not Found
+        "413":
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorEnvelope"
+          description: Request Entity Too Large
+        "422":
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorEnvelope"
+          description: Unprocessable Entity
+        "500":
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorEnvelope"
+          description: Internal Server Error
   /api/v1/projects/{project_id}/cron/workflows/{cron_uid}:
     delete:
       operationId: archiveCronWorkflow
@@ -9786,6 +13594,48 @@ paths:
               schema:
                 $ref: "#/components/schemas/ErrorEnvelope"
           description: Error
+  /api/v1/projects/{project_id}/cron/workflows/{cron_uid}/versions:
+    get:
+      operationId: listCronWorkflowVersions
+      parameters:
+        - in: path
+          name: project_id
+          required: true
+          schema:
+            format: int64
+            type: integer
+        - in: path
+          name: cron_uid
+          required: true
+          schema:
+            type: string
+        - explode: false
+          in: query
+          name: limit
+          schema:
+            default: 20
+            format: int64
+            maximum: 100
+            minimum: 0
+            type: integer
+        - explode: false
+          in: query
+          name: before_event_uid
+          schema:
+            type: string
+      responses:
+        "200":
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ListCronVersionsResponseBody"
+          description: OK
+        default:
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorEnvelope"
+          description: Error
   /api/v1/projects/{project_id}/digest:
     get:
       operationId: digestProject
@@ -9831,6 +13681,24 @@ paths:
     get:
       operationId: pollProjectEvents
       parameters:
+        - description: Include event types starting with any of these literal, case-sensitive prefixes. Repeat for multiple prefixes.
+          explode: true
+          in: query
+          name: type
+          schema:
+            description: Include event types starting with any of these literal, case-sensitive prefixes. Repeat for multiple prefixes.
+            items:
+              type: string
+            type: array
+        - description: Exclude event types starting with any of these literal, case-sensitive prefixes. Exclusions win. Reset signals always pass.
+          explode: true
+          in: query
+          name: exclude_type
+          schema:
+            description: Exclude event types starting with any of these literal, case-sensitive prefixes. Exclusions win. Reset signals always pass.
+            items:
+              type: string
+            type: array
         - in: path
           name: project_id
           required: true
@@ -10112,6 +13980,11 @@ paths:
           required: true
           schema:
             type: string
+        - explode: false
+          in: query
+          name: sha256
+          schema:
+            type: string
       responses:
         "200":
           content:
@@ -10260,6 +14133,13 @@ paths:
           name: Authorization
           schema:
             type: string
+        - description: When true on a non-adoption push batch, accept authorized events and return refused_events for events touching issues in unenrolled projects instead of rejecting the entire batch with 403.
+          explode: false
+          in: query
+          name: partial_not_enrolled
+          schema:
+            description: When true on a non-adoption push batch, accept authorized events and return refused_events for events touching issues in unenrolled projects instead of rejecting the entire batch with 403.
+            type: boolean
       requestBody:
         content:
           application/json:
@@ -10547,6 +14427,13 @@ paths:
           name: Authorization
           schema:
             type: string
+        - explode: false
+          in: query
+          name: epoch
+          schema:
+            format: int64
+            minimum: 0
+            type: integer
       responses:
         "200":
           content:
@@ -10561,6 +14448,35 @@ paths:
             X-Kata-Required-Event-Features:
               schema:
                 type: string
+        default:
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorEnvelope"
+          description: Error
+  /api/v1/projects/{project_id}/federation/relay/root-key-transitions:
+    post:
+      operationId: relayRootKeyTransitions
+      parameters:
+        - in: path
+          name: project_id
+          required: true
+          schema:
+            format: int64
+            type: integer
+        - in: header
+          name: Authorization
+          schema:
+            type: string
+      requestBody:
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/RelayRootKeyTransitionsRequestBody"
+        required: true
+      responses:
+        "204":
+          description: No Content
         default:
           content:
             application/json:
@@ -10903,6 +14819,40 @@ paths:
               schema:
                 $ref: "#/components/schemas/ErrorEnvelope"
           description: Error
+  /api/v1/projects/{project_id}/issue-sync/{provider}/publish:
+    post:
+      operationId: publishIssue
+      parameters:
+        - in: path
+          name: project_id
+          required: true
+          schema:
+            format: int64
+            type: integer
+        - in: path
+          name: provider
+          required: true
+          schema:
+            type: string
+      requestBody:
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/PublishIssueRequestBody"
+        required: true
+      responses:
+        "200":
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/PublishIssueResponseBody"
+          description: OK
+        default:
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorEnvelope"
+          description: Error
   /api/v1/projects/{project_id}/issue-sync/{provider}/status:
     get:
       operationId: getIssueSyncStatus
@@ -10955,6 +14905,13 @@ paths:
           name: compact
           schema:
             description: Leave out issue bodies and keep only the metadata keys meta filters name, so a large issue cannot make the page too large to read
+            type: boolean
+        - description: Leave out issue bodies while keeping metadata whole
+          explode: false
+          in: query
+          name: omit_body
+          schema:
+            description: Leave out issue bodies while keeping metadata whole
             type: boolean
         - in: path
           name: project_id
@@ -11187,6 +15144,10 @@ paths:
           required: true
           schema:
             type: string
+        - in: header
+          name: If-Match
+          schema:
+            type: string
       requestBody:
         content:
           application/json:
@@ -11224,6 +15185,10 @@ paths:
         - in: path
           name: ref
           required: true
+          schema:
+            type: string
+        - in: header
+          name: If-Match
           schema:
             type: string
       requestBody:
@@ -11441,6 +15406,10 @@ paths:
           required: true
           schema:
             type: string
+        - in: header
+          name: If-Match
+          schema:
+            type: string
       requestBody:
         content:
           application/json:
@@ -11516,6 +15485,10 @@ paths:
         - in: path
           name: ref
           required: true
+          schema:
+            type: string
+        - in: header
+          name: If-Match
           schema:
             type: string
       requestBody:
@@ -11594,6 +15567,10 @@ paths:
         - in: path
           name: ref
           required: true
+          schema:
+            type: string
+        - in: header
+          name: If-Match
           schema:
             type: string
       requestBody:
@@ -12109,6 +16086,51 @@ paths:
               schema:
                 $ref: "#/components/schemas/ErrorEnvelope"
           description: Error
+  /api/v1/projects/{project_id}/issues/{ref}/file-evidence:
+    get:
+      operationId: readFileEvidence
+      parameters:
+        - in: path
+          name: project_id
+          required: true
+          schema:
+            format: int64
+            type: integer
+        - in: path
+          name: ref
+          required: true
+          schema:
+            type: string
+        - explode: false
+          in: query
+          name: event_uid
+          schema:
+            type: string
+        - explode: false
+          in: query
+          name: index
+          schema:
+            format: int64
+            minimum: 0
+            type: integer
+        - explode: false
+          in: query
+          name: content
+          schema:
+            type: boolean
+      responses:
+        "200":
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/FileEvidenceBody"
+          description: OK
+        default:
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorEnvelope"
+          description: Error
   /api/v1/projects/{project_id}/issues/{ref}/graph:
     get:
       operationId: reachableIssueGraph
@@ -12177,6 +16199,10 @@ paths:
           required: true
           schema:
             type: string
+        - in: header
+          name: If-Match
+          schema:
+            type: string
       requestBody:
         content:
           application/json:
@@ -12228,6 +16254,10 @@ paths:
           required: true
           schema:
             type: string
+        - in: header
+          name: If-Match
+          schema:
+            type: string
       requestBody:
         content:
           application/json:
@@ -12275,6 +16305,10 @@ paths:
         - explode: false
           in: query
           name: actor
+          schema:
+            type: string
+        - in: header
+          name: If-Match
           schema:
             type: string
       responses:
@@ -12494,6 +16528,10 @@ paths:
           required: true
           schema:
             type: string
+        - in: header
+          name: If-Match
+          schema:
+            type: string
       requestBody:
         content:
           application/json:
@@ -12538,6 +16576,10 @@ paths:
           in: query
           name: actor
           required: true
+          schema:
+            type: string
+        - in: header
+          name: If-Match
           schema:
             type: string
       responses:
@@ -12826,6 +16868,34 @@ paths:
               schema:
                 $ref: "#/components/schemas/ErrorEnvelope"
           description: Error
+  /api/v1/projects/{project_id}/notifications/actor:
+    get:
+      operationId: getProjectNotificationActor
+      parameters:
+        - in: path
+          name: project_id
+          required: true
+          schema:
+            format: int64
+            type: integer
+        - explode: false
+          in: query
+          name: requested_actor
+          schema:
+            type: string
+      responses:
+        "200":
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ProjectNotificationActorResponseBody"
+          description: OK
+        default:
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorEnvelope"
+          description: Error
   /api/v1/projects/{project_id}/ready:
     get:
       operationId: readyIssues
@@ -12882,6 +16952,44 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/ReadyResponseBody"
+          description: OK
+        default:
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorEnvelope"
+          description: Error
+  /api/v1/projects/{project_id}/ready/actions/claim:
+    post:
+      operationId: claimNextReadyIssue
+      parameters:
+        - in: path
+          name: project_id
+          required: true
+          schema:
+            format: int64
+            type: integer
+        - in: header
+          name: Authorization
+          schema:
+            type: string
+        - in: header
+          name: Idempotency-Key
+          schema:
+            maxLength: 256
+            type: string
+      requestBody:
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/ClaimNextReadyIssueRequestBody"
+        required: true
+      responses:
+        "200":
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ClaimNextReadyIssueResponseBody"
           description: OK
         default:
           content:
@@ -13077,7 +17185,7 @@ paths:
           description: Error
   /api/v1/projects/{project_id}/search:
     get:
-      description: Explicit semantic/hybrid modes return a validation error (400) when a configured embedding credential source is unusable or the provider rejects authentication or access. Default search returns lexical results with degraded_reason instead. Transient vector failures return unavailable (503) in explicit modes.
+      description: Semantic search fails when search by meaning cannot run. Hybrid search returns keyword matches with degraded_reason unless local provider credentials fail, search by meaning is off, the hub is busy, the index is unavailable, credentials restrict issue access, or filters exhaust the candidate limit. A shared project's hub can return keyword matches with its provider's credential error as the reason.
       operationId: searchIssues
       parameters:
         - description: Continuation for explicit lexical search with sort=oldest
@@ -13265,6 +17373,118 @@ paths:
               schema:
                 $ref: "#/components/schemas/ReadyGlobalResponseBody"
           description: OK
+        default:
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorEnvelope"
+          description: Error
+  /api/v1/search:
+    get:
+      description: Search active projects visible to the caller, oldest issues first. Only lexical search is supported.
+      operationId: searchAllIssues
+      parameters:
+        - explode: false
+          in: query
+          name: q
+          required: true
+          schema:
+            type: string
+        - explode: false
+          in: query
+          name: mode
+          required: true
+          schema:
+            enum:
+              - lexical
+            type: string
+        - description: Restrict to these positive project IDs
+          explode: true
+          in: query
+          name: project_ids
+          schema:
+            description: Restrict to these positive project IDs
+            items:
+              format: int64
+              type: integer
+            type: array
+        - explode: false
+          in: query
+          name: cursor
+          schema:
+            type: string
+        - description: Maximum results per page, default 20
+          explode: false
+          in: query
+          name: limit
+          schema:
+            description: Maximum results per page, default 20
+            format: int64
+            type: integer
+        - explode: false
+          in: query
+          name: status
+          schema:
+            enum:
+              - open
+              - closed
+            type: string
+        - explode: false
+          in: query
+          name: include_deleted
+          schema:
+            type: boolean
+        - explode: true
+          in: query
+          name: label
+          schema:
+            items:
+              type: string
+            type: array
+        - explode: true
+          in: query
+          name: exclude_label
+          schema:
+            items:
+              type: string
+            type: array
+      responses:
+        "200":
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/SearchAllResponseBody"
+          description: OK
+        "400":
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorEnvelope"
+          description: Bad Request
+        "401":
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorEnvelope"
+          description: Unauthorized
+        "403":
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorEnvelope"
+          description: Forbidden
+        "422":
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorEnvelope"
+          description: Unprocessable Entity
+        "500":
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorEnvelope"
+          description: Internal Server Error
         default:
           content:
             application/json:
@@ -13464,6 +17684,51 @@ paths:
               schema:
                 $ref: "#/components/schemas/ErrorEnvelope"
           description: Error
+  /api/v1/ui/folders:
+    get:
+      operationId: listUIFolders
+      parameters:
+        - explode: false
+          in: query
+          name: path
+          schema:
+            type: string
+      responses:
+        "200":
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/UIFoldersResponseBody"
+          description: OK
+        default:
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorEnvelope"
+          description: Error
+      summary: List local folders for the browser
+  /api/v1/ui/github-import:
+    post:
+      operationId: importGitHubProject
+      requestBody:
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/ImportGitHubProjectRequestBody"
+        required: true
+      responses:
+        "200":
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/InitProjectResponseBody"
+          description: OK
+        default:
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorEnvelope"
+          description: Error
   /api/v1/ui/issue-reference:
     get:
       operationId: resolveUIIssueReference
@@ -13536,6 +17801,16 @@ paths:
           name: q
           schema:
             type: string
+        - description: Issue status; omit to search open and closed issues
+          explode: false
+          in: query
+          name: status
+          schema:
+            description: Issue status; omit to search open and closed issues
+            enum:
+              - open
+              - closed
+            type: string
         - explode: false
           in: query
           name: project_uid
@@ -13573,6 +17848,13 @@ paths:
       description: Returns 304 without projection reads when If-None-Match matches the current durable cursor, normalized intent, and effective capabilities.
       operationId: readUISnapshot
       parameters:
+        - description: Version of the list held by the browser when selecting an issue.
+          explode: false
+          in: query
+          name: list_version
+          schema:
+            description: Version of the list held by the browser when selecting an issue.
+            type: string
         - in: header
           name: If-None-Match
           schema:
@@ -13641,6 +17923,13 @@ paths:
           name: include_history
           schema:
             type: boolean
+        - description: When true, descendants holds every issue below a collection issue through parent links, at any depth and in any project the principal can read, whatever the view and filters. Issues already in collection are left out.
+          explode: false
+          in: query
+          name: include_descendants
+          schema:
+            description: When true, descendants holds every issue below a collection issue through parent links, at any depth and in any project the principal can read, whatever the view and filters. Issues already in collection are left out.
+            type: boolean
         - explode: false
           in: query
           name: local_date
@@ -13655,6 +17944,14 @@ paths:
           in: query
           name: limit
           schema:
+            format: int64
+            type: integer
+        - description: When set (1-1000), collection holds every matching open issue but only this many of the most recently closed matching issues, and closed_total counts every matching closed issue. Not accepted for the today, upcoming, deadlines, and delegated views.
+          explode: false
+          in: query
+          name: closed_limit
+          schema:
+            description: When set (1-1000), collection holds every matching open issue but only this many of the most recently closed matching issues, and closed_total counts every matching closed issue. Not accepted for the today, upcoming, deadlines, and delegated views.
             format: int64
             type: integer
       responses:

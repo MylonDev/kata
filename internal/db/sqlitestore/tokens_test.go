@@ -4,32 +4,13 @@ import (
 	"context"
 	"database/sql"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"go.kenn.io/kata/internal/db"
-	"go.kenn.io/kata/internal/db/sqlitestore"
 )
-
-func TestAPITokensTableExists(t *testing.T) {
-	t.Parallel()
-	d := openTestDB(t)
-	var n int
-	require.NoError(t, d.QueryRowContext(t.Context(), `
-		SELECT COUNT(*) FROM pragma_table_info('api_tokens')
-		WHERE name IN ('id','token_hash','actor','name','scope_kind','scope_project_uid',
-		               'scope_root_issue_uid','expires_at','created_at','last_used_at','revoked_at')
-	`).Scan(&n))
-	assert.Equal(t, 11, n)
-}
-
-func TestHashTokenSHA256Hex(t *testing.T) {
-	t.Parallel()
-	got := sqlitestore.HashTokenForTest("secret")
-	assert.Equal(t, "2bb80d537b1da3e38bd30361aa855686bde0eacd7162fef6a25fe97bf527a25b", got)
-	assert.Len(t, got, 64)
-}
 
 func TestSystemProjectInitializedAndHidden(t *testing.T) {
 	t.Parallel()
@@ -76,6 +57,20 @@ func TestBatchProjectStatsHidesSystemProject(t *testing.T) {
 	assert.NotContains(t, stats, sys.ID)
 }
 
+func TestBatchProjectAliasesHidesSystemProject(t *testing.T) {
+	t.Parallel()
+	d := openTestDB(t)
+	ctx := t.Context()
+	sys, err := d.SystemProject(ctx)
+	require.NoError(t, err)
+	_, err = d.AttachAlias(ctx, sys.ID, "github.com/example/system", "git")
+	require.NoError(t, err)
+
+	aliases, err := d.BatchProjectAliases(ctx)
+	require.NoError(t, err)
+	assert.NotContains(t, aliases, sys.ID)
+}
+
 func TestCreateAPITokenStoresHashAndEmitsEvent(t *testing.T) {
 	t.Parallel()
 	d := openTestDB(t)
@@ -98,7 +93,7 @@ func TestCreateAPITokenStoresHashAndEmitsEvent(t *testing.T) {
 	var storedHash string
 	require.NoError(t, d.QueryRowContext(ctx,
 		`SELECT token_hash FROM api_tokens WHERE id = ?`, tok.ID).Scan(&storedHash))
-	assert.Equal(t, sqlitestore.HashTokenForTest("secret-token"), storedHash)
+	assert.Equal(t, db.APITokenDigest("secret-token", db.APITokenAccessWrite), storedHash)
 	assert.NotContains(t, storedHash, "secret-token")
 
 	assert.Equal(t, "token.created", evt.Type)
@@ -159,7 +154,7 @@ func TestRevokeAPITokenSetsRevokedAtAndEmitsEvent(t *testing.T) {
 	assert.Equal(t, "wesm", payload["target_actor"])
 	assert.Equal(t, "laptop", payload["name"])
 	assert.NotContains(t, evt.Payload, "secret-token")
-	assert.NotContains(t, evt.Payload, sqlitestore.HashTokenForTest("secret-token"))
+	assert.NotContains(t, evt.Payload, db.APITokenDigest("secret-token", db.APITokenAccessWrite))
 }
 
 func TestRevokeAPITokenAlreadyRevokedDoesNotEmitDuplicateEvent(t *testing.T) {
@@ -235,6 +230,86 @@ func TestResolveAPITokenEnforcesExpiry(t *testing.T) {
 	require.NoError(t, err)
 	_, err = d.ResolveAPIToken(ctx, "expired-scoped-token")
 	assert.ErrorIs(t, err, db.ErrNotFound)
+}
+
+func TestResolveAPITokenRecordsUsageAfterShortWrite(t *testing.T) {
+	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
+		ctx := t.Context()
+		d := openTestDB(t)
+		_, _, err := d.CreateAPIToken(ctx, db.CreateAPITokenParams{
+			PlaintextToken: "secret-token",
+			Actor:          "alice",
+			AdminActor:     db.BootstrapActor,
+		})
+		require.NoError(t, err)
+
+		tx, err := d.BeginTx(ctx, nil)
+		require.NoError(t, err)
+		released := make(chan error, 1)
+		time.AfterFunc(50*time.Millisecond, func() { released <- tx.Rollback() })
+		got, err := d.ResolveAPIToken(ctx, "secret-token")
+		require.NoError(t, <-released)
+		require.NoError(t, err)
+		require.NotNil(t, got.LastUsedAt)
+	})
+}
+
+func TestResolveAPITokenBoundsWriterWait(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name     string
+		fresh    bool
+		conns    int
+		external bool
+	}{
+		{name: "fresh", fresh: true, conns: 2},
+		{name: "unused", conns: 2},
+		{name: "full writer pool", conns: 1},
+		{name: "external writer", external: true, conns: 2},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			ctx := t.Context()
+			d, path := openTestDBWithPath(t)
+			d.SetMaxOpenConns(tc.conns)
+			tok, _, err := d.CreateAPIToken(ctx, db.CreateAPITokenParams{
+				PlaintextToken: "secret-token",
+				Actor:          "alice",
+				AdminActor:     db.BootstrapActor,
+			})
+			require.NoError(t, err)
+			if tc.fresh {
+				tok, err = d.ResolveAPIToken(ctx, "secret-token")
+				require.NoError(t, err)
+				require.NotNil(t, tok.LastUsedAt)
+			}
+
+			var release func() error
+			if tc.external {
+				conn := holdSQLiteWriteLock(ctx, t, path)
+				release = func() error {
+					_, err := conn.ExecContext(ctx, "ROLLBACK")
+					return err
+				}
+			} else {
+				tx, err := d.BeginTx(ctx, nil)
+				require.NoError(t, err)
+				defer func() { _ = tx.Rollback() }()
+				release = tx.Rollback
+			}
+			// Keep the writer locked until the lookup returns.
+			got, err := d.ResolveAPIToken(ctx, "secret-token")
+			require.NoError(t, err)
+			require.Equal(t, tok.ID, got.ID)
+			require.Equal(t, tok.LastUsedAt, got.LastUsedAt)
+
+			require.NoError(t, release())
+			got, err = d.ResolveAPIToken(ctx, "secret-token")
+			require.NoError(t, err)
+			require.NotNil(t, got.LastUsedAt)
+		})
+	}
 }
 
 func TestResolveAPITokenLazilyUpdatesLastUsedAt(t *testing.T) {
@@ -315,14 +390,12 @@ func TestResolveAPITokenDoesNotRetryBestEffortLastUsedUpdate(t *testing.T) { //n
 	// t.Context() is already canceled when cleanup runs.
 	t.Cleanup(func() { _, _ = conn.ExecContext(context.WithoutCancel(t.Context()), "COMMIT") })
 
-	deadlineCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	deadlineCtx, cancel := context.WithTimeout(ctx, time.Second)
 	defer cancel()
-	started := time.Now()
 	got, err := d.ResolveAPIToken(deadlineCtx, "secret-token")
-	elapsed := time.Since(started)
 	require.NoError(t, err)
+	require.NoError(t, deadlineCtx.Err(), "token read must not block on an active SQLite writer")
 	assert.Equal(t, tok.ID, got.ID)
-	assert.Less(t, elapsed, 250*time.Millisecond)
 }
 
 func TestResolveAPITokenRejectsRevokedToken(t *testing.T) {

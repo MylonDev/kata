@@ -1,7 +1,7 @@
 ---
 title: Diagnosing setup
 description: Diagnose setup with kata doctor.
-last_edited: 2026-11-20
+last_edited: 2026-12-23
 ---
 
 # Diagnosing setup
@@ -20,7 +20,7 @@ kata doctor --daemon example-remote --project example-project
 Doctor selects a daemon using the standard CLI precedence: an explicit
 `--daemon`, then `KATA_SERVER`, the workspace's `.kata.local.toml`,
 `active_daemon`, and finally local runtime discovery. A local override can point
-to a URL or a named local profile. Doctor validates the closest honored
+to a URL or a configured daemon name. Doctor validates the closest honored
 `.kata.local.toml` between your starting directory and its workspace boundary,
 including subdirectory overrides. If a configured target is unavailable, doctor
 does not fall back to a local daemon.
@@ -56,11 +56,11 @@ from the selected daemon.
 
 | Check ID | What it checks | Suggested next step |
 | --- | --- | --- |
-| `agent.claude`, `agent.codex` | User-scope hook configuration and readiness; project hooks from `kata init --agent-hooks` do not clear it | Run `kata agent setup`; for untrusted Codex hooks, open Codex and run `/hooks`. |
-| `config.daemon` | Local daemon/display config and environment overrides | Check spelling, types, URLs and supported fields in `<KATA_HOME>/config.toml`. |
+| `agent.claude`, `agent.codex`, `agent.<harness>` | User-scope hook configuration and readiness for Claude Code, Codex, and any other harness with installed Kata hooks (respecting `[agent_hooks.<agent>].contract = false`); project hooks from `kata init --agent-hooks` do not clear it. Unconfigured Claude Code or Codex installs report `info` instead of `warn` when another agent's hooks are installed. | Run the suggested install/setup command (`kata agent setup`, `kata agent-hook install <agent>`, or `kata agent-hook install <agent> --contract-only` when only the contract hook is absent); for untrusted Codex hooks, open Codex and run `/hooks`. |
+| `config.daemon` | Local daemon/client config (`[display]`, `[create]`, `[agent_hooks]`, `[agent_output]`) and environment overrides | Check spelling, types, URLs and supported fields in `<KATA_HOME>/config.toml`. |
 | `config.workspace` | Workspace path, project binding and local override syntax; ignored keys | Correct `.kata.toml`/`.kata.local.toml`, or supply `--project`. |
 | `config.hooks` | Local `hooks.toml` validation, including events that can fire | Correct events, commands, timeouts and tunable fields. |
-| `config.federation_signing` | No two available, unexpired federation signing keys share a secret | Give each key its own secret and rotate the shared secret. |
+| `config.federation_signing` | Optional hub-side federation request signing in local config; when enabled, no two available, unexpired signing keys share a secret | Give each key its own secret and rotate the shared secret. |
 | `daemon.connection` | Exact selected endpoint identifies as Kata | Check target selection; start a stopped local daemon to run the remaining checks. |
 | `daemon.health` | The daemon's storage schema is readable | Inspect daemon logs and storage/credential configuration on its host. |
 | `daemon.version` | CLI/daemon version and API contract | Align versions; explicitly restart an upgraded daemon. |
@@ -68,9 +68,12 @@ from the selected daemon.
 | `daemon.hooks` | Currently loaded hook executable and working-directory availability | Fix the daemon service's PATH or working directory, then explicitly reload/restart it. |
 | `daemon.hook_queue` | Current queue and process-lifetime dropped count | Inspect hook capacity and slow or failing commands. |
 | `daemon.hook_runs` | Failures among scanned runs ended in the last seven days | Inspect `kata daemon logs --hooks` and the hook output on its host. |
+| `daemon.agentsview` | Selected daemon’s on-demand AgentsView usage probe | Check the daemon’s source URL and token; usage needs AgentsView v0.47.0 or newer. |
 | `daemon.embeddings` | Existing reconciler error and backlog aggregate | Check model/provider credentials and daemon logs. |
-| `daemon.docbank` | The daemon can resolve its `[docbank]` API key, and Docbank answers one read-only request and accepts that key. `local = true` has no key source to check, and a daemon older than API 0.54.0 resolves the key without contacting Docbank. A daemon that has the probe route but cannot answer it also warns | Fix the key source the check names on the daemon host, the `[docbank]` url, or the key Docbank issued; see the [key file rules](../reference/configuration.md#credentials-and-batching). |
+| `daemon.docbank` | The daemon can resolve its `[docbank]` API key, and Docbank answers one read-only request and accepts that key. With API 0.146.0 or newer, Doctor distinguishes local runtime discovery from an unconfigured daemon. Neither needs a key check. Daemons older than API 0.54.0 resolve the key without contacting Docbank. A daemon that has the probe route but cannot answer it also warns | Fix the key source the check names on the daemon host, the `[docbank]` url, or the key Docbank issued; see the [key file rules](../reference/configuration.md#credentials-and-batching). |
 | `daemon.federation` | Declarative mapping convergence | Resolve pending/conflicting mappings and credential origin problems. |
+
+`config.federation_signing` reads the local daemon configuration, which may differ from the selected daemon’s configuration. An `info` result says either that optional hub-side [federation request signing](federation-signing.md) is off in the local config or that the check was skipped because of a configuration error reported by `config.daemon`. Request signing does not decide whether creations are `verified`.
 
 When federation signing or ingress validation fails, `config.daemon` includes
 the reason in `details`. Reports omit other configuration errors, parser text,
@@ -110,6 +113,13 @@ hidden, embedding configuration stays unknown. Federation health covers
 declarative mapping reconciliation and does not assert hub connectivity or event
 replication health. Missing optional integration aggregates are informational,
 and a skipped prerequisite is also informational, never a successful diagnosis.
+
+The AgentsView check verifies the API version and makes one synthetic usage
+request through the selected daemon. It reports off, ok, unreachable,
+unauthorized, unsupported API version, or not AgentsView. For an unsupported
+version it names the number AgentsView reported and the oldest one Kata accepts.
+AgentsView releases before v0.35.0 report no API version, so they read as not
+AgentsView. The CLI does not read the daemon host’s token.
 
 ## Agent output
 

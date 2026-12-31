@@ -11,7 +11,7 @@ import (
 
 	"go.kenn.io/kata/internal/db"
 	"go.kenn.io/kata/internal/db/pgstore"
-	"go.kenn.io/kata/internal/testenv"
+	"go.kenn.io/kata/internal/testenv/pgenv"
 )
 
 func dropMCPEventSubscriptionsSchema(ctx context.Context, t *testing.T, admin *sql.DB, schema string) {
@@ -44,8 +44,9 @@ func mcpEventSubscriptionsShape(ctx context.Context, t *testing.T, admin *sql.DB
 }
 
 func TestMCPEventSubscriptionsMigrationMatchesFreshSchema(t *testing.T) {
+	pgstore.ParallelTestSlot(t)
 	ctx := t.Context()
-	dsn, cleanup := testenv.NewPostgresContainer(t, ctx)
+	dsn, cleanup := pgenv.NewPostgresContainer(t, ctx)
 	t.Cleanup(cleanup)
 	const schema = "mcp_events_upgrade"
 	source, err := pgstore.OpenWithConfig(ctx, dsn, pgstore.Config{Schema: schema, SchemaMode: pgstore.SchemaModeBootstrap})
@@ -55,8 +56,7 @@ func TestMCPEventSubscriptionsMigrationMatchesFreshSchema(t *testing.T) {
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = admin.Close() })
 	dropMCPEventSubscriptionsSchema(ctx, t, admin, schema)
-	_, err = admin.ExecContext(ctx, `UPDATE mcp_events_upgrade.meta SET value='49' WHERE key='schema_version'`)
-	require.NoError(t, err)
+	stampSchemaVersion(ctx, t, admin, "mcp_events_upgrade", "49")
 
 	upgraded, err := pgstore.OpenWithConfig(ctx, dsn, pgstore.Config{Schema: schema, SchemaMode: pgstore.SchemaModeBootstrap})
 	require.NoError(t, err)

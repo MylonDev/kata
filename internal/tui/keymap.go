@@ -20,7 +20,7 @@ type keymap struct {
 	ToggleIssueView                                              key
 	ExpandCollapse, Expand, Collapse, ExpandAll                  key
 	SortChildren                                                 key
-	FilterStatus, FilterForm, ClearFilters                       key
+	FilterStatus, FilterForm, ClearFilters, DaemonSearch         key
 	Close, CloseWithEvidence, Reopen, Undo                       key
 	SetDates, Delete, MoveIssue, SetRecurrence                   key
 	NextTab, PrevTab, JumpRef, Back                              key
@@ -30,6 +30,7 @@ type keymap struct {
 	AddLabel, RemoveLabel, AssignOwner, ClearOwner               key
 	TimedAssignment                                              key
 	SetPriority                                                  key
+	UploadAttachment, SaveAttachment, UnlinkAttachment           key
 }
 
 // key is a binding plus its human label. matches() compares against the
@@ -43,7 +44,7 @@ type key struct {
 // newKeymap returns the spec §7.3 bindings.
 func newKeymap() keymap {
 	return keymap{
-		Tabs:         key{Keys: []string{"1", "2", "3", "4"}, Help: "switch tab", Display: "1-4"},
+		Tabs:         key{Keys: []string{"1", "2", "3", "4"}, Help: "switch tab (Tab/Shift+Tab in lists)", Display: "1-4"},
 		Help:         key{Keys: []string{"?"}, Help: "help"},
 		Quit:         key{Keys: []string{"q", "ctrl+c"}, Help: "quit"},
 		Projects:     key{Keys: []string{"P"}, Help: "projects"},
@@ -92,6 +93,7 @@ func newKeymap() keymap {
 		// narrow the displayed list. Plan 8 commit 5b will add the
 		// daemon LabelsByIssues hook + the Labels axis.
 		ClearFilters:      key{Keys: []string{"c"}, Help: "clear filters"},
+		DaemonSearch:      key{Keys: []string{"ctrl+t"}, Help: "daemon search (in /)"},
 		Close:             key{Keys: []string{"x"}, Help: "close"},
 		CloseWithEvidence: key{Keys: []string{"V"}, Help: "close with evidence"},
 		Reopen:            key{Keys: []string{"r"}, Help: "reopen"},
@@ -118,6 +120,9 @@ func newKeymap() keymap {
 		ClearOwner:        key{Keys: []string{"A"}, Help: "clear owner"},
 		TimedAssignment:   key{Keys: []string{"t"}, Help: "timed assignment"},
 		SetPriority:       key{Keys: []string{"!"}, Help: "set priority"},
+		UploadAttachment:  key{Keys: []string{"U"}, Help: "upload attachment"},
+		SaveAttachment:    key{Keys: []string{"w"}, Help: "save attachment to a file"},
+		UnlinkAttachment:  key{Keys: []string{"delete", "backspace"}, Help: "unlink attachment"},
 	}
 }
 

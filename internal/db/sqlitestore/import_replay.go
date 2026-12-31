@@ -15,6 +15,9 @@ import (
 
 	"go.kenn.io/kata/internal/config"
 	"go.kenn.io/kata/internal/db"
+	"go.kenn.io/kata/internal/db/crondb"
+	"go.kenn.io/kata/internal/db/feddb"
+	"go.kenn.io/kata/internal/db/mcpevent"
 )
 
 // ImportReplay performs the entire JSONL import as one atomic transaction.
@@ -47,6 +50,9 @@ func (d *Store) importReplay(ctx context.Context, recs []db.ImportRecord, opts d
 	if err := db.ValidateImportReplay(recs, opts); err != nil {
 		return err
 	}
+	if !opts.MergeProject {
+		recs = crondb.ReconcileOwnerCronWorkflowReplay(recs)
+	}
 
 	tx, err := d.BeginTx(ctx, nil)
 	if err != nil {
@@ -55,6 +61,11 @@ func (d *Store) importReplay(ctx context.Context, recs []db.ImportRecord, opts d
 	defer func() { _ = tx.Rollback() }()
 	if _, err := tx.ExecContext(ctx, `PRAGMA defer_foreign_keys=ON`); err != nil {
 		return fmt.Errorf("defer foreign keys: %w", err)
+	}
+	// With the default cache, large restores spill the same pages to the WAL
+	// repeatedly. Allow 64 MiB on this connection until the caller closes the store.
+	if _, err := tx.ExecContext(ctx, `PRAGMA cache_size=-65536`); err != nil {
+		return fmt.Errorf("set import cache size: %w", err)
 	}
 	if opts.MergeProject {
 		offsets, err := projectMergeOffsets(ctx, tx)
@@ -83,6 +94,9 @@ func (d *Store) importReplay(ctx context.Context, recs []db.ImportRecord, opts d
 		if _, err := tx.ExecContext(ctx, `UPDATE meta SET value=value WHERE 0`); err != nil {
 			return fmt.Errorf("reserve restore writer: %w", err)
 		}
+		if err := publications.EnsureReplayAllowed(ctx, tx); err != nil {
+			return err
+		}
 		if err := clearReplayTarget(ctx, tx, opts.RequireFreshTarget, d.instanceUID); err != nil {
 			return err
 		}
@@ -100,6 +114,9 @@ func (d *Store) importReplay(ctx context.Context, recs []db.ImportRecord, opts d
 				return fmt.Errorf("clear replacement metadata: %w", err)
 			}
 		}
+		if err := crondb.DeleteAllCronAccessPoliciesTx(ctx, tx); err != nil {
+			return err
+		}
 		// Labels describe the restored enrollment inventory, so target-only
 		// labels must not survive a replacement restore.
 		if _, err := tx.ExecContext(ctx, `DELETE FROM meta WHERE substr(key,1,?)=?`, len(db.FederationSpokeNamePrefix), db.FederationSpokeNamePrefix); err != nil {
@@ -112,7 +129,7 @@ func (d *Store) importReplay(ctx context.Context, recs []db.ImportRecord, opts d
 		// replaces both, so the target's value must not outlive its rows. The
 		// scan position never travels: without it the restored daemon pings
 		// every subscriber once, since a restore can roll an inbox back.
-		for _, key := range []string{db.MetaKeyMCPEventsKeyCheck, db.MetaKeyMCPEventsScanPosition, db.MetaKeyMCPEventsRematch} {
+		for _, key := range []string{db.MetaKeyMCPEventsKeyCheck, db.MetaKeyMCPEventsScanPosition, mcpevent.MetaKeyMCPEventsRematch} {
 			if _, err := tx.ExecContext(ctx, `DELETE FROM meta WHERE key=?`, key); err != nil {
 				return fmt.Errorf("clear import target %s: %w", key, err)
 			}
@@ -303,7 +320,7 @@ func refuseProjectMergeUIDCollisions(ctx context.Context, tx *sql.Tx, recs []db.
 			return fmt.Errorf("check project merge %s UID: %w", check.kind, err)
 		}
 		if exists {
-			return fmt.Errorf("project merge refused: %s UID %q already exists", check.kind, check.uid)
+			return &db.ProjectMergeUIDCollisionError{Kind: check.kind, UID: check.uid}
 		}
 	}
 	return nil
@@ -492,12 +509,12 @@ const (
 func importRecord(ctx context.Context, tx *sql.Tx, r db.ImportRecord, opts db.ImportOptions, skippedLinkIDs map[int64]struct{}) (linkSkip, error) {
 	switch rec := r.(type) {
 	case *db.CronJobExport, *db.CronWorkflowExport, *db.CronRunExport:
-		return linkSkipNone, db.ReplayCronRecord(ctx, tx, rec, false)
+		return linkSkipNone, crondb.ReplayCronRecord(ctx, tx, rec, false)
 	case *db.MCPEventSubscriptionExport:
 		if opts.MergeProject {
 			return linkSkipNone, fmt.Errorf("%s records cannot be merged into a project", db.ImportKindMCPEventSubscription)
 		}
-		return linkSkipNone, wrapImportErr(db.ImportKindMCPEventSubscription, db.ReplayMCPEventSubscription(ctx, tx, rec))
+		return linkSkipNone, wrapImportErr(db.ImportKindMCPEventSubscription, mcpevent.ReplayMCPEventSubscription(ctx, tx, rec))
 	case *db.MetaKV:
 		return linkSkipNone, importMeta(ctx, tx, rec, opts)
 	case *db.EmbeddingArtifactExport:
@@ -510,7 +527,7 @@ func importRecord(ctx context.Context, tx *sql.Tx, r db.ImportRecord, opts db.Im
 		_, err := tx.ExecContext(ctx, `INSERT INTO federation_root_keys(project_uid,authority_uid,key_id,public_key,active) VALUES(?,?,?, ?,?)`, rec.ProjectUID, rec.AuthorityUID, rec.KeyID, base64.StdEncoding.EncodeToString(rec.PublicKey), active)
 		return linkSkipNone, err
 	case *db.AttributionReceipt:
-		return linkSkipNone, persistReceiptTx(db.WithRelayStateCapture(ctx), tx, *rec, nil, false)
+		return linkSkipNone, persistReceiptTx(feddb.WithRelayStateCapture(ctx), tx, *rec, nil, false)
 	case *db.EntityProvenance:
 		_, err := tx.ExecContext(ctx, `INSERT INTO federation_entity_provenance(project_uid,kind,entity_uid,event_uid) VALUES(?,?,?,?)`, rec.ProjectUID, rec.Kind, rec.EntityUID, rec.EventUID)
 		return linkSkipNone, err
@@ -520,6 +537,8 @@ func importRecord(ctx context.Context, tx *sql.Tx, r db.ImportRecord, opts db.Im
 	case *db.TeamMembership:
 		_, err := tx.ExecContext(ctx, `INSERT INTO team_memberships(team_uid,actor) VALUES(?,?)`, rec.TeamUID, rec.Actor)
 		return linkSkipNone, err
+	case *db.ProjectCronAccessPolicy:
+		return linkSkipNone, crondb.ImportCronAccessPolicyTx(ctx, tx, *rec)
 	case *db.ProjectAccessPolicy:
 		if _, err := tx.ExecContext(ctx, `INSERT INTO project_access_policies(project_uid,visibility,revision) VALUES(?,?,?)`, rec.ProjectUID, rec.Visibility, rec.Revision); err != nil {
 			return linkSkipNone, err
@@ -591,6 +610,9 @@ func importRecord(ctx context.Context, tx *sql.Tx, r db.ImportRecord, opts db.Im
 }
 
 func importMeta(ctx context.Context, tx *sql.Tx, m *db.MetaKV, opts db.ImportOptions) error {
+	if strings.HasPrefix(m.Key, db.IssuePublicationMetaPrefix) {
+		return nil
+	}
 	// Always ignore the source's export_version/schema_version; ImportReplay
 	// stamps the current schema_version after the loop (recordImportSchemaVersion).
 	if m.Key == "export_version" || m.Key == "schema_version" {
@@ -672,7 +694,7 @@ func importIssueSyncBinding(ctx context.Context, tx *sql.Tx, b *db.IssueSyncBind
 	config := b.Config
 	if !preserveEnabled {
 		var err error
-		config, err = db.PublicIssueSyncConfig(config)
+		config, err = db.IssueSyncConfigForRestore(config)
 		if err != nil {
 			return err
 		}
@@ -690,7 +712,7 @@ func importIssueSyncBinding(ctx context.Context, tx *sql.Tx, b *db.IssueSyncBind
 		b.ID, b.ProjectID, b.Provider, b.SourceKey, b.RemoteID, b.DisplayName,
 		string(config), enabled, b.IntervalSeconds, b.LastCursorAt, b.CreatedAt,
 		b.UpdatedAt)
-	return wrapImportErr(db.ImportKindIssueSyncBinding, err)
+	return wrapImportErr(db.ImportKindIssueSyncBinding, issueSyncBindingInsertError(err, b.SourceKey))
 }
 
 func importIssueSyncStatus(ctx context.Context, tx *sql.Tx, s *db.IssueSyncStatusExport, preserveClaim bool) error {
@@ -900,10 +922,10 @@ func importMapping(ctx context.Context, tx *sql.Tx, m *db.ImportMappingExport, s
 		raw, at, pending, locator = normalized.ObservedStatus, normalized.ObservedStatusAt, normalized.PendingEventUID, normalized.RemoteLocator
 	}
 	_, err = tx.ExecContext(ctx,
-		`INSERT INTO import_mappings(id, source, external_id, object_type, project_id, issue_id, comment_id, link_id, label, source_updated_at, imported_at, observed_status,observed_status_at,pending_event_uid,remote_locator)
-		 VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		`INSERT INTO import_mappings(id, source, external_id, object_type, project_id, issue_id, comment_id, link_id, label, source_updated_at, imported_at, observed_status,observed_status_at,pending_event_uid,remote_locator,source_snapshot)
+		 VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 		m.ID, m.Source, m.ExternalID, m.ObjectType, m.ProjectID, m.IssueID, m.CommentID,
-		m.LinkID, m.Label, m.SourceUpdatedAt, m.ImportedAt, raw, at, pending, locator)
+		m.LinkID, m.Label, m.SourceUpdatedAt, m.ImportedAt, raw, at, pending, locator, m.SourceSnapshot)
 	return linkSkipNone, wrapImportErr(db.ImportKindImportMapping, err)
 }
 
@@ -1274,18 +1296,18 @@ func importPendingClaimRequest(ctx context.Context, tx *sql.Tx, r *db.PendingCla
 		`INSERT INTO pending_claim_requests(
 		   id, request_uid, project_id, issue_id, issue_uid, holder,
 		   holder_instance_uid, client_kind, claim_kind, ttl_seconds, purpose, requested_at, last_attempt_at,
-		   last_error, rejected_at, resolved_at
+		   last_error, rejected_at, resolved_at, accepted_upstream
 		 )
 		 VALUES(
 		   ?, ?, ?, ?,
 		   COALESCE(NULLIF(?, ''), (SELECT uid FROM issues WHERE id = ?)),
-		   ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
+		   ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
 		 )`,
 		r.ID, r.RequestUID, r.ProjectID, r.IssueID,
 		r.IssueUID, r.IssueID,
 		r.Holder, r.HolderInstanceUID, r.ClientKind, r.ClaimKind, r.TTLSeconds,
 		r.Purpose, r.RequestedAt, r.LastAttemptAt, r.LastError, r.RejectedAt,
-		r.ResolvedAt)
+		r.ResolvedAt, r.AcceptedUpstream)
 	return wrapImportErr(db.ImportKindPendingClaimRequest, err)
 }
 
@@ -1468,10 +1490,11 @@ func replayAPITokenProjection(ctx context.Context, tx *sql.Tx) error {
 			if _, err := tx.ExecContext(ctx,
 				`INSERT INTO api_tokens(
 					id, token_hash, actor, name, scope_kind, scope_project_uid,
-					scope_root_issue_uid, expires_at, created_at
-				) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+					scope_root_issue_uid, expires_at, created_at, access
+				) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 				rec.TokenID, rec.TokenHash, rec.TargetActor, rec.Name, scopeKind,
-				scopeProjectUID, scopeRootIssueUID, formatOptionalSQLiteTime(rec.ExpiresAt), createdAt); err != nil {
+				scopeProjectUID, scopeRootIssueUID, formatOptionalSQLiteTime(rec.ExpiresAt), createdAt,
+				string(rec.Access)); err != nil {
 				return fmt.Errorf("replay token.created %d: %w", rec.TokenID, err)
 			}
 		case "token.revoked":

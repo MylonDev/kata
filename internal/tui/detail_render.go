@@ -10,6 +10,7 @@ import (
 	"github.com/mattn/go-runewidth"
 
 	"go.kenn.io/kata/internal/authorname"
+	"go.kenn.io/kata/internal/tui/tuiclient"
 )
 
 // View renders the stacked detail view as a single scrolling document.
@@ -32,19 +33,26 @@ import (
 // bands across wide terminals so the page reads as a focused document,
 // not a half-empty workspace.
 func (dm detailModel) View(width, height int, chrome viewChrome) string {
+	titleBar := renderTitleBar(width, chrome.scope, chrome.version, chrome.daemon)
+	if height == 1 {
+		return titleBar
+	}
 	if dm.loading {
-		return statusStyle.Render("loading…")
+		return titleBar + "\n" + statusStyle.Render("loading…")
 	}
 	if dm.issue == nil {
-		return statusStyle.Render("no issue selected")
+		return titleBar + "\n" + statusStyle.Render("no issue selected")
 	}
 	if width <= 0 || height < listMinHeight {
-		return dm.renderTinyFallback(width)
+		body := dm.renderTinyFallback(width, max(height-1, 0))
+		if body == "" {
+			return titleBar
+		}
+		return titleBar + "\n" + body
 	}
 	helpRows := detailHelpRows(dm, chrome)
 	footerLines := helpLines(helpRows, width)
 	footer := renderFooterHelpTable(helpRows, width)
-	titleBar := renderTitleBar(width, chrome.scope, chrome.version, chrome.daemon)
 	// Top chrome (title + blank) + bottom chrome (info + footer) frame
 	// the viewport. Whatever rows are left belong to the document.
 	visible := max(height-2-1-footerLines, 1)
@@ -58,15 +66,15 @@ func (dm detailModel) View(width, height int, chrome viewChrome) string {
 }
 
 // renderTinyFallback is the degraded render for terminals below the
-// minimum height. Window the document with whatever space is left so
-// the user still sees something instead of an error or blank screen.
-func (dm detailModel) renderTinyFallback(width int) string {
+// minimum height. Window only the rows the caller can actually display.
+func (dm detailModel) renderTinyFallback(width, visible int) string {
 	if width <= 0 {
 		width = 1
 	}
+	visible = max(visible, 0)
 	docLines, _ := dm.detailDocumentLines(width, viewChrome{})
-	scroll := clampScroll(dm.scroll, len(docLines), detailMinBodyRows)
-	return strings.Join(windowDocLines(docLines, scroll, detailMinBodyRows, width), "\n")
+	scroll := clampScroll(dm.scroll, len(docLines), visible)
+	return strings.Join(windowDocLines(docLines, scroll, visible, width), "\n")
 }
 
 // clampScroll keeps dm.scroll within [0, viewportMaxStart) for the
@@ -119,25 +127,25 @@ func (dm detailModel) documentHeader(width int, chrome viewChrome) []string {
 		lines = append(lines, withGutter(row))
 	}
 	if dm.recurrence != nil {
-		for _, row := range renderRecurrenceRows(dm.recurrence, width) {
+		for _, row := range renderRecurrenceRows(dm.recurrence, iss, width) {
 			lines = append(lines, withGutter(row))
 		}
 	}
 	return lines
 }
 
-func renderDocumentTitleStatus(width int, iss Issue) string {
+func renderDocumentTitleStatus(width int, iss tuiclient.Issue) string {
 	status := renderStatusPill(iss)
 	statusPlain := stripANSI(status)
 	statusW := runewidth.StringWidth(statusPlain)
 	prefix := subtleStyle.Render(fmt.Sprintf("#%s", iss.ShortID))
 	prefixW := runewidth.StringWidth(stripANSI(prefix)) + 2
 	titleBudget := max(width-prefixW-statusW-2, 1)
-	title := prefix + "  " + titleStyle.Render(truncate(sanitizeForDisplay(iss.Title), titleBudget))
+	title := prefix + "  " + titleStyle.Render(truncate(sanitizeProse(iss.Title), titleBudget))
 	return padLeftRightInside(title, status, width)
 }
 
-func renderStatusPill(iss Issue) string {
+func renderStatusPill(iss tuiclient.Issue) string {
 	text := "[open]"
 	style := openStyle
 	if iss.DeletedAt != nil {
@@ -150,7 +158,7 @@ func renderStatusPill(iss Issue) string {
 	return style.Render(text)
 }
 
-func renderDocumentByline(width int, iss Issue) string {
+func renderDocumentByline(width int, iss tuiclient.Issue) string {
 	parts := documentBylineParts(iss, true, true)
 	line := strings.Join(parts, " · ")
 	if line == "" {
@@ -167,7 +175,7 @@ func renderDocumentByline(width int, iss Issue) string {
 	return subtleStyle.Render(truncate(line, width))
 }
 
-func documentBylineParts(iss Issue, includeCreated, includeAuthor bool) []string {
+func documentBylineParts(iss tuiclient.Issue, includeCreated, includeAuthor bool) []string {
 	parts := []string{}
 	if includeAuthor && iss.Author != "" {
 		parts = append(parts, "authored by "+sanitizeForDisplay(authorname.Display(iss.Author)))
@@ -200,7 +208,7 @@ func formatDocumentTime(t time.Time) string {
 // without consulting the global title bar (which reads "all" in
 // that scope).
 func renderDocumentMetadata(
-	width int, iss Issue, parent *IssueRef, children []Issue, sc scope, uidFormat uidDisplayFormat,
+	width int, iss tuiclient.Issue, parent *tuiclient.IssueRef, children []tuiclient.Issue, sc scope, uidFormat uidDisplayFormat,
 ) []string {
 	rows := []string{}
 	if sc.allProjects {
@@ -215,17 +223,17 @@ func renderDocumentMetadata(
 	}
 	priorityText := metadataLabel("priority:") + " " + priorityDocumentText(iss.Priority)
 	rows = append(rows, truncate(priorityText, width))
-	if scheduled, deadline := iss.scheduledOn(), iss.deadlineOn(); scheduled != "" || deadline != "" {
+	if scheduled, deadline := iss.ScheduledOn(), iss.DeadlineOn(); scheduled != "" || deadline != "" {
 		rows = append(rows, joinMetadataRow(
 			metadataLabel("scheduled:")+" "+datesDocumentText(scheduled),
 			metadataLabel("deadline:")+" "+datesDocumentText(deadline), width)...)
 	}
-	if level, msg := iss.workAttention(); level != "" {
+	if level, msg := iss.WorkAttention(); level != "" {
 		text := level
 		if msg != "" {
 			text += " - " + msg
 		}
-		rows = append(rows, truncate(metadataLabel("attention:")+" "+sanitizeForLine(text), width))
+		rows = append(rows, truncate(metadataLabel("attention:")+" "+sanitizeProseLine(text), width))
 	}
 	if len(iss.Labels) > 0 {
 		labelsBudget := width - runewidth.StringWidth("labels: ")
@@ -276,8 +284,8 @@ func formatIssueUID(uid string, format uidDisplayFormat) string {
 // preserves the parent reference text on narrow terminals where the
 // title would otherwise be lost to ellipsis.
 func joinMetadataRow(left, right string, width int) []string {
-	lw := runewidth.StringWidth(stripANSI(left))
-	rw := runewidth.StringWidth(stripANSI(right))
+	lw := ansi.StringWidth(left)
+	rw := ansi.StringWidth(right)
 	if lw+3+rw <= width {
 		return []string{left + "   " + right}
 	}
@@ -305,11 +313,11 @@ func labelsDocumentText(labels []string, available int) string {
 	return renderLabelChips(labels, available)
 }
 
-func parentDocumentText(parent *IssueRef) string {
+func parentDocumentText(parent *tuiclient.IssueRef) string {
 	if parent == nil {
 		return "none"
 	}
-	return fmt.Sprintf("#%s %s", parent.ShortID, sanitizeForDisplay(parent.Title))
+	return fmt.Sprintf("#%s %s", parent.ShortID, sanitizeProse(parent.Title))
 }
 
 // datesDocumentText renders a stored planning date as typed, "none" when unset.
@@ -417,7 +425,7 @@ func (dm detailModel) renderInfoLine(width int, chrome viewChrome, total, scroll
 	case chrome.sseStatus != sseConnected:
 		body = sseDegradedFlash(chrome.sseStatus)
 	case chrome.toast != nil:
-		body = chrome.toast.text
+		body = sanitizeProseLine(chrome.toast.text)
 	default:
 		if indicator := documentScrollIndicator(total, scroll, visible); indicator != "" {
 			body = rightAlignInside(indicator, titleBarInnerWidth(width))
@@ -447,25 +455,34 @@ func documentScrollIndicator(total, scroll, visible int) string {
 // with ansi.Truncate so escape sequences survive.
 func renderInfoPrompt(s inputState, innerWidth int) string {
 	if s.saving {
+		switch {
+		case s.err != "":
+			return ansi.Truncate(s.title+": "+sanitizeProseLine(s.err), innerWidth, "…")
+		case isAttachmentPrompt(s.kind):
+			return ansi.Truncate(s.title+": saving… (esc cancels)", innerWidth, "…")
+		}
 		return ansi.Truncate(s.title+": saving…", innerWidth, "…")
 	}
 	if s.err != "" {
-		return ansi.Truncate(renderFormStatus(s), innerWidth, "…")
+		return ansi.Truncate(errorStyle.Render(sanitizeProseLine(s.err)), innerWidth, "…")
 	}
 	field := s.activeField()
 	if field == nil {
 		return ansi.Truncate(s.title+": ", innerWidth, "…")
 	}
-	body := s.title + ": " + field.input.View()
-	return ansi.Truncate(body, innerWidth, "…")
+	// The title shrinks before the typed text: a long title must not push the
+	// buffer and its cursor off the row.
+	rest := ": " + field.input.View()
+	title := s.title
+	if budget := max(innerWidth-ansi.StringWidth(rest), promptTitleFloor); ansi.StringWidth(title) > budget {
+		title = ansi.Truncate(title, budget, "…")
+	}
+	return ansi.Truncate(title+rest, innerWidth, "…")
 }
 
-// detailMinBodyRows / detailMinTabRows are the floors so neither
-// pane collapses to zero on small terminals.
-const (
-	detailMinBodyRows = 4
-	detailMinTabRows  = 3
-)
+// promptTitleFloor is the least width a prompt title keeps when the typed text
+// is itself wider than the row.
+const promptTitleFloor = 8
 
 // detailAnchors records the document row index where each section
 // begins, plus the document row of the section cursor. Tab and j/k
@@ -478,6 +495,10 @@ type detailAnchors struct {
 	childCursor int
 	tabCursor   int
 	total       int
+	// attachments and attachmentCursor are the Attachments section's first
+	// row and its selected row.
+	attachments      int
+	attachmentCursor int
 }
 
 // emptyAnchors returns a detailAnchors with all section / cursor rows
@@ -490,6 +511,9 @@ func emptyAnchors() detailAnchors {
 		activity:    -1,
 		childCursor: -1,
 		tabCursor:   -1,
+
+		attachments:      -1,
+		attachmentCursor: -1,
 	}
 }
 
@@ -516,6 +540,13 @@ func (dm detailModel) detailDocumentLines(width int, chrome viewChrome) ([]strin
 	lines = append(lines, "", renderDocumentSectionHeader("Body"))
 	anchors.body = len(lines)
 	addBlock(withGutter(dm.renderBodyFull(sheetWidth)))
+
+	if rows := dm.attachmentRows(); len(rows) > 0 {
+		lines = append(lines, "", renderDocumentSectionHeader("Attachments"))
+		anchors.attachments = len(lines)
+		anchors.attachmentCursor = anchors.attachments + clampInt(dm.attachmentCursor, 0, len(rows)-1)
+		addBlock(withGutter(dm.renderAttachmentsFull(rows, sheetWidth)))
+	}
 
 	if len(dm.children) > 0 {
 		lines = append(lines, "", renderDocumentSectionHeader("Children"))
@@ -588,10 +619,10 @@ func scrollToReveal(scroll, row, visible, total int) int {
 	return scroll
 }
 
-func renderHierarchySummary(width int, parent *IssueRef, children []Issue) string {
+func renderHierarchySummary(width int, parent *tuiclient.IssueRef, children []tuiclient.Issue) string {
 	left := "Parent: -"
 	if parent != nil {
-		left = fmt.Sprintf("Parent: #%s %s", parent.ShortID, sanitizeForDisplay(parent.Title))
+		left = fmt.Sprintf("Parent: #%s %s", parent.ShortID, sanitizeProse(parent.Title))
 	}
 	right := "Children: " + childrenCountSummary(children)
 	rightW := runewidth.StringWidth(right)
@@ -600,7 +631,7 @@ func renderHierarchySummary(width int, parent *IssueRef, children []Issue) strin
 	return padLeftRightInside(left, right, width)
 }
 
-func childrenCountSummary(children []Issue) string {
+func childrenCountSummary(children []tuiclient.Issue) string {
 	open := 0
 	for _, child := range children {
 		if child.Status == "open" {
@@ -618,6 +649,12 @@ func childrenCountSummary(children []Issue) string {
 // section windowing that used to live here was removed when the body /
 // children / activity sections were merged into one scrollable column.
 func (dm detailModel) renderBodyFull(width int) string {
+	if dm.issue.BodyOmitted && dm.issue.Body == "" {
+		if dm.bodyLoadErr {
+			return statusStyle.Render("(description not loaded)")
+		}
+		return statusStyle.Render("(loading…)")
+	}
 	wrapped := renderMarkdownLines(dm.issue.Body, width)
 	if len(wrapped) == 0 {
 		return statusStyle.Render("(no description)")
@@ -651,7 +688,7 @@ func (dm detailModel) renderChildrenFull(width int) string {
 	return strings.Join(lines, "\n")
 }
 
-func renderChildIssueRow(child Issue, selected bool, width int) string {
+func renderChildIssueRow(child tuiclient.Issue, selected bool, width int) string {
 	const (
 		markerW = 2
 		numW    = 7
@@ -668,7 +705,7 @@ func renderChildIssueRow(child Issue, selected bool, width int) string {
 		padToWidth(marker, markerW),
 		padToWidth(fmt.Sprintf("#%s", child.ShortID), numW),
 		padToWidth(statusChip(child), statusW),
-		padToWidth(truncate(sanitizeForDisplay(child.Title), titleW), titleW),
+		padToWidth(truncate(sanitizeProse(child.Title), titleW), titleW),
 		padToWidth(truncate(sanitizeForDisplay(ownerText(child.Owner)), ownerW-1), ownerW),
 		padToWidth(humanizeRelative(child.UpdatedAt), updateW),
 	}

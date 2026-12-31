@@ -4,6 +4,7 @@ import (
 	"encoding/json/jsontext"
 	"encoding/json/v2"
 	"fmt"
+	"slices"
 )
 
 // IssueDocumentPayload is the payload of an issue.created or issue.snapshot
@@ -39,6 +40,7 @@ type IssueDocumentPayload struct {
 	OccurrenceKey          string                 `json:"occurrence_key,omitempty"`
 	Source                 string                 `json:"source,omitempty"`
 	ExternalID             string                 `json:"external_id,omitempty"`
+	ImportMappings         []AdoptionMapping      `json:"import_mappings,omitempty"`
 }
 
 // IssueDocumentLink is one link in an IssueDocumentPayload.
@@ -51,16 +53,35 @@ type IssueDocumentLink struct {
 	CreatedAt  string `json:"created_at,omitempty"`
 }
 
+// AdoptionSnapshotPayload publishes parent links only from the child's
+// snapshot, since the child's project grants authority to set its parent.
+func AdoptionSnapshotPayload(payload string, mappings []AdoptionMapping) (string, error) {
+	var document IssueDocumentPayload
+	if err := json.Unmarshal([]byte(payload), &document); err != nil {
+		return "", fmt.Errorf("decode adoption snapshot: %w", err)
+	}
+	document.ImportMappings = mappings
+	document.Links = slices.DeleteFunc(document.Links, func(link IssueDocumentLink) bool {
+		return link.Incoming && link.Type == "parent"
+	})
+	encoded, err := json.Marshal(document)
+	if err != nil {
+		return "", fmt.Errorf("encode adoption snapshot: %w", err)
+	}
+	return string(encoded), nil
+}
+
 // IssueDocumentComment is one comment in an IssueDocumentPayload.
 type IssueDocumentComment struct {
-	ReplyToUID string `json:"reply_to_uid,omitempty"`
-	ReplyKind  string `json:"reply_kind,omitempty"`
-	EditedAt   string `json:"edited_at,omitempty"`
-	CommentUID string `json:"comment_uid"`
-	Author     string `json:"author"`
-	Teammate   string `json:"teammate,omitempty"`
-	Body       string `json:"body"`
-	CreatedAt  string `json:"created_at"`
+	AttributedTeammate jsontext.Value `json:"attributed_teammate,omitzero"`
+	ReplyToUID         string         `json:"reply_to_uid,omitempty"`
+	ReplyKind          string         `json:"reply_kind,omitempty"`
+	EditedAt           string         `json:"edited_at,omitempty"`
+	CommentUID         string         `json:"comment_uid"`
+	Author             string         `json:"author"`
+	Teammate           string         `json:"teammate,omitempty"`
+	Body               string         `json:"body"`
+	CreatedAt          string         `json:"created_at"`
 }
 
 // issueDocumentRequiredFields lists the fields every issue.created and

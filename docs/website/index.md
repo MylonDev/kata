@@ -8,7 +8,7 @@ tracker. At that speed the tracker joins the agent's inner loop.
 ```sh
 # the operating loop, at local speed
 kata next --unowned --agent      # OK next issue=abc4 priority=1 title="fix login race"
-kata claim abc4 --ttl 2h --agent # OK claim abc4
+kata claim abc4 --ttl 2h --agent # OK claim your-repo#abc4
 kata comment abc4 --body-stdin <<-'EOF'
 	root cause: double submit in Safari callback
 	EOF
@@ -22,6 +22,8 @@ Install:
 - macOS: `brew install kata`
 - Linux: `curl -fsSL https://katatracker.com/install.sh | bash`
 - Windows: `irm https://katatracker.com/install.ps1 | iex`
+- PyPI (macOS, Linux, Windows): `uv tool install kenn-kata` or
+  `pip install kenn-kata` ([PyPI](https://pypi.org/project/kenn-kata/))
 
 One Go binary, no runtime dependencies. See
 [all install options](https://katatracker.com/docs/get-started/install/).
@@ -84,11 +86,12 @@ calls per task. At 4ms each that costs half a second.
   hooks for Claude Code and Codex so the ledger knows which issues have an
   agent on them right now.
 
-In 0.23.0, turn on search by meaning with one command, move issues and manage
-repeating schedules and workflows in the terminal UI, and connect assistants
-that use MCP without a shell. See the
-[release notes](https://katatracker.com/docs/changelog/#0230) for setup links
-and the schema 50 upgrade requirements.
+In 0.28.0, mint read-only identity tokens, hand off issues in one step with
+`kata brief`, register MCP servers with `kata agent setup --mcp`, tune
+duplicate checks on `kata create`, and browse large workspaces faster with
+paged Web UI Logbook and schema 63–65 database indexes. See the
+[release notes](https://katatracker.com/docs/changelog/#0280) for setup links
+and the schema 65 upgrade requirements.
 
 ## 04 / Discipline: a close is a completion claim
 
@@ -103,8 +106,8 @@ and the schema 50 upgrade requirements.
 ## 05 / Supervision: humans steer over the same ledger
 
 `kata tui` keeps triage in the terminal. `kata ui` opens the daemon's own
-browser workspace with projects, collections, relationships, recurrences, and
-issue editing, over the same data.
+browser workspace with a list, status board, Needs attention queue,
+relationships, recurrences, and inline issue editing, over the same data.
 
 ## 06 / Interfaces: one ledger across every surface
 

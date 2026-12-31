@@ -1,9 +1,6 @@
 {
   "$schema": "https://openapi.vercel.sh/vercel.json",
   "framework": null,
-  "installCommand": "uv sync --frozen --no-dev",
-  "buildCommand": "uv run --frozen bash ./vercel-build.sh",
-  "outputDirectory": "site",
   "redirects": [
     {
       "source": "/install.sh",
@@ -83,6 +80,16 @@
     {
       "source": "/guide/cron-failure-alerts.md",
       "destination": "/docs/guide/cron-failure-alerts.md",
+      "permanent": true
+    },
+    {
+      "source": "/guide/cron-authoring/",
+      "destination": "/docs/guide/cron-authoring/",
+      "permanent": true
+    },
+    {
+      "source": "/guide/cron-authoring.md",
+      "destination": "/docs/guide/cron-authoring.md",
       "permanent": true
     },
     {
@@ -256,6 +263,16 @@
       "permanent": true
     },
     {
+      "source": "/operations/socket-activation/",
+      "destination": "/docs/operations/socket-activation/",
+      "permanent": true
+    },
+    {
+      "source": "/operations/socket-activation.md",
+      "destination": "/docs/operations/socket-activation.md",
+      "permanent": true
+    },
+    {
       "source": "/operations/doctor/",
       "destination": "/docs/operations/doctor/",
       "permanent": true
@@ -303,6 +320,26 @@
     {
       "source": "/operations/github-sync.md",
       "destination": "/docs/operations/github-sync.md",
+      "permanent": true
+    },
+    {
+      "source": "/operations/cron-teams/",
+      "destination": "/docs/operations/cron-teams/",
+      "permanent": true
+    },
+    {
+      "source": "/operations/cron-teams.md",
+      "destination": "/docs/operations/cron-teams.md",
+      "permanent": true
+    },
+    {
+      "source": "/operations/sandbox-workers/",
+      "destination": "/docs/operations/sandbox-workers/",
+      "permanent": true
+    },
+    {
+      "source": "/operations/sandbox-workers.md",
+      "destination": "/docs/operations/sandbox-workers.md",
       "permanent": true
     },
     {
@@ -548,6 +585,16 @@
     {
       "source": "/operations/todoist-sync.md",
       "destination": "/docs/operations/todoist-sync.md",
+      "permanent": true
+    },
+    {
+      "source": "/operations/gitlab-sync/",
+      "destination": "/docs/operations/gitlab-sync/",
+      "permanent": true
+    },
+    {
+      "source": "/operations/gitlab-sync.md",
+      "destination": "/docs/operations/gitlab-sync.md",
       "permanent": true
     },
     {

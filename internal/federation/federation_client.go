@@ -8,16 +8,23 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/http/httptrace"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"time"
+	"unicode/utf8"
+
+	"go.kenn.io/kit/textcut"
 
 	"go.kenn.io/kata/internal/federationsigning"
 	"go.kenn.io/kata/internal/httpurl"
 
 	"github.com/doordash-oss/oapi-codegen-dd/v3/pkg/runtime"
+
 	"go.kenn.io/kata/internal/api"
 	clientpkg "go.kenn.io/kata/internal/client"
+	"go.kenn.io/kata/internal/config"
 	"go.kenn.io/kata/internal/db"
 	"go.kenn.io/kata/pkg/client/generated"
 )
@@ -42,17 +49,27 @@ func (e *HubStatusError) Is(target error) bool {
 // HTTPStatus exposes the hub response code to outcome classification.
 func (e *HubStatusError) HTTPStatus() int { return e.StatusCode }
 
+// HTTPBody returns the hub's refusal body.
+func (e *HubStatusError) HTTPBody() string { return e.Body }
+
+// HTTPRetryAfter returns the hub's retry delay.
+func (e *HubStatusError) HTTPRetryAfter() time.Duration { return e.RetryAfter }
+
 func (e *HubStatusError) Error() string {
 	return fmt.Sprintf("hub %s returned %d: %s", e.Path, e.StatusCode, e.Body)
 }
 
 // Client is the outbound hub client used by pull replication.
 type Client struct {
-	baseURL string
-	client  *http.Client
-	// tokenDigest identifies the bearer without keeping another copy of it.
-	tokenDigest [sha256.Size]byte
+	baseURL     string
+	certificate string
+	client      *http.Client
+	// credentialDigest identifies the bearer and its TLS trust for held polls.
+	credentialDigest [sha256.Size]byte
 }
+
+// HTTPClient returns the transport used for hub requests.
+func (c *Client) HTTPClient() *http.Client { return c.client }
 
 // NewClient builds a bearer-pinned HTTP client for a trusted hub.
 func NewClient(ctx context.Context, baseURL string, token string, opts clientpkg.Opts) (*Client, error) {
@@ -60,7 +77,16 @@ func NewClient(ctx context.Context, baseURL string, token string, opts clientpkg
 	if err != nil {
 		return nil, err
 	}
-	c, err := clientpkg.NewHTTPClientWithBearer(ctx, canonicalBaseURL, token, opts)
+	var c *http.Client
+	if opts.FederationCertificate != "" {
+		transport, pinErr := config.CertificateTransport(canonicalBaseURL, opts.FederationCertificate)
+		if pinErr != nil {
+			return nil, pinErr
+		}
+		c, err = clientpkg.NewHTTPClientForTarget(ctx, canonicalBaseURL, clientpkg.TargetAuth{Transport: transport, Token: token}, opts)
+	} else {
+		c, err = clientpkg.NewHTTPClientWithBearer(ctx, canonicalBaseURL, token, opts)
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -70,9 +96,10 @@ func NewClient(ctx context.Context, baseURL string, token string, opts clientpkg
 		}
 	}
 	return &Client{
-		baseURL:     canonicalBaseURL,
-		client:      c,
-		tokenDigest: sha256.Sum256([]byte(token)),
+		baseURL:          canonicalBaseURL,
+		certificate:      opts.FederationCertificate,
+		client:           c,
+		credentialDigest: sha256.Sum256([]byte(token + "\x00" + opts.FederationCertificate)),
 	}, nil
 }
 
@@ -191,6 +218,7 @@ type IngestProjectEventsOptions struct {
 	MoveSourceTokens           map[string]string
 	AdoptionBaseline           string
 	AdoptionBaselineEndEventID int64
+	PartialNotEnrolled         bool
 }
 
 // IngestProjectEventsWithOptions pushes local spoke events with optional
@@ -233,7 +261,7 @@ func (c *Client) IngestProjectEventsWithOptions(
 			return api.FederationIngestEventsBody{}, err
 		}
 		if err := db.RequireEventFeatures(supported, requiredFeatures); err != nil {
-			return api.FederationIngestEventsBody{}, err
+			return api.FederationIngestEventsBody{}, fmt.Errorf("%w: %w", errFederationPushAwaitsHubUpgrade, err)
 		}
 	}
 	data, err := json.Marshal(api.FederationIngestEventsRequestBody{
@@ -247,7 +275,15 @@ func (c *Client) IngestProjectEventsWithOptions(
 	if err := json.Unmarshal(data, &payload); err != nil {
 		return api.FederationIngestEventsBody{}, err
 	}
-	response, callErr := apiClient.IngestFederationProjectEventsWithResponse(ctx, &generated.IngestFederationProjectEventsRequestOptions{PathParams: &generated.IngestFederationProjectEventsPath{ProjectID: hubProjectID}, Body: &payload})
+	var query *generated.IngestFederationProjectEventsQuery
+	if opts.PartialNotEnrolled {
+		query = &generated.IngestFederationProjectEventsQuery{PartialNotEnrolled: new(true)}
+	}
+	response, callErr := apiClient.IngestFederationProjectEventsWithResponse(ctx, &generated.IngestFederationProjectEventsRequestOptions{
+		PathParams: &generated.IngestFederationProjectEventsPath{ProjectID: hubProjectID},
+		Query:      query,
+		Body:       &payload,
+	})
 	var body api.FederationIngestEventsBody
 	if response == nil {
 		return body, callErr
@@ -275,14 +311,38 @@ func (c *Client) projectFederationFeatures(ctx context.Context, hubProjectID int
 	return body, response.HTTPResponse.Header.Get(db.EventFeaturesHeader), err
 }
 
+// OfferRootKeyTransitions returns signed rotations to a restored root.
+func (c *Client) OfferRootKeyTransitions(ctx context.Context, projectID int64, transitions []db.RootKeyTransition) error {
+	apiClient, err := generated.NewDefaultClient(c.baseURL, runtime.WithHTTPClient(replicationDoer{c.client}))
+	if err != nil {
+		return err
+	}
+	raw, err := json.Marshal(struct {
+		Transitions []db.RootKeyTransition `json:"transitions"`
+	}{transitions})
+	if err != nil {
+		return err
+	}
+	var body generated.RelayRootKeyTransitionsBody
+	if err := json.Unmarshal(raw, &body); err != nil {
+		return err
+	}
+	_, err = apiClient.RelayRootKeyTransitionsWithResponse(ctx, &generated.RelayRootKeyTransitionsRequestOptions{PathParams: &generated.RelayRootKeyTransitionsPath{ProjectID: projectID}, Body: &body})
+	return err
+}
+
 // RelayReset retrieves a retained root-signed checkpoint through the same
 // origin-pinned enrollment credential as ordinary relay delivery.
-func (c *Client) RelayReset(ctx context.Context, projectID int64) (db.RelayResetCheckpoint, error) {
+func (c *Client) RelayReset(ctx context.Context, projectID int64, epoch int64) (db.RelayResetCheckpoint, error) {
 	apiClient, err := generated.NewDefaultClient(c.baseURL, runtime.WithHTTPClient(replicationDoer{c.client}))
 	if err != nil {
 		return db.RelayResetCheckpoint{}, err
 	}
-	response, callErr := apiClient.GetRelayResetWithResponse(ctx, &generated.GetRelayResetRequestOptions{PathParams: &generated.GetRelayResetPath{ProjectID: projectID}})
+	options := &generated.GetRelayResetRequestOptions{PathParams: &generated.GetRelayResetPath{ProjectID: projectID}}
+	if epoch > 0 {
+		options.Query = &generated.GetRelayResetQuery{Epoch: &epoch}
+	}
+	response, callErr := apiClient.GetRelayResetWithResponse(ctx, options)
 	var checkpoint db.RelayResetCheckpoint
 	if response == nil {
 		return checkpoint, callErr
@@ -393,17 +453,38 @@ func (c *Client) AckRelayDeliveries(ctx context.Context, projectID, epoch int64,
 // Keep the replication error body bounded before the generated runtime reads it.
 type replicationDoer struct{ client *http.Client }
 
+type replicationBody struct {
+	io.ReadCloser
+	ctx context.Context
+}
+
+func (b replicationBody) Read(p []byte) (int, error) {
+	n, err := b.ReadCloser.Read(p)
+	if err != nil && !errors.Is(err, io.EOF) && b.ctx.Err() == nil {
+		return n, fmt.Errorf("%w: %w", errIncompleteHubResponse, err)
+	}
+	return n, err
+}
+
 func (d replicationDoer) Do(ctx context.Context, req *http.Request) (*http.Response, error) {
 	req.Header.Set(db.EventFeaturesHeader, db.SupportedEventFeatures)
-	resp, err := d.client.Do(req.WithContext(ctx)) //nolint:gosec // G704: generated replication routes use the explicitly configured trusted federation hub.
+	var sent atomic.Bool
+	trace := &httptrace.ClientTrace{
+		GotConn:              func(httptrace.GotConnInfo) { sent.Store(true) },
+		GotFirstResponseByte: func() { sent.Store(false) },
+	}
+	resp, err := d.client.Do(req.WithContext(httptrace.WithClientTrace(ctx, trace))) //nolint:gosec // G704: generated replication routes use the explicitly configured trusted federation hub.
 	if err != nil {
+		if sent.Load() && ctx.Err() == nil {
+			return nil, fmt.Errorf("%w: %w", errIncompleteHubResponse, err)
+		}
 		return nil, err
 	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		defer func() { _ = resp.Body.Close() }()
-		body, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
+		body, _ := io.ReadAll(io.LimitReader(resp.Body, 4096+utf8.UTFMax))
 		failure := &HubStatusError{
-			Path: req.URL.Path, StatusCode: resp.StatusCode, Body: strings.TrimSpace(string(body)),
+			Path: req.URL.Path, StatusCode: resp.StatusCode, Body: strings.TrimSpace(textcut.PrefixBytes(string(body), 4096)),
 			RetryAfter: parseRetryAfter(resp.Header.Get("Retry-After"), time.Now()),
 		}
 		if resp.StatusCode == http.StatusConflict && federationHubErrorCode(string(body)) == "relay_cross_project_links" {
@@ -417,8 +498,11 @@ func (d replicationDoer) Do(ctx context.Context, req *http.Request) (*http.Respo
 		_ = resp.Body.Close()
 		return nil, err
 	}
+	resp.Body = replicationBody{ReadCloser: resp.Body, ctx: ctx}
 	return resp, nil
 }
+
+var errIncompleteHubResponse = errors.New("incomplete hub response")
 
 func decodeReplicationResponse(resp *http.Response, body []byte, out any) error {
 	if err := json.Unmarshal(body, out); err != nil {

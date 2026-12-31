@@ -9,14 +9,15 @@ import (
 	"time"
 
 	"github.com/stretchr/testify/require"
+	"go.kenn.io/kit/safefileio"
 
 	"go.kenn.io/kata/internal/config"
 	"go.kenn.io/kata/internal/daemon"
+	"go.kenn.io/kata/internal/daemon/httpd"
 	"go.kenn.io/kata/internal/db"
 	"go.kenn.io/kata/internal/db/sqlitestore"
 	"go.kenn.io/kata/internal/testenv"
 	kataclient "go.kenn.io/kata/pkg/client"
-	"go.kenn.io/kit/safefileio"
 )
 
 func TestScopedTokenToolWritesProtectedFileWithoutReturningPlaintext(t *testing.T) {
@@ -30,7 +31,7 @@ func TestScopedTokenToolWritesProtectedFileWithoutReturningPlaintext(t *testing.
 }
 
 func checkScopedTokenToolProtectedFile(t *testing.T, historical bool) {
-	store, err := sqlitestore.Open(t.Context(), filepath.Join(t.TempDir(), "kata.db"))
+	store, err := sqlitestore.Open(t.Context(), filepath.Join(t.TempDir(), "kata_db"))
 	require.NoError(t, err)
 	t.Cleanup(func() { require.NoError(t, store.Close()) })
 	project, err := store.CreateProject(t.Context(), "example-project")
@@ -46,7 +47,7 @@ func checkScopedTokenToolProtectedFile(t *testing.T, historical bool) {
 		root, _ = historicalOutputMove(t, store, project, target, root)
 		project = target
 	}
-	daemonServer := daemon.NewServer(daemon.ServerConfig{
+	daemonServer := daemon.NewServer(httpd.Config{
 		DB: store, StartedAt: time.Now().UTC(),
 		Auth: config.AuthConfig{Token: "bootstrap-token", RequireTokenIdentity: true},
 	})
@@ -63,7 +64,7 @@ func checkScopedTokenToolProtectedFile(t *testing.T, historical bool) {
 	require.NoError(t, safefileio.EnsurePrivateDir(dir))
 	tokenPath := filepath.Join(dir, "worker.token")
 
-	output := callAdministrationTool(t, session, "kata.token_create", map[string]any{
+	output := callAdministrationTool(t, session, "kata_token_create", map[string]any{
 		"token_actor":        "worker-a",
 		"name":               "remote-worktree",
 		"issue":              issueRef,

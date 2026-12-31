@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json/jsontext"
+	"errors"
 	"fmt"
 	"path/filepath"
 	"strings"
@@ -26,6 +27,10 @@ func TestStorageConformance(t *testing.T) {
 			t.Helper()
 			store, err := testfix.OpenSQLite(t.Context(), filepath.Join(t.TempDir(), "kata.db"))
 			require.NoError(t, err)
+			t.Cleanup(func() {
+				// Check before removing the directory: Unix allows unlinking open databases.
+				require.Zero(t, store.Stats().OpenConnections, "scenario must close its database")
+			})
 			return store
 		},
 		OpenSame: func(t *testing.T, existing db.Storage) db.Storage {
@@ -39,13 +44,6 @@ func TestStorageConformance(t *testing.T) {
 		},
 		InstallRelayHistoryFullScanObserver: func(store db.Storage, observe func()) func() {
 			return sqlitestore.InstallRelayHistoryFullScanObserverForTest(store.(*sqlitestore.Store), observe)
-		},
-		OpenWithRelayCheckpointCapacity: func(t *testing.T, capacity int64) db.Storage {
-			t.Helper()
-			store, err := sqlitestore.Open(t.Context(), filepath.Join(t.TempDir(), "kata.db"), db.WithRelayCheckpointCapacity(capacity))
-			require.NoError(t, err)
-			t.Cleanup(func() { _ = store.Close() })
-			return store
 		},
 		BackdateCommentCreated: backdateCommentCreated,
 		SeedLegacyPendingClaim: func(ctx context.Context, store db.Storage, requestUID string) error {
@@ -132,7 +130,23 @@ hlc_physical_ms,hlc_counter,content_hash
 			}
 			return &expiry.String, nil
 		},
-		InstallRelayAckRowCounter: installRelayAckRowCounter,
+		LegacyAPITokenLookup: func(ctx context.Context, store db.Storage, plainDigest string) (int64, bool, error) {
+			var id int64
+			err := store.(*sqlitestore.Store).QueryRowContext(ctx,
+				`SELECT id FROM api_tokens WHERE token_hash = ? AND revoked_at IS NULL
+				AND (expires_at IS NULL OR expires_at > strftime('%Y-%m-%dT%H:%M:%fZ','now'))`,
+				plainDigest).Scan(&id)
+			if errors.Is(err, sql.ErrNoRows) {
+				return 0, false, nil
+			}
+			return id, err == nil, err
+		},
+		SetAPITokenHash: func(ctx context.Context, store db.Storage, id int64, hash string) error {
+			_, err := store.(*sqlitestore.Store).ExecContext(ctx, `UPDATE api_tokens SET token_hash = ? WHERE id = ?`, hash, id)
+			return err
+		},
+		InstallRelayAckRowCounter:         installRelayAckRowCounter,
+		InstallImportMappingUpdateCounter: installImportMappingUpdateCounter,
 	})
 }
 
@@ -178,4 +192,36 @@ func backdateCommentCreated(ctx context.Context, store db.Storage, commentID int
 		`UPDATE comments SET created_at=? WHERE id=?`,
 		createdAt.UTC().Format(time.RFC3339Nano), commentID)
 	return err
+}
+
+func installImportMappingUpdateCounter(ctx context.Context, store db.Storage) (func(context.Context, string) (int64, error), func() error, error) {
+	sqlStore := store.(*sqlitestore.Store)
+	for _, stmt := range []string{
+		`CREATE TABLE import_mapping_update_counts (object_type TEXT NOT NULL)`,
+		`CREATE TRIGGER count_import_mapping_updates AFTER UPDATE ON import_mappings
+        BEGIN
+            INSERT INTO import_mapping_update_counts(object_type) VALUES(NEW.object_type);
+        END`,
+	} {
+		if _, err := sqlStore.ExecContext(ctx, stmt); err != nil {
+			return nil, nil, err
+		}
+	}
+	count := func(ctx context.Context, objectType string) (int64, error) {
+		var n int64
+		err := sqlStore.QueryRowContext(ctx, `SELECT COUNT(*) FROM import_mapping_update_counts WHERE object_type = ?`, objectType).Scan(&n)
+		return n, err
+	}
+	remove := func() error {
+		for _, stmt := range []string{
+			`DROP TRIGGER IF EXISTS count_import_mapping_updates`,
+			`DROP TABLE IF EXISTS import_mapping_update_counts`,
+		} {
+			if _, err := sqlStore.ExecContext(context.Background(), stmt); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
+	return count, remove, nil
 }

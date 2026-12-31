@@ -10,13 +10,16 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"time"
+
+	kitdaemon "go.kenn.io/kit/daemon"
+	"go.kenn.io/kit/textcut"
+	"golang.org/x/mod/semver"
 
 	"go.kenn.io/kata/internal/config"
 	"go.kenn.io/kata/internal/daemonruntime"
 	"go.kenn.io/kata/internal/version"
-	kitdaemon "go.kenn.io/kit/daemon"
-	"golang.org/x/mod/semver"
 )
 
 // DiscoveredWebRuntime is the validated browser launch metadata for one live
@@ -192,7 +195,7 @@ func ensureLocalRunningTarget(ctx context.Context) (RunningDaemon, error) {
 		return RunningDaemon{}, err
 	}
 	if !enabled {
-		return waitForSupervisedDaemon(ctx, configPath, sqliteCutoverLocked, func(ctx context.Context) (ensureDiscovery, error) {
+		return waitForSupervisedDaemon(ctx, configPath, migrationBackendLabel(ctx), storageMigrationLocked, func(ctx context.Context) (ensureDiscovery, error) {
 			return discoverForEnsure(ctx, ns.DataDir)
 		})
 	}
@@ -205,6 +208,9 @@ func ensureLocalRunningTarget(ctx context.Context) (RunningDaemon, error) {
 	case daemonScanCompatible:
 		return runningDaemonForLive(found.Daemon), nil
 	case daemonScanStale:
+		if err := requireUnmanagedEnsureHome(ctx, found.Daemon.Record); err != nil {
+			return RunningDaemon{}, err
+		}
 		if err := checkDaemonReplaceable(ctx, found.Daemon.Info); err != nil {
 			return RunningDaemon{}, err
 		}
@@ -214,6 +220,9 @@ func ensureLocalRunningTarget(ctx context.Context) (RunningDaemon, error) {
 		if err := stopRunningDaemonsForEnsure(ctx, ns.DataDir, ns.DBHash); err != nil {
 			return RunningDaemon{}, err
 		}
+	}
+	if err := requireUnmanagedEnsureHome(ctx, kitdaemon.RuntimeRecord{}); err != nil {
+		return RunningDaemon{}, err
 	}
 	return startDaemonForEnsure(ctx, ns.DataDir)
 }
@@ -226,10 +235,11 @@ func externallyManagedVersionError(info PingInfo) error {
 }
 
 // waitForSupervisedDaemon polls scan for the supervisor's daemon within the
-// startup limit. migrating reports a SQLite cutover on the selected storage, so
-// a timeout during migration does not advise restarting the daemon.
+// startup limit. migrating reports a storage migration on the selected storage,
+// so a timeout or cancellation during migration warns not to interrupt the
+// daemon instead of advising a restart.
 func waitForSupervisedDaemon(
-	ctx context.Context, configPath string, migrating func(context.Context) bool,
+	ctx context.Context, configPath, backendLabel string, migrating func(context.Context) bool,
 	scan func(context.Context) (ensureDiscovery, error),
 ) (RunningDaemon, error) {
 	caller := ctx
@@ -238,12 +248,22 @@ func waitForSupervisedDaemon(
 	var running RunningDaemon
 	var unreachable error
 	err := waitForDaemonStartup(ctx, nil, daemonStartupWait, nil, func(ctx context.Context) (bool, error) {
+		// A pending tick can win after expiry. Preserve the last probe failure.
+		if ctx.Err() != nil {
+			return false, nil
+		}
 		found, err := scan(ctx)
 		if err != nil && !errors.Is(err, ErrLocalDaemonUnreachable) {
 			return false, err
 		}
 		unreachable = err
 		switch found.Outcome {
+		case daemonScanNone:
+			// Only the manager's socket can wake a stopped activated home, and a
+			// plain local selection never connects to it.
+			if err == nil {
+				return false, stoppedActivatedHomeError(ctx, filepath.Dir(configPath))
+			}
 		case daemonScanCompatible:
 			running = runningDaemonForLive(found.Daemon)
 			return true, nil
@@ -266,8 +286,13 @@ func waitForSupervisedDaemon(
 	}
 	message := fmt.Errorf("%w; did not become ready (limit %s or the caller's deadline) (%s)", ErrDaemonManagedExternally, daemonStartupWait, configPath)
 	advice := ""
-	if migrating(ctx) {
-		message = fmt.Errorf("%w; a SQLite migration is in progress; retry when it finishes and do not interrupt the daemon (%s)", ErrDaemonManagedExternally, configPath)
+	// ctx is already done on timeout or caller cancellation; probe with a fresh
+	// bounded context so active migrations still warn not to interrupt the daemon.
+	probeCtx, probeCancel := context.WithTimeout(context.WithoutCancel(caller), postgresMigrationProbeTimeout)
+	isMigrating := migrating(probeCtx)
+	probeCancel()
+	if isMigrating {
+		message = fmt.Errorf("%w; a %s migration is in progress; retry when it finishes and do not interrupt the daemon (%s)", ErrDaemonManagedExternally, backendLabel, configPath)
 	} else if !errors.Is(caller.Err(), context.Canceled) {
 		advice = "start or restart it with your service manager"
 	}
@@ -281,6 +306,12 @@ func waitForSupervisedDaemon(
 			}
 			message = &supervisedWaitError{message: message.Error() + ": " + e.Summary(), cause: errors.Join(message, unreachable)}
 		} else {
+			if timeout, ok := errors.AsType[*profileIdentityTimeout](unreachable); ok && !errors.Is(caller.Err(), context.Canceled) {
+				if advice != "" {
+					advice += ". "
+				}
+				advice += timeout.RecoveryAdvice()
+			}
 			message = fmt.Errorf("%w: %w", message, unreachable)
 		}
 	}
@@ -307,7 +338,7 @@ func (e *supervisedWaitError) Unwrap() error          { return e.cause }
 func (e *supervisedWaitError) RecoveryAdvice() string { return e.advice }
 
 func canRestartLocalDaemon(record kitdaemon.RuntimeRecord) bool {
-	return record.Metadata[daemonruntime.RuntimeRestartExecutableKey] == "1" && daemonruntime.RuntimeProcessAlive(record)
+	return record.Metadata[daemonruntime.RuntimeSocketActivationKey] == "" && record.Metadata[daemonruntime.RuntimeRestartExecutableKey] == "1" && daemonruntime.RuntimeProcessAlive(record)
 }
 
 func restartLocalDaemon(ctx context.Context, ns *daemonruntime.Namespace, previous kitdaemon.RuntimeRecord) (RunningDaemon, error) {
@@ -320,6 +351,30 @@ func restartLocalDaemon(ctx context.Context, ns *daemonruntime.Namespace, previo
 	}
 	_, baseURL := LocalHTTPClient(record.Endpoint().ConfigAddress())
 	return runningDaemonForLive(liveDaemon{Record: record, BaseURL: baseURL}), nil
+}
+
+// StoppedSocketAdvice explains how to start a stopped systemd-managed home. It
+// names the service as well as the socket so the daemon is discovered without
+// KATA_SERVER, which would override a selected profile.
+const StoppedSocketAdvice = "systemd starts this home's daemon; start its socket and service units, for example `systemctl --user start kata-managed.socket kata-managed.service`"
+
+func stoppedActivatedHomeError(ctx context.Context, home string) error {
+	mode, err := config.ReadSocketActivationForHome(ctx, home)
+	if err != nil || mode == "" {
+		return err
+	}
+	return fmt.Errorf("%w; socket_activation=%q and no daemon is running: %s", ErrDaemonManagedExternally, mode, StoppedSocketAdvice)
+}
+
+func requireUnmanagedEnsureHome(ctx context.Context, record kitdaemon.RuntimeRecord) error {
+	if mode := record.Metadata[daemonruntime.RuntimeSocketActivationKey]; mode != "" {
+		return config.SocketActivationControlError(mode)
+	}
+	home, err := config.KataHome()
+	if err != nil {
+		return err
+	}
+	return config.RequireUnmanagedDaemonHome(ctx, home)
 }
 
 // discoverForStart returns a compatible daemon without locking. Any other
@@ -372,6 +427,12 @@ func checkDaemonReplaceable(ctx context.Context, live PingInfo) error {
 	case storage.ValidateOnly && storage.Version != binarySchema:
 		return fmt.Errorf("%w: kata daemon %s uses PostgreSQL schema_version %d, but validate mode starts only on binary schema %d of this kata binary %s; stop the daemon and run this binary's kata storage postgres migrate first",
 			ErrDaemonNotReplaceable, daemonVersionLabel(live), storage.Version, binarySchema, currentVersionForEnsure())
+	case storage.Version > 0 && storage.Version < binarySchema && version.IsDevelopmentVersion(currentVersionForEnsure()) && os.Getenv("KATA_ALLOW_DEV_MIGRATION") != "1":
+		if dsn, err := config.KataDSN(ctx); err == nil && !config.IsPostgresDSN(dsn) {
+			home, _ := config.KataHome()
+			return fmt.Errorf("%w: development build %s refuses to migrate SQLite database %s (schema %d -> %d) in KATA_HOME %s; use a temporary KATA_HOME and KATA_DB, or explicitly opt in with --allow-dev-migration or KATA_ALLOW_DEV_MIGRATION=1",
+				ErrDaemonNotReplaceable, currentVersionForEnsure(), strings.TrimPrefix(dsn, "sqlite://"), storage.Version, binarySchema, home)
+		}
 	}
 	return nil
 }
@@ -585,11 +646,15 @@ func autoStartWithEnvironment(ctx context.Context, dataDir string, ownerLocks, e
 
 func autoStartWithMigration(ctx context.Context, dataDir string, ownerLocks, env []string, migrationAllowed bool) (RunningDaemon, error) {
 	exited := make(chan error, 1)
+	var childExited atomic.Bool
 	opts := kitdaemon.StartDetachedOptions{
 		Args:            []string{"daemon", "start", "--foreground"},
 		Env:             env,
 		RefuseEphemeral: true,
-		Exited:          func(err error) { exited <- err },
+		Exited: func(err error) {
+			childExited.Store(true)
+			exited <- err
+		},
 	}
 	// The auto-started daemon outlives this process, so it must not inherit
 	// our stdio. Inheriting the caller's stderr keeps that handle open after
@@ -608,8 +673,12 @@ func autoStartWithMigration(ctx context.Context, dataDir string, ownerLocks, env
 		}
 		return RunningDaemon{}, fmt.Errorf("auto-start daemon: cannot write Kata state directory %s: %w", dataDir, err)
 	}
+	logStart := int64(-1)
 	if logw := daemonLogWriter(dataDir); logw != nil {
 		defer func() { _ = logw.Close() }() // child keeps its own handle after Start
+		if info, err := logw.Stat(); err == nil {
+			logStart = info.Size()
+		}
 		opts.Stdout = logw
 		opts.Stderr = logw
 	}
@@ -637,6 +706,12 @@ func autoStartWithMigration(ctx context.Context, dataDir string, ownerLocks, env
 	}, migrationAllowed)
 	if err != nil && errors.Is(err, ErrLocalDaemonUnreachable) && unreachable != nil {
 		return RunningDaemon{}, unreachable
+	}
+	if err != nil {
+		if !childExited.Load() {
+			logStart = -1
+		}
+		err = WithDaemonLog(err, dataDir, logStart)
 	}
 	return running, err
 }
@@ -682,4 +757,44 @@ func daemonLogWriter(dataDir string) *os.File {
 // stdout/stderr. It returns nil when the log cannot be opened.
 func DaemonLogWriter(dataDir string) *os.File {
 	return daemonLogWriter(dataDir)
+}
+
+// logNamedError keeps the reason and log path on the first line for agent output.
+type logNamedError struct {
+	err    error
+	path   string
+	reason string
+}
+
+func (e logNamedError) Error() string {
+	first, rest, more := strings.Cut(e.err.Error(), "\n")
+	reason := strings.ReplaceAll(e.reason, "\n", " ")
+	if reason != "" {
+		first += ": " + reason
+	}
+	first += "; inspect " + e.path
+	if more {
+		first += "\n" + rest
+	}
+	return first
+}
+
+func (e logNamedError) Unwrap() error { return e.err }
+
+// WithDaemonLog names the log and includes the startup error after byte offset
+// start. A negative offset names the log without reading a still-running child.
+func WithDaemonLog(err error, dataDir string, start int64) error {
+	path := filepath.Join(dataDir, "daemon.log")
+	if start < 0 {
+		if _, statErr := os.Stat(path); statErr != nil {
+			return err
+		}
+		return logNamedError{err: err, path: path}
+	}
+	block, readErr := kitdaemon.StartupError(path, start)
+	if readErr != nil {
+		return err
+	}
+	reason := strings.TrimSpace(strings.TrimPrefix(block, "Error:"))
+	return logNamedError{err: err, path: path, reason: textcut.PrefixBytes(reason, 4096)}
 }

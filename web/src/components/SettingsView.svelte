@@ -1,9 +1,12 @@
 <script lang="ts">
-  import { SegmentedControl, SettingsSection, Tabs, type TabItem } from '@kenn-io/kit-ui'
+  import {
+    SegmentedControl,
+    SettingsLayout,
+    SettingsSection,
+    type SettingsCategory,
+  } from '@kenn-io/kit-ui'
   import type { Snippet } from 'svelte'
-  import type { SettingsSection as RouteSettingsSection } from '../lib/router'
-
-  export type SettingsSectionID = RouteSettingsSection | 'credentials'
+  import type { SettingsSectionID } from '../lib/router'
 
   interface Props {
     active: SettingsSectionID
@@ -11,10 +14,18 @@
     onThemeChange: (theme: 'light' | 'dark' | 'system') => void
     credentialsAvailable: boolean
     accessAvailable: boolean
+    /** Shows the Backups category; pass when this session can administer the daemon. */
+    backupsAvailable?: boolean
     onSelect: (section: SettingsSectionID) => void
+    /** Rows after Theme in General, such as the time zone. */
+    general?: Snippet
+    backups?: Snippet
+    /** Shown in an Attachments category after Backups, when Backups is available. */
+    attachments?: Snippet
     search: Snippet
     credentials: Snippet
     access: Snippet
+    accessNotice: Snippet
   }
 
   let {
@@ -23,59 +34,50 @@
     onThemeChange,
     credentialsAvailable,
     accessAvailable,
+    backupsAvailable = false,
     onSelect,
+    general,
+    backups,
+    attachments,
     search,
     credentials,
     access,
+    accessNotice,
   }: Props = $props()
 
   let accessVisited = $state(false)
   $effect(() => {
-    if (!accessAvailable) accessVisited = false
+    if (!accessAvailable && !credentialsAvailable) accessVisited = false
     else if (active === 'access') accessVisited = true
   })
 
-  let tabs = $derived<TabItem[]>([
-    { id: 'appearance', label: 'Appearance' },
-    { id: 'search', label: 'Search by meaning' },
-    ...(credentialsAvailable ? [{ id: 'credentials', label: 'Credentials' }] : []),
-    ...(accessAvailable ? [{ id: 'access', label: 'Teams and visibility' }] : []),
-  ])
+  // Keep focused pills visible when the category area scrolls vertically.
+  function keepFocusedPillInView(event: FocusEvent) {
+    const pill = (event.target as HTMLElement).closest<HTMLElement>('.kit-settings__nav-item')
+    pill?.scrollIntoView({ block: 'nearest', inline: 'nearest' })
+  }
 
-  let tabList: HTMLDivElement | undefined = $state()
-  $effect(() => {
-    void tabs
-    // Selection effects can run after arrow keys move focus to an unselected tab.
-    // Keep that focused tab visible while the user navigates the strip.
-    const selected = tabList?.querySelector<HTMLElement>(`[data-tab-id="${active}"]`)
-    const focused = tabList?.contains(document.activeElement)
-      ? document.activeElement?.closest<HTMLElement>('[data-tab-id]')
-      : undefined
-    const target = focused ?? selected
-    target?.scrollIntoView({ block: 'nearest', inline: 'nearest' })
-  })
+  let categories = $derived<SettingsCategory[]>([
+    { id: 'appearance', label: 'General' },
+    { id: 'search', label: 'Search by meaning' },
+    ...(backupsAvailable && backups ? [{ id: 'backups', label: 'Backups' }] : []),
+    ...(backupsAvailable && attachments ? [{ id: 'attachments', label: 'Attachments' }] : []),
+    ...(credentialsAvailable || accessAvailable ? [{ id: 'access', label: 'Access' }] : []),
+  ])
 </script>
 
-<div class="settings-view">
+<div class="settings-view" onfocusin={keepFocusedPillInView}>
   <h2 class="settings-heading">Settings</h2>
-  <Tabs
-    {tabs}
-    bind:value={() => active, (next) => onSelect(next as SettingsSectionID)}
-    ariaLabel="Settings"
-    activation="manual"
-    bind:listElement={tabList}
-    tabAttributes={(item, selected) => ({
-      // Appearance can be selected as a fallback while the URL still names an unavailable section.
-      // Tabs skips selection callbacks for the selected tab, so clicking it must update the URL.
-      onclick: selected ? () => onSelect(item.id as SettingsSectionID) : undefined,
-      onfocus: (event) =>
-        event.currentTarget.scrollIntoView({ block: 'nearest', inline: 'nearest' }),
-    })}
+  <SettingsLayout
+    {categories}
+    title=""
+    categoriesPlacement="top"
+    bind:active={() => active, (next) => onSelect(next as SettingsSectionID)}
   >
-    {#snippet children(id)}
+    {#snippet panel(id)}
       <div class="settings-content">
         {#if id === 'appearance'}
-          <SettingsSection title="Appearance">
+          <SettingsSection title="General">
             <div class="settings-row">
               <span>Theme</span>
               <SegmentedControl
@@ -89,18 +91,25 @@
                 onchange={(value) => onThemeChange(value as 'light' | 'dark' | 'system')}
               />
             </div>
+            {@render general?.()}
           </SettingsSection>
+        {:else if id === 'backups'}
+          {@render backups?.()}
+        {:else if id === 'attachments'}
+          {@render attachments?.()}
         {:else if id === 'search'}
           {@render search()}
-        {:else if id === 'credentials'}
-          {@render credentials()}
         {/if}
-        {#if accessVisited && accessAvailable}
-          <div hidden={id !== 'access'}>{@render access()}</div>
+        {#if id === 'access' || accessVisited}
+          <div class="access-sections" hidden={id !== 'access'}>
+            {@render accessNotice()}
+            {#if credentialsAvailable}{@render credentials()}{/if}
+            {#if accessAvailable}{@render access()}{/if}
+          </div>
         {/if}
       </div>
     {/snippet}
-  </Tabs>
+  </SettingsLayout>
 </div>
 
 <style>
@@ -114,55 +123,45 @@
     background: var(--bg-surface);
   }
 
+  /* The heading, the pills, and the section share one left edge: the gutter
+   * the pill row and the panel both use. */
   .settings-heading {
     display: flex;
     align-items: center;
     flex: none;
-    width: min(720px, calc(100% - 2 * var(--layout-inset)));
     height: var(--layout-header-h);
-    margin: 0 auto;
+    margin: 0;
+    padding: 0 var(--space-6);
     color: var(--text-primary);
     font-size: var(--font-size-lg);
     font-weight: 650;
   }
 
-  .settings-view > :global(.kit-tabs) {
-    display: flex;
-    flex-direction: column;
-    flex: 1 1 auto;
-    min-width: 0;
-    min-height: 0;
-    overflow-y: auto;
-    scrollbar-gutter: stable both-edges;
+  @media (max-width: 760px) {
+    .settings-heading {
+      display: none;
+    }
   }
 
-  .settings-view :global(.kit-tabs__list) {
-    position: sticky;
-    z-index: 1;
-    top: 0;
-    flex: none;
-    width: min(720px, calc(100% - 2 * var(--layout-inset)));
-    margin: 0 auto;
+  .settings-view :global(.kit-settings) {
     background: var(--bg-surface);
   }
 
-  .settings-view :global(.kit-tabs__tab:first-child) {
-    padding-left: 0;
-  }
-
-  .settings-view :global(.kit-tabs__tab:first-child::after) {
-    left: 0;
-    right: var(--space-4);
-  }
-
+  /* The panel supplies the gutters. The column is the same width on every
+   * category and starts at the pills' left edge. */
   .settings-content {
     display: flex;
     flex-direction: column;
     gap: var(--space-7);
-    max-width: calc(720px + 2 * var(--layout-inset));
+    width: 100%;
+    max-width: 720px;
     box-sizing: border-box;
-    margin: 0 auto;
-    padding: 0 var(--layout-inset) var(--space-8);
+    margin: 0;
+  }
+
+  .access-sections:not([hidden]) {
+    display: grid;
+    gap: var(--space-7);
   }
 
   .settings-view :global(.settings-title-action) {
@@ -179,7 +178,7 @@
   }
 
   /* A settings row: a 160px label column with its control right after it. */
-  .settings-row {
+  .settings-view :global(.settings-row) {
     display: grid;
     grid-template-columns: minmax(min-content, var(--layout-settings-label-w)) auto;
     justify-content: start;
@@ -219,27 +218,66 @@
     padding: var(--space-4) 0 0;
   }
 
-  @media (min-width: 761px) {
-    .settings-view :global(.kit-tabs__list) {
-      height: var(--layout-header-h);
-      box-sizing: border-box;
-    }
+  .settings-view :global(.text-action),
+  .settings-view :global(.add-row) {
+    border: 0;
+    background: none;
+    color: var(--text-secondary);
+    font: inherit;
+    font-size: var(--font-size-md);
+    cursor: pointer;
+  }
+
+  .settings-view :global(.text-action) {
+    padding: 2px var(--space-3);
+    border-radius: var(--radius-sm);
+  }
+
+  .settings-view :global(.text-action):hover:not(:disabled) {
+    background: var(--bg-surface-hover);
+    color: var(--text-primary);
+  }
+
+  .settings-view :global(.text-action):disabled,
+  .settings-view :global(.add-row):disabled {
+    cursor: wait;
+    opacity: var(--opacity-disabled);
+  }
+
+  .settings-view :global(.add-row) {
+    display: inline-flex;
+    align-items: center;
+    gap: var(--space-2);
+    width: fit-content;
+    min-height: 32px;
+    padding: 0;
+  }
+
+  .settings-view :global(.add-row):hover:not(:disabled) {
+    color: var(--text-primary);
+  }
+
+  .settings-view :global(.inline-field) {
+    display: flex;
+    align-items: center;
+    gap: var(--space-4);
+  }
+
+  .settings-view :global(.inline-field input) {
+    box-sizing: border-box;
+    width: var(--layout-settings-select-w);
+    max-width: 100%;
+    padding: 6px 10px;
+    border: 1px solid var(--border-default);
+    border-radius: var(--radius-md);
+    background: var(--bg-primary);
+    color: var(--text-primary);
+    font: inherit;
   }
 
   @media (max-width: 760px) {
-    .settings-heading {
-      display: none;
-    }
-
-    .settings-view :global(.kit-tabs__list) {
-      width: 100%;
-      box-sizing: border-box;
-      padding-inline: var(--layout-inset);
-      scroll-padding-inline: var(--layout-inset);
-    }
-
-    .settings-view > :global(.kit-tabs) {
-      scrollbar-gutter: auto;
+    .settings-view :global(.inline-field) {
+      flex-wrap: wrap;
     }
   }
 </style>

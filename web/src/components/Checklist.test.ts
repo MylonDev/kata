@@ -56,18 +56,21 @@ describe('Checklist', () => {
     })
 
     await fireEvent.click(screen.getByRole('button', { name: 'Add item' }))
-    await fireEvent.input(screen.getByLabelText('New checklist item'), {
+    const item = screen.getByLabelText('New checklist item')
+    await fireEvent.input(item, {
       target: { value: 'Confirm' },
     })
+    await fireEvent.keyDown(item, { key: 'Enter', keyCode: 229 })
+    expect(onPatchMetadata).not.toHaveBeenCalled()
     await fireEvent.click(screen.getByRole('button', { name: 'Add' }))
 
     expect(onPatchMetadata).toHaveBeenLastCalledWith('issue-1', {
       checklist: [
         { id: 'item-1', text: 'Send', done: false },
-        { id: expect.any(String), text: 'Confirm', done: false },
+        { id: expect.any(String) as unknown, text: 'Confirm', done: false },
       ],
     })
-    expect((screen.getByLabelText('New checklist item') as HTMLInputElement).value).toBe('Confirm')
+    expect(screen.getByLabelText<HTMLInputElement>('New checklist item').value).toBe('Confirm')
 
     await rerender({
       issue: makeIssue([
@@ -77,7 +80,7 @@ describe('Checklist', () => {
       draftResetGeneration: 1,
       onPatchMetadata,
     })
-    expect((screen.getByLabelText('New checklist item') as HTMLInputElement).value).toBe('')
+    expect(screen.getByLabelText<HTMLInputElement>('New checklist item').value).toBe('')
     await fireEvent.click(screen.getByLabelText('Send'))
 
     expect(onPatchMetadata).toHaveBeenLastCalledWith('issue-1', {
@@ -96,21 +99,24 @@ describe('Checklist', () => {
     expect(onPatchMetadata).toHaveBeenLastCalledWith('issue-1', { checklist: [] })
   })
 
-  it('keeps a failed rename draft for retry', async () => {
+  it('keeps a failed rename draft for retry and returns focus once it is saved', async () => {
     const onPatchMetadata = vi.fn().mockResolvedValueOnce(false).mockResolvedValueOnce(true)
-    render(Checklist, {
+    const { rerender } = render(Checklist, {
       props: { issue: makeIssue([{ id: 'item-1', text: 'Send', done: false }]), onPatchMetadata },
     })
     await fireEvent.click(screen.getByRole('button', { name: 'Rename Send' }))
-    await fireEvent.input(screen.getByRole('textbox', { name: 'Rename checklist item' }), {
+    const rename = screen.getByRole('textbox', { name: 'Rename checklist item' })
+    await fireEvent.input(rename, {
       target: { value: 'Send report' },
     })
-    await fireEvent.keyDown(screen.getByRole('textbox', { name: 'Rename checklist item' }), {
-      key: 'Enter',
-    })
+    await fireEvent.keyDown(rename, { key: 'Escape', isComposing: true })
+    expect(rename.isConnected).toBe(true)
+    await fireEvent.keyDown(rename, { key: 'Enter', keyCode: 229 })
+    expect(onPatchMetadata).not.toHaveBeenCalled()
+    await fireEvent.keyDown(rename, { key: 'Enter' })
     await vi.waitFor(() => expect(onPatchMetadata).toHaveBeenCalledOnce())
     expect(
-      (screen.getByRole('textbox', { name: 'Rename checklist item' }) as HTMLInputElement).value,
+      screen.getByRole<HTMLInputElement>('textbox', { name: 'Rename checklist item' }).value,
     ).toBe('Send report')
     await fireEvent.keyDown(screen.getByRole('textbox', { name: 'Rename checklist item' }), {
       key: 'Enter',
@@ -119,6 +125,16 @@ describe('Checklist', () => {
     expect(onPatchMetadata).toHaveBeenLastCalledWith('issue-1', {
       checklist: [{ id: 'item-1', text: 'Send report', done: false }],
     })
+    await rerender({
+      issue: makeIssue([{ id: 'item-1', text: 'Send report', done: false }]),
+      onPatchMetadata,
+    })
+    await waitFor(() =>
+      expect(document.activeElement).toBe(
+        screen.getByRole('button', { name: 'Rename Send report' }),
+      ),
+    )
+    expect(screen.queryByRole('textbox', { name: 'Rename checklist item' })).toBeNull()
   })
 
   it('clears the add-item draft when the selected task changes', async () => {
@@ -138,7 +154,7 @@ describe('Checklist', () => {
       onPatchMetadata: vi.fn(async () => true),
     })
 
-    expect((screen.getByLabelText('New checklist item') as HTMLInputElement).value).toBe('')
+    expect(screen.getByLabelText<HTMLInputElement>('New checklist item').value).toBe('')
   })
 
   it('preserves the add-item draft when the mutation transport fails', async () => {
@@ -157,7 +173,7 @@ describe('Checklist', () => {
     await fireEvent.click(screen.getByRole('button', { name: 'Add' }))
 
     await waitFor(() => expect(onPatchMetadata).toHaveBeenCalledOnce())
-    expect((screen.getByLabelText('New checklist item') as HTMLInputElement).value).toBe(
+    expect(screen.getByLabelText<HTMLInputElement>('New checklist item').value).toBe(
       'Keep this draft',
     )
   })
@@ -177,7 +193,7 @@ describe('Checklist', () => {
     })
     await view.rerender({ draftFenceGeneration: 1 })
 
-    expect((screen.getByLabelText('New checklist item') as HTMLInputElement).value).toBe('')
+    expect(screen.getByLabelText<HTMLInputElement>('New checklist item').value).toBe('')
   })
 
   it('keeps checklist mutations disabled while the owning snapshot is stale', async () => {
@@ -190,13 +206,11 @@ describe('Checklist', () => {
       },
     })
 
-    expect((screen.getByLabelText('Send') as HTMLInputElement).disabled).toBe(true)
-    expect(
-      (screen.getByRole('button', { name: 'Remove Send' }) as HTMLButtonElement).disabled,
-    ).toBe(true)
-    expect((screen.getByRole('button', { name: 'Add item' }) as HTMLButtonElement).disabled).toBe(
+    expect(screen.getByLabelText<HTMLInputElement>('Send').disabled).toBe(true)
+    expect(screen.getByRole<HTMLButtonElement>('button', { name: 'Remove Send' }).disabled).toBe(
       true,
     )
+    expect(screen.getByRole<HTMLButtonElement>('button', { name: 'Add item' }).disabled).toBe(true)
 
     await fireEvent.click(screen.getByLabelText('Send'))
     expect(onPatchMetadata).not.toHaveBeenCalled()

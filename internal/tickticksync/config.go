@@ -4,15 +4,15 @@ import (
 	"encoding/json/jsontext"
 	"encoding/json/v2"
 	"fmt"
-	"regexp"
 	"strings"
 	"time"
 	"unicode/utf8"
 
 	"go.kenn.io/kata/internal/db"
+	"go.kenn.io/kata/internal/lazyre"
 )
 
-var identityPattern = regexp.MustCompile(`^[A-Za-z0-9_-]{1,128}$`)
+var identityPattern = lazyre.New(`^[A-Za-z0-9_-]{1,128}$`)
 
 // ValidateID restricts TickTick identities to one plain URL path segment.
 func ValidateID(id string) error {
@@ -61,6 +61,10 @@ func DecodeConfig(raw jsontext.Value) (Config, error) {
 
 // DecodeCheckpoint validates durable task versions and missing-task position.
 func DecodeCheckpoint(raw jsontext.Value) (Checkpoint, error) {
+	return decodeCheckpointWithLimit(raw, maxTasks)
+}
+
+func decodeCheckpointWithLimit(raw jsontext.Value, taskLimit int) (Checkpoint, error) {
 	var fields map[string]jsontext.Value
 	if err := json.Unmarshal(raw, &fields); err != nil || fields == nil {
 		return Checkpoint{}, fmt.Errorf("invalid TickTick checkpoint container")
@@ -74,12 +78,20 @@ func DecodeCheckpoint(raw jsontext.Value) (Checkpoint, error) {
 	if cp.Versions == nil {
 		cp.Versions = map[string]TaskVersion{}
 	}
-	if len(cp.Versions) > maxTasks {
-		return cp, fmt.Errorf("TickTick checkpoint exceeds 10000 tasks")
+	if len(cp.Versions) > taskLimit {
+		return cp, fmt.Errorf("TickTick checkpoint exceeds %d tasks", taskLimit)
 	}
 	if cp.MissingAfter != "" {
 		if err := ValidateID(cp.MissingAfter); err != nil {
 			return cp, err
+		}
+	}
+	if len(cp.Published) > maxTasks {
+		return cp, fmt.Errorf("TickTick checkpoint exceeds %d published tasks", maxTasks)
+	}
+	for externalID, revision := range cp.Published {
+		if id, ok := strings.CutPrefix(externalID, "task:"); !ok || ValidateID(id) != nil || revision < 0 {
+			return cp, fmt.Errorf("invalid TickTick published task revision")
 		}
 	}
 	for id, v := range cp.Versions {

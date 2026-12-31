@@ -27,7 +27,6 @@ import (
 	"go.kenn.io/kata/internal/db"
 	"go.kenn.io/kata/internal/db/sqlitestore"
 	gitcmd "go.kenn.io/kit/git/cmd"
-	"pgregory.net/rapid"
 )
 
 const federationStressPullInterval = 25 * time.Millisecond
@@ -86,7 +85,7 @@ type federationStressNode struct {
 	http      *http.Client
 	db        *sqlitestore.Store
 	stderr    *safeBuffer
-	cmd       *exec.Cmd
+	proc      *federationStressProcess
 	projectID int64
 	running   bool
 	cred      config.FederationCredential
@@ -269,111 +268,6 @@ func (fx *federationStressFixture) pendingPushBacklogs(t federationStressTB) []s
 	return pending
 }
 
-func (fx *federationStressFixture) applyRandomOperation(t *rapid.T) {
-	t.Helper()
-	fx.opSeq++
-	switch rapid.IntRange(0, 5).Draw(t, "operation") {
-	case 0:
-		fx.createIssueOnNode(t, fx.hub, "hub-create")
-	case 1:
-		if spoke, ok := fx.drawRunningSpoke(t, "create-spoke"); ok {
-			fx.createIssueOnNode(t, spoke, "spoke-create")
-		}
-	case 2:
-		fx.acquireSpokeHardClaim(t)
-	case 3:
-		fx.releaseSpokeClaim(t)
-	case 4:
-		fx.editClaimedIssue(t)
-	case 5:
-		fx.commentClaimedIssue(t)
-	}
-}
-
-func (fx *federationStressFixture) acquireSpokeHardClaim(t *rapid.T) {
-	t.Helper()
-	spoke, issue, ok := fx.drawSpokeLiveIssue(t, "claim")
-	if !ok {
-		return
-	}
-	actor := fx.drawActor(t, "claim-actor")
-	_ = fx.acquireClaim(t, spoke, issue.ShortID, actor)
-}
-
-func (fx *federationStressFixture) releaseSpokeClaim(t *rapid.T) {
-	t.Helper()
-	spoke, ok := fx.drawRunningSpoke(t, "release-spoke")
-	if !ok {
-		return
-	}
-	claim, ok := fx.drawLiveClaim(t, spoke, "release-claim")
-	if !ok {
-		return
-	}
-	fx.postClaimAction(t, spoke, claim.IssueRef, "release", map[string]any{
-		"holder": claim.Holder,
-		"reason": "stress release",
-	})
-}
-
-func (fx *federationStressFixture) editClaimedIssue(t *rapid.T) {
-	t.Helper()
-	spoke, issue, ok := fx.drawSpokeLiveIssue(t, "edit")
-	if !ok {
-		return
-	}
-	actor := fx.drawActor(t, "edit-actor")
-	if !fx.acquireClaim(t, spoke, issue.ShortID, actor) {
-		return
-	}
-	switch rapid.IntRange(0, 3).Draw(t, "edit-kind") {
-	case 0:
-		fx.patchIssue(t, spoke, issue.ShortID, map[string]any{
-			"actor": actor,
-			"title": fmt.Sprintf("stress title %03d", fx.opSeq),
-			"body":  fmt.Sprintf("stress body %03d", fx.opSeq),
-		})
-	case 1:
-		priority := int64(rapid.IntRange(0, 3).Draw(t, "priority"))
-		fx.patchIssue(t, spoke, issue.ShortID, map[string]any{
-			"actor":        actor,
-			"set_priority": priority,
-		})
-	case 2:
-		fx.patchIssue(t, spoke, issue.ShortID, map[string]any{
-			"actor":          actor,
-			"clear_priority": true,
-		})
-	case 3:
-		fx.addLabel(t, spoke, issue.ShortID, actor,
-			fmt.Sprintf("stress:%d", rapid.IntRange(0, 5).Draw(t, "label")))
-	}
-}
-
-func (fx *federationStressFixture) commentClaimedIssue(t *rapid.T) {
-	t.Helper()
-	actor := fx.drawActor(t, "comment-actor")
-	if rapid.Bool().Draw(t, "comment-on-hub") {
-		issue, ok := fx.drawIssue(t, fx.hub, false, "hub-comment")
-		if !ok {
-			return
-		}
-		if !fx.acquireClaim(t, fx.hub, issue.ShortID, actor) {
-			return
-		}
-		fx.commentOnNode(t, fx.hub, issue.ShortID, actor)
-		return
-	}
-	spoke, issue, ok := fx.drawSpokeLiveIssue(t, "spoke-comment")
-	if !ok {
-		return
-	}
-	if !fx.acquireClaim(t, spoke, issue.ShortID, actor) {
-		return
-	}
-	fx.commentOnNode(t, spoke, issue.ShortID, actor)
-}
-
 func (fx *federationStressFixture) createIssueOnNode(t federationStressTB, node *federationStressNode, prefix string) createdIssue {
 	t.Helper()
 	return stressCreateIssue(t, node.http,
@@ -464,94 +358,6 @@ func (fx *federationStressFixture) commentOnNode(
 			"body":  fmt.Sprintf("claimed stress comment %03d", fx.opSeq),
 		}, nil)
 	require.Equalf(t, http.StatusOK, status, "comment body: %s", raw)
-}
-
-func (fx *federationStressFixture) drawActor(t *rapid.T, label string) string {
-	t.Helper()
-	actors := []string{"alice", "bob", "charlie", "dana"}
-	return actors[rapid.IntRange(0, len(actors)-1).Draw(t, label)]
-}
-
-func (fx *federationStressFixture) drawRunningSpoke(t *rapid.T, label string) (*federationStressNode, bool) {
-	t.Helper()
-	var running []*federationStressNode
-	for _, spoke := range fx.spokes {
-		if spoke.running {
-			running = append(running, spoke)
-		}
-	}
-	if len(running) == 0 {
-		return nil, false
-	}
-	return running[rapid.IntRange(0, len(running)-1).Draw(t, label)], true
-}
-
-func (fx *federationStressFixture) drawSpokeLiveIssue(t *rapid.T, label string) (*federationStressNode, federationStressIssue, bool) {
-	t.Helper()
-	spoke, ok := fx.drawRunningSpoke(t, label+"-spoke")
-	if !ok {
-		return nil, federationStressIssue{}, false
-	}
-	issues := fx.issuesOnNode(t, spoke, false)
-	hubKnown := issues[:0]
-	for _, issue := range issues {
-		if fx.issueLiveOnHub(t, issue.UID) {
-			hubKnown = append(hubKnown, issue)
-		}
-	}
-	if len(hubKnown) == 0 {
-		return nil, federationStressIssue{}, false
-	}
-	issue := hubKnown[rapid.IntRange(0, len(hubKnown)-1).Draw(t, label+"-issue")]
-	return spoke, issue, true
-}
-
-func (fx *federationStressFixture) drawIssue(
-	t *rapid.T,
-	node *federationStressNode,
-	includeDeleted bool,
-	label string,
-) (federationStressIssue, bool) {
-	t.Helper()
-	issues := fx.issuesOnNode(t, node, includeDeleted)
-	if len(issues) == 0 {
-		return federationStressIssue{}, false
-	}
-	return issues[rapid.IntRange(0, len(issues)-1).Draw(t, label)], true
-}
-
-type federationStressLiveClaim struct {
-	IssueRef string
-	Holder   string
-}
-
-func (fx *federationStressFixture) drawLiveClaim(
-	t *rapid.T,
-	node *federationStressNode,
-	label string,
-) (federationStressLiveClaim, bool) {
-	t.Helper()
-	rows, err := node.db.QueryContext(t.Context(), `
-		SELECT i.short_id, c.holder
-		  FROM issue_claims c
-		  JOIN issues i ON i.uid = c.issue_uid
-		 WHERE c.project_id = ?
-		   AND c.released_at IS NULL
-		   AND i.deleted_at IS NULL
-		 ORDER BY c.id`, node.projectID)
-	require.NoError(t, err)
-	defer func() { _ = rows.Close() }()
-	var claims []federationStressLiveClaim
-	for rows.Next() {
-		var claim federationStressLiveClaim
-		require.NoError(t, rows.Scan(&claim.IssueRef, &claim.Holder))
-		claims = append(claims, claim)
-	}
-	require.NoError(t, rows.Err())
-	if len(claims) == 0 {
-		return federationStressLiveClaim{}, false
-	}
-	return claims[rapid.IntRange(0, len(claims)-1).Draw(t, label)], true
 }
 
 func (fx *federationStressFixture) issuesOnNode(
@@ -663,16 +469,74 @@ func (fx *federationStressFixture) assertNodeStderrClean(t federationStressTB, n
 	}
 }
 
+type federationStressProcess struct {
+	cmd  *exec.Cmd
+	done chan struct{}
+	err  error
+}
+
+func startFederationStressProcess(
+	t federationStressTB,
+	cmd *exec.Cmd,
+	role string,
+	stderr *safeBuffer,
+) *federationStressProcess {
+	t.Helper()
+	require.NoError(t, cmd.Start())
+	proc := &federationStressProcess{
+		cmd:  cmd,
+		done: make(chan struct{}),
+	}
+	go func() {
+		proc.err = cmd.Wait()
+		close(proc.done)
+	}()
+	t.Cleanup(func() {
+		if t.Failed() {
+			t.Logf("%s daemon stderr:\n%s", role, stderr.String())
+		}
+	})
+	t.Cleanup(proc.stop)
+	return proc
+}
+
+func (p *federationStressProcess) exited() <-chan struct{} {
+	if p == nil {
+		return nil
+	}
+	return p.done
+}
+
+func (p *federationStressProcess) stop() {
+	if p == nil || p.cmd == nil || p.cmd.Process == nil {
+		return
+	}
+	select {
+	case <-p.done:
+		return
+	default:
+	}
+	_ = p.cmd.Process.Signal(syscall.SIGTERM)
+	timer := time.NewTimer(2 * time.Second)
+	defer timer.Stop()
+	select {
+	case <-p.done:
+	case <-timer.C:
+		_ = p.cmd.Process.Kill()
+		<-p.done
+	}
+}
+
 func startFederationStressHub(t federationStressTB, bin string) *federationStressNode {
 	t.Helper()
 	dirs := newFederationStressDirs(t)
 	port := federationStressFreeTCPPort(t)
 	addr := fmt.Sprintf("127.0.0.1:%d", port)
 	stderr := &safeBuffer{}
-	cmd := startFederationStressTCPDaemon(t, bin, dirs, stderr, addr)
+	proc := startFederationStressTCPDaemon(t, bin, dirs, stderr, addr)
 	url := "http://" + addr
-	stressWaitForPing(t, url, 5*time.Second)
-	store, err := sqlitestore.Open(context.Background(), dirs.dbPath)
+	stressWaitForPing(t, url, 5*time.Second, proc, stderr)
+	store, err := sqlitestore.Open(t.Context(), dirs.dbPath)
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = store.Close() })
 	return &federationStressNode{
@@ -682,7 +546,7 @@ func startFederationStressHub(t federationStressTB, bin string) *federationStres
 		http:    &http.Client{Timeout: 5 * time.Second},
 		db:      store,
 		stderr:  stderr,
-		cmd:     cmd,
+		proc:    proc,
 		running: true,
 	}
 }
@@ -693,7 +557,7 @@ func startFederationStressTCPDaemon(
 	dirs e2eDirs,
 	stderr *safeBuffer,
 	addr string,
-) *exec.Cmd {
+) *federationStressProcess {
 	t.Helper()
 	// t.Cleanup owns this process; t.Context() would kill it before that runs.
 	cmd := exec.CommandContext(context.WithoutCancel(t.Context()), bin, "daemon", "start", "--foreground", "--listen", addr) //nolint:gosec // test-built binary and loopback address
@@ -702,23 +566,16 @@ func startFederationStressTCPDaemon(
 	cmd.Stdout = io.Discard
 	cmd.Stderr = stderr
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
-	require.NoError(t, cmd.Start())
-	t.Cleanup(func() {
-		if t.Failed() {
-			t.Logf("hub daemon stderr:\n%s", stderr.String())
-		}
-	})
-	t.Cleanup(func() { stopDaemon(cmd) })
-	return cmd
+	return startFederationStressProcess(t, cmd, "hub", stderr)
 }
 
 func startFederationStressSpoke(t federationStressTB, bin string, index int) *federationStressNode {
 	t.Helper()
 	dirs := newFederationStressDirs(t)
 	stderr := &safeBuffer{}
-	cmd := startFederationStressUnixDaemon(t, bin, dirs, stderr)
-	url, client := stressConnectDaemon(t, dirs, stderr)
-	store, err := sqlitestore.Open(context.Background(), dirs.dbPath)
+	proc := startFederationStressUnixDaemon(t, bin, dirs, stderr)
+	url, client := stressConnectDaemon(t, dirs, proc, stderr)
+	store, err := sqlitestore.Open(t.Context(), dirs.dbPath)
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = store.Close() })
 	return &federationStressNode{
@@ -728,12 +585,12 @@ func startFederationStressSpoke(t federationStressTB, bin string, index int) *fe
 		http:    client,
 		db:      store,
 		stderr:  stderr,
-		cmd:     cmd,
+		proc:    proc,
 		running: true,
 	}
 }
 
-func startFederationStressUnixDaemon(t federationStressTB, bin string, dirs e2eDirs, stderr *safeBuffer) *exec.Cmd {
+func startFederationStressUnixDaemon(t federationStressTB, bin string, dirs e2eDirs, stderr *safeBuffer) *federationStressProcess {
 	t.Helper()
 	// t.Cleanup owns this process; t.Context() would kill it before that runs.
 	cmd := exec.CommandContext(context.WithoutCancel(t.Context()), bin, "daemon", "start", "--foreground") //nolint:gosec // test-built binary
@@ -742,14 +599,7 @@ func startFederationStressUnixDaemon(t federationStressTB, bin string, dirs e2eD
 	cmd.Stdout = io.Discard
 	cmd.Stderr = stderr
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
-	require.NoError(t, cmd.Start())
-	t.Cleanup(func() {
-		if t.Failed() {
-			t.Logf("spoke daemon stderr:\n%s", stderr.String())
-		}
-	})
-	t.Cleanup(func() { stopDaemon(cmd) })
-	return cmd
+	return startFederationStressProcess(t, cmd, "spoke", stderr)
 }
 
 func assertNoDuplicateLiveClaimsOnNode(t federationStressTB, node *federationStressNode) {
@@ -804,13 +654,21 @@ func runFederationStressGit(t federationStressTB, dir string, args ...string) {
 	require.NoErrorf(t, err, "git %v: %s%s", args, stdout, stderr)
 }
 
-func stressConnectDaemon(t federationStressTB, d e2eDirs, daemonStderr *safeBuffer) (string, *http.Client) {
+func stressConnectDaemon(
+	t federationStressTB,
+	d e2eDirs,
+	proc *federationStressProcess,
+	daemonStderr *safeBuffer,
+) (string, *http.Client) {
 	t.Helper()
 	runtimeDir := filepath.Join(d.home, "runtime", config.DBHash(d.dbPath))
-	deadline := time.Now().Add(10 * time.Second)
-	for time.Now().Before(deadline) {
-		sockPath, ok := readDaemonSocketPath(runtimeDir)
-		if ok {
+	const timeout = 10 * time.Second
+	deadline := time.NewTimer(timeout)
+	defer deadline.Stop()
+	tick := time.NewTicker(50 * time.Millisecond)
+	defer tick.Stop()
+	for {
+		if sockPath, ok := readDaemonSocketPath(runtimeDir); ok {
 			client := &http.Client{
 				Transport: newUnixTransport(sockPath),
 				Timeout:   5 * time.Second,
@@ -819,11 +677,22 @@ func stressConnectDaemon(t federationStressTB, d e2eDirs, daemonStderr *safeBuff
 				return "http://kata.invalid", client
 			}
 		}
-		time.Sleep(50 * time.Millisecond)
+		select {
+		case <-proc.exited():
+			t.Fatalf("daemon exited before advertising a unix socket in %s (%v)\ndaemon stderr: %s",
+				runtimeDir, proc.err, daemonStderr.String())
+			return "", nil
+		case <-t.Context().Done():
+			t.Fatalf("context canceled while waiting for daemon unix socket in %s: %v\ndaemon stderr: %s",
+				runtimeDir, t.Context().Err(), daemonStderr.String())
+			return "", nil
+		case <-deadline.C:
+			t.Fatalf("daemon never advertised a unix socket in %s within %s\ndaemon stderr: %s",
+				runtimeDir, timeout, daemonStderr.String())
+			return "", nil
+		case <-tick.C:
+		}
 	}
-	t.Fatalf("daemon never advertised a unix socket in %s\ndaemon stderr: %s",
-		runtimeDir, daemonStderr.String())
-	return "", nil
 }
 
 func stressDecodeGET(t federationStressTB, client *http.Client, url string, out any) {
@@ -912,27 +781,70 @@ func federationStressFreeTCPPort(t federationStressTB) int {
 	return port
 }
 
-func stressWaitForPing(t federationStressTB, base string, timeout time.Duration) {
+func stressWaitForPing(
+	t federationStressTB,
+	base string,
+	timeout time.Duration,
+	proc *federationStressProcess,
+	stderr *safeBuffer,
+) {
 	t.Helper()
-	deadline := time.Now().Add(timeout)
+	deadline := time.NewTimer(timeout)
+	defer deadline.Stop()
+	tick := time.NewTicker(50 * time.Millisecond)
+	defer tick.Stop()
 	client := &http.Client{Timeout: time.Second}
-	for time.Now().Before(deadline) {
+	stderrText := func() string {
+		if stderr == nil {
+			return ""
+		}
+		return stderr.String()
+	}
+	probe := func() (bool, string) {
 		req, err := http.NewRequestWithContext(t.Context(), http.MethodGet, base+"/api/v1/ping", nil)
 		require.NoError(t, err)
-		resp, err := client.Do(req)
-		if err == nil {
-			body, _ := io.ReadAll(resp.Body)
-			_ = resp.Body.Close()
-			if resp.StatusCode == http.StatusOK {
-				var info struct {
-					OK bool `json:"ok"`
-				}
-				if json.Unmarshal(body, &info) == nil && info.OK {
-					return
-				}
-			}
+		resp, err := client.Do(req) //nolint:gosec // test loopback
+		if err != nil {
+			return false, err.Error()
 		}
-		time.Sleep(50 * time.Millisecond)
+		body, readErr := io.ReadAll(resp.Body)
+		_ = resp.Body.Close()
+		if readErr != nil {
+			return false, fmt.Sprintf("HTTP %d read body: %v", resp.StatusCode, readErr)
+		}
+		if resp.StatusCode != http.StatusOK {
+			return false, fmt.Sprintf("HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(body)))
+		}
+		var info struct {
+			OK bool `json:"ok"`
+		}
+		if err := json.Unmarshal(body, &info); err != nil {
+			return false, fmt.Sprintf("HTTP 200 invalid JSON: %v", err)
+		}
+		if !info.OK {
+			return false, fmt.Sprintf("HTTP 200 ok=false: %s", strings.TrimSpace(string(body)))
+		}
+		return true, ""
 	}
-	t.Fatalf("daemon at %s did not answer /api/v1/ping within %s", base, timeout)
+	for {
+		ok, lastProbe := probe()
+		if ok {
+			return
+		}
+		select {
+		case <-proc.exited():
+			t.Fatalf("daemon at %s exited before answering /api/v1/ping (%v; last probe: %s)\ndaemon stderr:\n%s",
+				base, proc.err, lastProbe, stderrText())
+			return
+		case <-t.Context().Done():
+			t.Fatalf("context canceled while waiting for daemon at %s /api/v1/ping: %v (last probe: %s)\ndaemon stderr:\n%s",
+				base, t.Context().Err(), lastProbe, stderrText())
+			return
+		case <-deadline.C:
+			t.Fatalf("daemon at %s did not answer /api/v1/ping within %s (last probe: %s)\ndaemon stderr:\n%s",
+				base, timeout, lastProbe, stderrText())
+			return
+		case <-tick.C:
+		}
+	}
 }

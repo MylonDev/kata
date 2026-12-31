@@ -32,6 +32,32 @@ type MapConnectorFieldResponse = ExternalFieldMappingOut
 
 type MapConnectorFieldErrorResponse = ErrorEnvelope
 
+type ListAllCronJobsResponse = AllCronJobsResponseBody
+
+type ListAllCronJobsErrorResponse = ErrorEnvelope
+
+type ListAllCronRunsResponse = AllCronRunsResponseBody
+
+type ListAllCronRunsErrorResponse = ErrorEnvelope
+
+type GetDaemonSettingsResponse = DaemonSettings
+
+type GetDaemonSettingsErrorResponse = ErrorEnvelope
+
+type GetDaemonSettingsErrorResponseJSON = ErrorEnvelope
+
+type GetDaemonSettingsErrorResponseJSON500 = ErrorEnvelope
+
+type SaveDaemonSettingsResponse = DaemonSettings
+
+type SaveDaemonSettingsErrorResponse = ErrorEnvelope
+
+type SaveDaemonSettingsErrorResponseJSON = ErrorEnvelope
+
+type SaveDaemonSettingsErrorResponseJSON422 = ErrorEnvelope
+
+type SaveDaemonSettingsErrorResponseJSON500 = ErrorEnvelope
+
 type DigestGlobalResponse = DigestResponseBody
 
 type DigestGlobalErrorResponse = ErrorEnvelope
@@ -48,6 +74,16 @@ type DoctorResponse = DoctorResponseBody
 
 type DoctorErrorResponse = ErrorEnvelope
 
+type TurnOffLocalEmbeddingsResponse = LocalEmbeddingsStatus
+
+type TurnOffLocalEmbeddingsErrorResponse = ErrorEnvelope
+
+type TurnOffLocalEmbeddingsErrorResponseJSON = ErrorEnvelope
+
+type TurnOffLocalEmbeddingsErrorResponseJSON409 = ErrorEnvelope
+
+type TurnOffLocalEmbeddingsErrorResponseJSON500 = ErrorEnvelope
+
 type GetLocalEmbeddingsResponse = LocalEmbeddingsStatus
 
 type GetLocalEmbeddingsErrorResponse = ErrorEnvelope
@@ -63,14 +99,6 @@ type TurnOnLocalEmbeddingsErrorResponseJSON = ErrorEnvelope
 type TurnOnLocalEmbeddingsErrorResponseJSON409 = ErrorEnvelope
 
 type TurnOnLocalEmbeddingsErrorResponseJSON500 = ErrorEnvelope
-
-type RestartLocalEmbeddingsErrorResponse = ErrorEnvelope
-
-type RestartLocalEmbeddingsErrorResponseJSON = ErrorEnvelope
-
-type RestartLocalEmbeddingsErrorResponseJSON409 = ErrorEnvelope
-
-type RestartLocalEmbeddingsErrorResponseJSON500 = ErrorEnvelope
 
 type PollEventsResponse = PollEventsBody
 
@@ -223,6 +251,14 @@ type DetachProjectAliasResponse = DetachProjectAliasResponseBody
 
 type DetachProjectAliasErrorResponse = ErrorEnvelope
 
+type GetCronAccessResponse = CronAccessResponseBody
+
+type GetCronAccessErrorResponse = ErrorEnvelope
+
+type SetCronAccessResponse = CronAccessResponseBody
+
+type SetCronAccessErrorResponse = ErrorEnvelope
+
 type GetCronCapabilitiesResponse = CronCapabilitiesResponseBody
 
 type GetCronCapabilitiesErrorResponse = ErrorEnvelope
@@ -235,11 +271,23 @@ type CreateCronJobResponse = CronJobResponseBody
 
 type CreateCronJobErrorResponse = ErrorEnvelope
 
+type ValidateCronJobResponse = CronValidationResult
+
+type ValidateCronJobErrorResponse = ErrorEnvelope
+
+type ValidateCronJobErrorResponseJSON = ErrorEnvelope
+
+type ValidateCronJobErrorResponseJSON413 = ErrorEnvelope
+
+type ValidateCronJobErrorResponseJSON422 = ErrorEnvelope
+
+type ValidateCronJobErrorResponseJSON500 = ErrorEnvelope
+
 type ArchiveCronJobResponse = CronJobResponseBody
 
 type ArchiveCronJobErrorResponse = ErrorEnvelope
 
-type ShowCronJobResponse = CronJobResponseBody
+type ShowCronJobResponse = ShowCronJobResponseBody
 
 type ShowCronJobErrorResponse = ErrorEnvelope
 
@@ -247,13 +295,57 @@ type ReplaceCronJobResponse = CronJobResponseBody
 
 type ReplaceCronJobErrorResponse = ErrorEnvelope
 
+type ExplainCronJobDispatchResponse = CronDispatchExplanation
+
+type ExplainCronJobDispatchErrorResponse = ErrorEnvelope
+
+type GetCronJobInputsResponse = CronJobInputsResponseBody
+
+type GetCronJobInputsErrorResponse = ErrorEnvelope
+
+type PauseCronJobResponse = CronJobResponseBody
+
+type PauseCronJobErrorResponse = ErrorEnvelope
+
+type RequestCronJobRunResponse = CronRequestResponseBody
+
+type RequestCronJobRunErrorResponse = ErrorEnvelope
+
 type RestoreCronJobResponse = CronJobResponseBody
 
 type RestoreCronJobErrorResponse = ErrorEnvelope
 
+type ResumeCronJobResponse = CronJobResponseBody
+
+type ResumeCronJobErrorResponse = ErrorEnvelope
+
+type ListCronJobVersionsResponse = ListCronVersionsResponseBody
+
+type ListCronJobVersionsErrorResponse = ErrorEnvelope
+
+type ResumeCronProjectResponse = CronProjectPauseResponseBody
+
+type ResumeCronProjectErrorResponse = ErrorEnvelope
+
+type PauseCronProjectResponse = CronProjectPauseResponseBody
+
+type PauseCronProjectErrorResponse = ErrorEnvelope
+
+type ListCronRequestsResponse = CronRequestListResponseBody
+
+type ListCronRequestsErrorResponse = ErrorEnvelope
+
 type ListCronRunsResponse = CronRunsResponseBody
 
 type ListCronRunsErrorResponse = ErrorEnvelope
+
+type PruneCronRunsResponse = CronRunPruneResult
+
+type PruneCronRunsErrorResponse = ErrorEnvelope
+
+type GetCronRunStatsResponse = CronRunStatsResponseBody
+
+type GetCronRunStatsErrorResponse = ErrorEnvelope
 
 type ShowCronRunResponse = CronRunResponseBody
 
@@ -263,6 +355,26 @@ type ObserveCronRunResponse = ObserveCronRunResponseBody
 
 type ObserveCronRunErrorResponse = ErrorEnvelope
 
+type RequestCronRunCancelResponse = CronRequestResponseBody
+
+type RequestCronRunCancelErrorResponse = ErrorEnvelope
+
+type ReapCronRunResponse = ReapCronRunResponseBody
+
+type ReapCronRunErrorResponse = ErrorEnvelope
+
+type GetCronRunUsageResponse = RunUsage
+
+type GetCronRunUsageErrorResponse = ErrorEnvelope
+
+type ListCronRuntimesResponse = RuntimeInventory
+
+type ListCronRuntimesErrorResponse = ErrorEnvelope
+
+type BeatCronRuntimeResponse = BeatCronRuntimeResponseBody
+
+type BeatCronRuntimeErrorResponse = ErrorEnvelope
+
 type ListCronWorkflowsResponse = ListCronWorkflowsResponseBody
 
 type ListCronWorkflowsErrorResponse = ErrorEnvelope
@@ -270,6 +382,18 @@ type ListCronWorkflowsErrorResponse = ErrorEnvelope
 type CreateCronWorkflowResponse = CronWorkflowResponseBody
 
 type CreateCronWorkflowErrorResponse = ErrorEnvelope
+
+type ValidateCronWorkflowResponse = CronValidationResult
+
+type ValidateCronWorkflowErrorResponse = ErrorEnvelope
+
+type ValidateCronWorkflowErrorResponseJSON = ErrorEnvelope
+
+type ValidateCronWorkflowErrorResponseJSON413 = ErrorEnvelope
+
+type ValidateCronWorkflowErrorResponseJSON422 = ErrorEnvelope
+
+type ValidateCronWorkflowErrorResponseJSON500 = ErrorEnvelope
 
 type ArchiveCronWorkflowResponse = CronWorkflowResponseBody
 
@@ -286,6 +410,10 @@ type ReplaceCronWorkflowErrorResponse = ErrorEnvelope
 type RestoreCronWorkflowResponse = CronWorkflowResponseBody
 
 type RestoreCronWorkflowErrorResponse = ErrorEnvelope
+
+type ListCronWorkflowVersionsResponse = ListCronVersionsResponseBody
+
+type ListCronWorkflowVersionsErrorResponse = ErrorEnvelope
 
 type DigestProjectResponse = DigestResponseBody
 
@@ -351,6 +479,8 @@ type GetRelayResetResponse = RelayResetCheckpoint
 
 type GetRelayResetErrorResponse = ErrorEnvelope
 
+type RelayRootKeyTransitionsErrorResponse = ErrorEnvelope
+
 type AcceptRelayDeliveriesResponse = RelayAcceptance
 
 type AcceptRelayDeliveriesErrorResponse = ErrorEnvelope
@@ -386,6 +516,10 @@ type EnableIssueSyncErrorResponse = ErrorEnvelope
 type RunIssueSyncOnceResponse = RunIssueSyncOnceResponseBody
 
 type RunIssueSyncOnceErrorResponse = ErrorEnvelope
+
+type PublishIssueResponse = PublishIssueResponseBody
+
+type PublishIssueErrorResponse = ErrorEnvelope
 
 type GetIssueSyncStatusResponse = IssueSyncBody
 
@@ -499,6 +633,10 @@ type EditCommentResponse = CommentResponseBody
 
 type EditCommentErrorResponse = ErrorEnvelope
 
+type ReadFileEvidenceResponse = FileEvidenceBody
+
+type ReadFileEvidenceErrorResponse = ErrorEnvelope
+
 type ReachableIssueGraphResponse = ReachableGraphResponseBody
 
 type ReachableIssueGraphErrorResponse = ErrorEnvelope
@@ -571,9 +709,17 @@ type PatchProjectMetadataResponse = PatchProjectMetadataResponseBody
 
 type PatchProjectMetadataErrorResponse = ErrorEnvelope
 
+type GetProjectNotificationActorResponse = ProjectNotificationActorResponseBody
+
+type GetProjectNotificationActorErrorResponse = ErrorEnvelope
+
 type ReadyIssuesResponse = ReadyResponseBody
 
 type ReadyIssuesErrorResponse = ErrorEnvelope
+
+type ClaimNextReadyIssueResponse = ClaimNextReadyIssueResponseBody
+
+type ClaimNextReadyIssueErrorResponse = ErrorEnvelope
 
 type ListRecurrencesResponse = ListRecurrencesResponseBody
 
@@ -619,6 +765,20 @@ type ReadyIssuesGlobalResponse = ReadyGlobalResponseBody
 
 type ReadyIssuesGlobalErrorResponse = ErrorEnvelope
 
+type SearchAllIssuesResponse = SearchAllResponseBody
+
+type SearchAllIssuesErrorResponse = ErrorEnvelope
+
+type SearchAllIssuesErrorResponseJSON = ErrorEnvelope
+
+type SearchAllIssuesErrorResponseJSON403 = ErrorEnvelope
+
+type SearchAllIssuesErrorResponseJSON422 = ErrorEnvelope
+
+type SearchAllIssuesErrorResponseJSON500 = ErrorEnvelope
+
+type SearchAllIssuesErrorResponseJSONDefault = ErrorEnvelope
+
 type ListTeamsResponse = ListTeamsResponseBody
 
 type ListTeamsErrorResponse = ErrorEnvelope
@@ -654,6 +814,14 @@ type CreateTokenErrorResponse = ErrorEnvelope
 type RevokeTokenResponse = RevokeTokenResponseBody
 
 type RevokeTokenErrorResponse = ErrorEnvelope
+
+type ListUIFoldersResponse = UIFoldersResponseBody
+
+type ListUIFoldersErrorResponse = ErrorEnvelope
+
+type ImportGitHubProjectResponse = InitProjectResponseBody
+
+type ImportGitHubProjectErrorResponse = ErrorEnvelope
 
 type ResolveUIIssueReferenceResponse = UIIssueReferenceResponseBody
 
@@ -727,6 +895,43 @@ type MapConnectorFieldResp struct {
 	JSONDefault  *MapConnectorFieldErrorResponse
 }
 
+type ListAllCronJobsResp struct {
+	HTTPResponse *http.Response
+	Body         []byte
+	StatusCode   int
+	JSON200      *ListAllCronJobsResponse
+	JSONDefault  *ListAllCronJobsErrorResponse
+}
+
+type ListAllCronRunsResp struct {
+	HTTPResponse *http.Response
+	Body         []byte
+	StatusCode   int
+	JSON200      *ListAllCronRunsResponse
+	JSONDefault  *ListAllCronRunsErrorResponse
+}
+
+type GetDaemonSettingsResp struct {
+	HTTPResponse *http.Response
+	Body         []byte
+	StatusCode   int
+	JSON200      *GetDaemonSettingsResponse
+	JSON403      *GetDaemonSettingsErrorResponse
+	JSON404      *GetDaemonSettingsErrorResponseJSON
+	JSON500      *GetDaemonSettingsErrorResponseJSON500
+}
+
+type SaveDaemonSettingsResp struct {
+	HTTPResponse *http.Response
+	Body         []byte
+	StatusCode   int
+	JSON200      *SaveDaemonSettingsResponse
+	JSON403      *SaveDaemonSettingsErrorResponse
+	JSON404      *SaveDaemonSettingsErrorResponseJSON
+	JSON422      *SaveDaemonSettingsErrorResponseJSON422
+	JSON500      *SaveDaemonSettingsErrorResponseJSON500
+}
+
 type DigestGlobalResp struct {
 	HTTPResponse *http.Response
 	Body         []byte
@@ -753,6 +958,17 @@ type DoctorResp struct {
 	JSONDefault  *DoctorErrorResponse
 }
 
+type TurnOffLocalEmbeddingsResp struct {
+	HTTPResponse *http.Response
+	Body         []byte
+	StatusCode   int
+	JSON202      *TurnOffLocalEmbeddingsResponse
+	JSON403      *TurnOffLocalEmbeddingsErrorResponse
+	JSON404      *TurnOffLocalEmbeddingsErrorResponseJSON
+	JSON409      *TurnOffLocalEmbeddingsErrorResponseJSON409
+	JSON500      *TurnOffLocalEmbeddingsErrorResponseJSON500
+}
+
 type GetLocalEmbeddingsResp struct {
 	HTTPResponse *http.Response
 	Body         []byte
@@ -771,16 +987,6 @@ type TurnOnLocalEmbeddingsResp struct {
 	JSON404      *TurnOnLocalEmbeddingsErrorResponseJSON
 	JSON409      *TurnOnLocalEmbeddingsErrorResponseJSON409
 	JSON500      *TurnOnLocalEmbeddingsErrorResponseJSON500
-}
-
-type RestartLocalEmbeddingsResp struct {
-	HTTPResponse *http.Response
-	Body         []byte
-	StatusCode   int
-	JSON403      *RestartLocalEmbeddingsErrorResponse
-	JSON404      *RestartLocalEmbeddingsErrorResponseJSON
-	JSON409      *RestartLocalEmbeddingsErrorResponseJSON409
-	JSON500      *RestartLocalEmbeddingsErrorResponseJSON500
 }
 
 type PollEventsResp200Headers struct {
@@ -1092,6 +1298,22 @@ type DetachProjectAliasResp struct {
 	JSONDefault  *DetachProjectAliasErrorResponse
 }
 
+type GetCronAccessResp struct {
+	HTTPResponse *http.Response
+	Body         []byte
+	StatusCode   int
+	JSON200      *GetCronAccessResponse
+	JSONDefault  *GetCronAccessErrorResponse
+}
+
+type SetCronAccessResp struct {
+	HTTPResponse *http.Response
+	Body         []byte
+	StatusCode   int
+	JSON200      *SetCronAccessResponse
+	JSONDefault  *SetCronAccessErrorResponse
+}
+
 type GetCronCapabilitiesResp200Headers struct {
 	XKataEventFeatures string `header:"X-Kata-Event-Features"`
 }
@@ -1121,6 +1343,18 @@ type CreateCronJobResp struct {
 	JSONDefault  *CreateCronJobErrorResponse
 }
 
+type ValidateCronJobResp struct {
+	HTTPResponse *http.Response
+	Body         []byte
+	StatusCode   int
+	JSON200      *ValidateCronJobResponse
+	JSON400      *ValidateCronJobErrorResponse
+	JSON404      *ValidateCronJobErrorResponseJSON
+	JSON413      *ValidateCronJobErrorResponseJSON413
+	JSON422      *ValidateCronJobErrorResponseJSON422
+	JSON500      *ValidateCronJobErrorResponseJSON500
+}
+
 type ArchiveCronJobResp struct {
 	HTTPResponse *http.Response
 	Body         []byte
@@ -1145,6 +1379,38 @@ type ReplaceCronJobResp struct {
 	JSONDefault  *ReplaceCronJobErrorResponse
 }
 
+type ExplainCronJobDispatchResp struct {
+	HTTPResponse *http.Response
+	Body         []byte
+	StatusCode   int
+	JSON200      *ExplainCronJobDispatchResponse
+	JSONDefault  *ExplainCronJobDispatchErrorResponse
+}
+
+type GetCronJobInputsResp struct {
+	HTTPResponse *http.Response
+	Body         []byte
+	StatusCode   int
+	JSON200      *GetCronJobInputsResponse
+	JSONDefault  *GetCronJobInputsErrorResponse
+}
+
+type PauseCronJobResp struct {
+	HTTPResponse *http.Response
+	Body         []byte
+	StatusCode   int
+	JSON200      *PauseCronJobResponse
+	JSONDefault  *PauseCronJobErrorResponse
+}
+
+type RequestCronJobRunResp struct {
+	HTTPResponse *http.Response
+	Body         []byte
+	StatusCode   int
+	JSON200      *RequestCronJobRunResponse
+	JSONDefault  *RequestCronJobRunErrorResponse
+}
+
 type RestoreCronJobResp struct {
 	HTTPResponse *http.Response
 	Body         []byte
@@ -1153,12 +1419,68 @@ type RestoreCronJobResp struct {
 	JSONDefault  *RestoreCronJobErrorResponse
 }
 
+type ResumeCronJobResp struct {
+	HTTPResponse *http.Response
+	Body         []byte
+	StatusCode   int
+	JSON200      *ResumeCronJobResponse
+	JSONDefault  *ResumeCronJobErrorResponse
+}
+
+type ListCronJobVersionsResp struct {
+	HTTPResponse *http.Response
+	Body         []byte
+	StatusCode   int
+	JSON200      *ListCronJobVersionsResponse
+	JSONDefault  *ListCronJobVersionsErrorResponse
+}
+
+type ResumeCronProjectResp struct {
+	HTTPResponse *http.Response
+	Body         []byte
+	StatusCode   int
+	JSON200      *ResumeCronProjectResponse
+	JSONDefault  *ResumeCronProjectErrorResponse
+}
+
+type PauseCronProjectResp struct {
+	HTTPResponse *http.Response
+	Body         []byte
+	StatusCode   int
+	JSON200      *PauseCronProjectResponse
+	JSONDefault  *PauseCronProjectErrorResponse
+}
+
+type ListCronRequestsResp struct {
+	HTTPResponse *http.Response
+	Body         []byte
+	StatusCode   int
+	JSON200      *ListCronRequestsResponse
+	JSONDefault  *ListCronRequestsErrorResponse
+}
+
 type ListCronRunsResp struct {
 	HTTPResponse *http.Response
 	Body         []byte
 	StatusCode   int
 	JSON200      *ListCronRunsResponse
 	JSONDefault  *ListCronRunsErrorResponse
+}
+
+type PruneCronRunsResp struct {
+	HTTPResponse *http.Response
+	Body         []byte
+	StatusCode   int
+	JSON200      *PruneCronRunsResponse
+	JSONDefault  *PruneCronRunsErrorResponse
+}
+
+type GetCronRunStatsResp struct {
+	HTTPResponse *http.Response
+	Body         []byte
+	StatusCode   int
+	JSON200      *GetCronRunStatsResponse
+	JSONDefault  *GetCronRunStatsErrorResponse
 }
 
 type ShowCronRunResp struct {
@@ -1177,6 +1499,46 @@ type ObserveCronRunResp struct {
 	JSONDefault  *ObserveCronRunErrorResponse
 }
 
+type RequestCronRunCancelResp struct {
+	HTTPResponse *http.Response
+	Body         []byte
+	StatusCode   int
+	JSON200      *RequestCronRunCancelResponse
+	JSONDefault  *RequestCronRunCancelErrorResponse
+}
+
+type ReapCronRunResp struct {
+	HTTPResponse *http.Response
+	Body         []byte
+	StatusCode   int
+	JSON200      *ReapCronRunResponse
+	JSONDefault  *ReapCronRunErrorResponse
+}
+
+type GetCronRunUsageResp struct {
+	HTTPResponse *http.Response
+	Body         []byte
+	StatusCode   int
+	JSON200      *GetCronRunUsageResponse
+	JSONDefault  *GetCronRunUsageErrorResponse
+}
+
+type ListCronRuntimesResp struct {
+	HTTPResponse *http.Response
+	Body         []byte
+	StatusCode   int
+	JSON200      *ListCronRuntimesResponse
+	JSONDefault  *ListCronRuntimesErrorResponse
+}
+
+type BeatCronRuntimeResp struct {
+	HTTPResponse *http.Response
+	Body         []byte
+	StatusCode   int
+	JSON200      *BeatCronRuntimeResponse
+	JSONDefault  *BeatCronRuntimeErrorResponse
+}
+
 type ListCronWorkflowsResp struct {
 	HTTPResponse *http.Response
 	Body         []byte
@@ -1191,6 +1553,18 @@ type CreateCronWorkflowResp struct {
 	StatusCode   int
 	JSON201      *CreateCronWorkflowResponse
 	JSONDefault  *CreateCronWorkflowErrorResponse
+}
+
+type ValidateCronWorkflowResp struct {
+	HTTPResponse *http.Response
+	Body         []byte
+	StatusCode   int
+	JSON200      *ValidateCronWorkflowResponse
+	JSON400      *ValidateCronWorkflowErrorResponse
+	JSON404      *ValidateCronWorkflowErrorResponseJSON
+	JSON413      *ValidateCronWorkflowErrorResponseJSON413
+	JSON422      *ValidateCronWorkflowErrorResponseJSON422
+	JSON500      *ValidateCronWorkflowErrorResponseJSON500
 }
 
 type ArchiveCronWorkflowResp struct {
@@ -1223,6 +1597,14 @@ type RestoreCronWorkflowResp struct {
 	StatusCode   int
 	JSON200      *RestoreCronWorkflowResponse
 	JSONDefault  *RestoreCronWorkflowErrorResponse
+}
+
+type ListCronWorkflowVersionsResp struct {
+	HTTPResponse *http.Response
+	Body         []byte
+	StatusCode   int
+	JSON200      *ListCronWorkflowVersionsResponse
+	JSONDefault  *ListCronWorkflowVersionsErrorResponse
 }
 
 type DigestProjectResp struct {
@@ -1410,6 +1792,13 @@ type GetRelayResetResp struct {
 	JSONDefault  *GetRelayResetErrorResponse
 }
 
+type RelayRootKeyTransitionsResp struct {
+	HTTPResponse *http.Response
+	Body         []byte
+	StatusCode   int
+	JSONDefault  *RelayRootKeyTransitionsErrorResponse
+}
+
 type AcceptRelayDeliveriesResp struct {
 	HTTPResponse *http.Response
 	Body         []byte
@@ -1480,6 +1869,14 @@ type RunIssueSyncOnceResp struct {
 	StatusCode   int
 	JSON200      *RunIssueSyncOnceResponse
 	JSONDefault  *RunIssueSyncOnceErrorResponse
+}
+
+type PublishIssueResp struct {
+	HTTPResponse *http.Response
+	Body         []byte
+	StatusCode   int
+	JSON200      *PublishIssueResponse
+	JSONDefault  *PublishIssueErrorResponse
 }
 
 type GetIssueSyncStatusResp struct {
@@ -1765,6 +2162,14 @@ type EditCommentResp struct {
 	JSONDefault  *EditCommentErrorResponse
 }
 
+type ReadFileEvidenceResp struct {
+	HTTPResponse *http.Response
+	Body         []byte
+	StatusCode   int
+	JSON200      *ReadFileEvidenceResponse
+	JSONDefault  *ReadFileEvidenceErrorResponse
+}
+
 type ReachableIssueGraphResp struct {
 	HTTPResponse *http.Response
 	Body         []byte
@@ -1944,12 +2349,28 @@ type PatchProjectMetadataResp struct {
 	JSONDefault  *PatchProjectMetadataErrorResponse
 }
 
+type GetProjectNotificationActorResp struct {
+	HTTPResponse *http.Response
+	Body         []byte
+	StatusCode   int
+	JSON200      *GetProjectNotificationActorResponse
+	JSONDefault  *GetProjectNotificationActorErrorResponse
+}
+
 type ReadyIssuesResp struct {
 	HTTPResponse *http.Response
 	Body         []byte
 	StatusCode   int
 	JSON200      *ReadyIssuesResponse
 	JSONDefault  *ReadyIssuesErrorResponse
+}
+
+type ClaimNextReadyIssueResp struct {
+	HTTPResponse *http.Response
+	Body         []byte
+	StatusCode   int
+	JSON200      *ClaimNextReadyIssueResponse
+	JSONDefault  *ClaimNextReadyIssueErrorResponse
 }
 
 type ListRecurrencesResp struct {
@@ -2032,6 +2453,19 @@ type ReadyIssuesGlobalResp struct {
 	JSONDefault  *ReadyIssuesGlobalErrorResponse
 }
 
+type SearchAllIssuesResp struct {
+	HTTPResponse *http.Response
+	Body         []byte
+	StatusCode   int
+	JSON200      *SearchAllIssuesResponse
+	JSON400      *SearchAllIssuesErrorResponse
+	JSON401      *SearchAllIssuesErrorResponseJSON
+	JSON403      *SearchAllIssuesErrorResponseJSON403
+	JSON422      *SearchAllIssuesErrorResponseJSON422
+	JSON500      *SearchAllIssuesErrorResponseJSON500
+	JSONDefault  *SearchAllIssuesErrorResponseJSONDefault
+}
+
 type ListTeamsResp struct {
 	HTTPResponse *http.Response
 	Body         []byte
@@ -2102,6 +2536,22 @@ type RevokeTokenResp struct {
 	StatusCode   int
 	JSON200      *RevokeTokenResponse
 	JSONDefault  *RevokeTokenErrorResponse
+}
+
+type ListUIFoldersResp struct {
+	HTTPResponse *http.Response
+	Body         []byte
+	StatusCode   int
+	JSON200      *ListUIFoldersResponse
+	JSONDefault  *ListUIFoldersErrorResponse
+}
+
+type ImportGitHubProjectResp struct {
+	HTTPResponse *http.Response
+	Body         []byte
+	StatusCode   int
+	JSON200      *ImportGitHubProjectResponse
+	JSONDefault  *ImportGitHubProjectErrorResponse
 }
 
 type ResolveUIIssueReferenceResp struct {

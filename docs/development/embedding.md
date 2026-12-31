@@ -1,6 +1,7 @@
 ---
 title: Embedding kata in Go
 description: Mount kata's HTTP service inside a Go application.
+last_edited: 2026-12-16
 ---
 
 # Embedding kata in Go
@@ -37,7 +38,9 @@ later attempts. A nil callback allows every project. For excluded projects,
 explicit semantic and hybrid searches return unavailable, while auto search
 falls back to keyword search.
 Daemons sharing a PostgreSQL schema must return the same decision for each
-project because they share the mirror, vector index, and reconciler lease.
+project and use the same `[search.embeddings].comments` value. They share
+the mirror, vector index, and reconciler lease. The lease holder's setting
+determines whether the shared index contains comment vectors.
 The Postgres database needs the pgvector extension. Without it, lexical search
 remains available and semantic search reports the missing extension. After
 installing pgvector, have the schema owner open the service once with
@@ -298,6 +301,12 @@ The controller returns `kata.ErrAccessDenied` for a rejected operation. Kata
 answers with a generic not-found envelope so the response does not confirm that
 a protected resource exists. Other controller failures return a bounded
 service-unavailable envelope without exposing the underlying error.
+
+Before checking for duplicates during `createIssue`, Kata separately asks
+for `listIssues` access to the target project. If the controller returns
+`kata.ErrAccessDenied` for that read, creation proceeds without a duplicate
+search or candidates, including in report mode. Other controller errors
+stop the create.
 
 Long-lived operations require an `AccessLease` in the successful decision.
 Kata revalidates that lease before each event or heartbeat; a failed
@@ -569,9 +578,9 @@ for configuration and cleanup instructions.
 Kata handles interrupted requests as follows:
 
 - Saves the request and candidate token before running the helper.
-- Reuses them after pending approval, a failed exchange, or restart.
+- Reuses them after pending approval, denial, a failed exchange, or restart.
 - Saves confirmed project, actor, permission, and optional expiry details before binding.
-- Reuses a confirmed result without contacting the helper again.
+- Reuses a confirmed result without contacting the helper again unless the hub refuses that token and `confirm_ended` confirms access ended.
 - Keeps failed releases pending and blocks further authorization for that request.
 
 Provider-backed reconciliation makes no catalog-administration calls. It checks
@@ -677,7 +686,7 @@ Retries never replace or forget the saved request.
 
 ### Request fields
 
-Both operations require `version` (integer `1`), `operation`, and `request_id`.
+All operations require `version` (integer `1`), `operation`, and `request_id`.
 The UUID uses lowercase, hyphenated text and must not be nil. Kata identity
 fields use uppercase ULIDs. String fields must be nonempty when present.
 
@@ -708,6 +717,21 @@ help the provider find that request; they never select a different project or
 enrollment to revoke. Kata sends its saved values, not values from a provider
 response. Release must not include `candidate_token`.
 
+`confirm_ended` uses the same fields as `release` and must be read-only. Return
+`released` only when the saved request's access has already ended. Kata uses
+this check in two recovery paths:
+
+- When unsent moved-task history blocks a provider-managed leave; Kata then
+  sends the ordinary `release` and retains the pending leave until release
+  succeeds.
+- When the hub refuses an approved provider credential with HTTP `401` or `403`
+  during sync or metadata retrieval; once `confirm_ended` returns `released`,
+  Kata durably records that confirmation, sends `release` for the ended
+  request, and authorizes a fresh request UUID and candidate token in place
+  while keeping the local replica and its unsent work.
+
+The check must never grant or revoke access.
+
 Providers use `DecodeRequest(io.Reader)` and
 `WriteResponse(io.Writer, Request, Response)`. Clients use
 `Exchange(context.Context, []string, Request)`.
@@ -725,12 +749,13 @@ Every response echoes `version`, `operation`, and `request_id`, and includes a
 | `ready` | Save the enrollment and start federation. |
 | `approval_required` | Wait for approval on the hub; retry the same request. |
 | `sign_in_required` | Report that account sign-in is needed. Do not fall back to another credential. |
-| `denied` | Stop automatic authorization retries for this request. |
+| `denied` | Keep the saved request and retry authorization with bounded backoff. |
 | `conflict` | Keep state and ask for an explicit correction. |
 | `unavailable` | Keep state and retry later. |
-| `released` | Release only: cleanup is complete; the request no longer grants access. |
+| `released` | Release: cleanup is complete. Confirm ended: access has already ended. |
 
 A release returns only `released`, `conflict`, `denied`, or `unavailable`.
+Confirm ended accepts the same statuses.
 It cannot grant a connection. Only `ready` includes the following fields.
 All except `expires_at` are required:
 
@@ -825,6 +850,24 @@ preparation from runtime serving. The standalone
 [PostgreSQL operator ceremony](../operations/postgres.md) describes the same
 role, migration, TLS, and rollback requirements.
 
+Multi-replica deployments sharing a bounded PostgreSQL instance can cap
+per-service pools through `PostgresConfig`:
+
+- `MaxOpenConns`: primary pool ceiling (zero uses `25`; serving services
+  reserve primary connections for the serving lease and federation runner
+  lease, so non-zero values must be at least `3`, or at least `4` when
+  `Config.Embeddings` is enabled for the semantic-search reconciler lease).
+- `MaxIdleConns`: primary idle connection ceiling (zero uses
+  `min(5, effective MaxOpenConns)`; values above the effective `MaxOpenConns`
+  are rejected).
+- `FederationLockMaxOpenConns`: federation advisory-lock coordinator pool and
+  slot ceiling (zero uses `25`).
+- `IdempotencyMaxOpenConns`: idempotency coordinator pool ceiling (zero uses
+  `4`).
+
+The event-clock and poll-wake coordinator pools stay fixed at two connections
+each.
+
 ## Service-scoped credentials
 
 GitHub sync credentials are supplied through `Config.GitHubSync`. Federation
@@ -850,6 +893,13 @@ Twenty polling uses `Config.TwentySync` with `APIOrigin`, `WebOrigin`, and
 without reading secrets. `Run` starts the Twenty worker, and manual routes and
 polling share its client, live progress, and committed-event publication.
 See [Twenty sync](../operations/twenty-sync.md).
+
+GitLab polling uses `Config.GitLabSync` with `TokenEnv` and `TokenHost`, which
+default to `KATA_GITLAB_TOKEN` and `gitlab.com` like `[gitlab_sync]`. Without
+the environment token, credentials come from `glab` for the exact binding host.
+`Run` starts the GitLab worker, and manual routes and polling share its client,
+live progress, and committed-event publication. See
+[GitLab sync](../operations/gitlab-sync.md).
 
 TickTick polling uses `Config.TickTickSync` with `TokenEnv`, which defaults to
 `KATA_TICKTICK_TOKEN` like `[ticktick_sync]`. The API origin is fixed. `Run`

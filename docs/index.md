@@ -1,5 +1,5 @@
 ---
-title: kata カタ documentation
+title: kata documentation
 description: Documentation for kata, the local-first issue tracker for humans and coding agents.
 ---
 
@@ -34,15 +34,35 @@ powershell -ExecutionPolicy ByPass -c "irm https://katatracker.com/install.ps1 |
 ```
 </section>
 
-## New in 0.23.0
+Or install from [PyPI](https://pypi.org/project/kenn-kata/) with
+`uv tool install kenn-kata` or `pip install kenn-kata`.
 
-You can turn on search by meaning with one command or from **Settings** in the
-web UI. In the terminal UI, you can move issues, change repeating schedules, and
-edit workflows, and you can set up attachments with `kata docbank setup`.
-Assistants that use MCP can set up without a shell and wake when their inbox
-changes. Large stores and federated projects also search, create, and sync
-faster. Read the [0.23.0 release notes](changelog.md#0230) for the schema 50
-upgrade, the PostgreSQL migration, and contributor credits, and see
+## New in 0.28.0
+
+Shared identity-mode servers now support [read-only tokens](reference/http-api.md#read-only-tokens)
+(schema 64), letting viewers browse issues from the CLI, TUI, and Web UI
+without write access. Agent handoffs and long reads get faster with
+`kata brief` / `kata_brief`, comment indexing and line wrapping for `--agent`
+output, and smarter, configurable duplicate checks on `kata create`.
+[Semantic search](guide/semantic-search.md) can be turned off from Settings
+without losing saved provider settings, switches local SQLite setups to a
+shared embeddings server with `kata daemon local-embeddings`, sends model
+prefixes automatically on named shared servers, runs local searches faster in
+ranked batches, and supports full-width PostgreSQL embeddings up to 16,000
+dimensions. [MCP](reference/mcp.md) adds `kata agent setup --mcp` for Claude
+Code and Codex, local stdio repository defaulting, `project#ref` results, and
+`kata_notify` guards. The CLI adds `kata projects meta`, `work.pr_state`,
+`kata ready --sort priority`, `kata edit --expected-content-revision`, and
+`--dry-run` alongside `--dry`. `kata tui` adds cron latest-run status
+filtering, latest issue comments, and AgentsView transcript links (with
+`[agentsview].former_urls`), while the [Web UI](guide/web-ui.md) pages
+**Logbook** 100 tasks at a time, reuses open rows on warm Delegated and Today
+visits, shows duplicate matches and hidden linked-task titles, folds **Today**
+into **Scheduled**, and adds retry buttons. Storage and
+[federation](operations/federation.md) add schema 63 and 65 indexes, SQLite
+read-pool separation, and cleaner relay recovery after restores and migrations.
+Read the [0.28.0 release notes](changelog.md#0280) for the schema 65 upgrade,
+named-server prefix rebuild, and contributor credits, and see
 [Updating Kata](get-started/install.md#updating-kata) for installation and
 federation upgrade guidance.
 
@@ -51,7 +71,7 @@ federation upgrade guidance.
 ```sh
 cd your-repo
 kata init                              # bind this workspace to a kata project
-kata create "fix login race"           # prints a short id, e.g. abc4
+kata create "fix login race"           # prints its ref, e.g. your-repo#abc4
 kata list                              # see open work
 
 # close only when the work is verified
@@ -62,7 +82,7 @@ kata tui                               # browse and triage interactively
 kata ui                                # open the browser application
 ```
 
-`kata create` prints each issue's short ID, which you use in later commands. If
+`kata create` prints each issue's ref. Use it, or just its short ID, in later commands. If
 you work with coding agents, run `kata init --with-agents` to write kata's
 operating contract into `AGENTS.md`/`CLAUDE.md`, and run `kata quickstart` to
 print the full agent contract. Follow the
@@ -73,13 +93,17 @@ print the full agent contract. Follow the
 ![kata TUI showing a simulated issue hierarchy](/docs/assets/screenshots/tui/hero.svg)
 
 Run `kata tui` to triage issues in the terminal, or run `kata ui` to open the
-same ledger in a full browser workspace:
+same ledger in a browser workspace with a list view, [status board](guide/web-ui.md#work-on-a-board),
+and [Needs attention](guide/web-ui.md#needs-attention) queue:
 
 ![kata Web UI showing a synthetic project and issue hierarchy](/docs/assets/screenshots/web-ui/workspace.png)
 
-The docs screenshot workflow generates both images from disposable synthetic
-data. See the [Web UI guide](guide/web-ui.md) for projects, collections, issue
-editing, relationships, recurrences, and configured-daemon switching.
+![kata Web UI status board showing Open, In progress, Needs attention, and Closed columns](/docs/assets/screenshots/web-ui/board.png)
+
+The docs screenshot workflow generates these images from disposable synthetic
+data. See the [Web UI guide](guide/web-ui.md) for the list view,
+[status board](guide/web-ui.md#work-on-a-board), issue editing, relationships,
+recurrences, access management, and configured-daemon switching.
 
 ## How it works
 
@@ -120,34 +144,105 @@ shared online systems for roadmaps, dashboards, and cross-team reporting,
 whereas kata is a local ledger for the work itself. You can use them side by
 side. See [Comparisons](guide/comparisons.md) for the trade-offs.
 
-## Next steps
+## Browse the docs
+
+### Use Kata
 
 <div class="grid cards" markdown>
 
--   [__Concepts__](guide/concepts.md). The data model and how the pieces fit.
--   [__Web UI__](guide/web-ui.md). Manage projects and issues in the browser.
--   [__CLI reference__](reference/cli.md). Every command and flag.
--   [__Model Context Protocol__](reference/mcp.md). Connect an MCP client over
-    stdio or Streamable HTTP to the workspace project, a fixed allowlist, or
-    the whole daemon.
--   [__Native MCP inbox events__](operations/mcp-events.md). Deliver signed inbox wakes to a durable receiver.
--   [__Share projects between hubs__](guide/project-relays.md). Connect a selected
-    project to your hub and devices.
--   [__Semantic search__](guide/semantic-search.md). Improve issue discovery
-    with opt-in embeddings.
--   [__Local daemon profiles__](operations/local-daemon-profiles.md). Keep personal
-    and work spokes separate and recover their existing data.
--   [__GitHub sync__](operations/github-sync.md). Bring GitHub issues into kata.
--   [__Notion sync__](operations/notion-sync.md). Mirror a Notion task data source with optional two-way status.
--   [__Twenty sync__](operations/twenty-sync.md). Mirror Twenty workspace tasks with optional two-way status.
--   [__TickTick sync__](operations/ticktick-sync.md). Import a task project and send completion back.
--   [__Forgejo connector__](operations/forgejo-connector.md). Bind a Forgejo issue to Kata.
--   [__Cron__](reference/cron.md). Share job definitions and create recurring child issues.
--   [__Cron failure alerts__](guide/cron-failure-alerts.md). Notify an inbox when a run fails.
--   [__Plane sync__](operations/plane-sync.md). Mirror a Plane project into native issues.
--   [__Linear sync__](operations/linear-sync.md). Import a selected team and synchronize completion and reopen.
--   [__Todoist sync__](operations/todoist-sync.md). Mirror a Todoist project and sync task completion.
--   [__Agent workflows__](workflows/agents.md). The operating contract for agents.
--   [__Comparisons__](guide/comparisons.md). kata vs. SaaS issue trackers.
+-   [__Concepts__](guide/concepts.md). Projects, workspaces, issue identity,
+    events, and close discipline.
+-   [__Web UI & board__](guide/web-ui.md). List views, the
+    [status board](guide/web-ui.md#work-on-a-board),
+    [Needs attention](guide/web-ui.md#needs-attention), inline editing, and
+    relationship graphs.
+-   [__Workspaces and projects__](guide/workspaces-projects.md). Bind repos,
+    worktrees, and non-git directories with `.kata.toml`.
+-   [__Issue attachments__](guide/attachments.md). Attach screenshots and files
+    through Docbank and cite them on close.
+-   [__Semantic search__](guide/semantic-search.md). Add opt-in hybrid vector
+    search with local or hosted embeddings.
+-   [__Comparisons__](guide/comparisons.md). How Kata fits beside SaaS issue
+    trackers, or [migrate from Beads](guide/migrating-from-beads.md).
 
 </div>
+
+### Agents & automation
+
+<div class="grid cards" markdown>
+
+-   [__Agent workflows__](workflows/agents.md). The operating contract, hooks,
+    claims, handoffs, and close evidence.
+-   [__Model Context Protocol__](reference/mcp.md). Connect MCP clients over
+    stdio or Streamable HTTP with on-demand tool loading.
+-   [__Cron__](reference/cron.md). Recurring child issues, shared job
+    definitions, run controls, and live AgentsView costs.
+-   [__Author cron jobs__](guide/cron-authoring.md). Version-matched rules for
+    choosing job kinds, schedules, and delivery checks with an agent.
+-   [__Cron for teams__](operations/cron-teams.md). Operate shared cron across
+    hubs, replicas, and adapter runtimes, plus
+    [failure alerts](guide/cron-failure-alerts.md).
+-   [__Gated workflows__](workflows/gated-workflows.md). Ordered issue stages,
+    human approvals, and [agent orchestration](operations/agent-orchestration.md).
+-   [__MCP Events webhooks__](operations/mcp-events.md). Signed inbox wakes to
+    a durable HTTP receiver.
+
+</div>
+
+### Sync & operations
+
+<div class="grid cards" markdown>
+
+-   [__Sharing models__](workflows/sharing.md). Choose between local shared
+    projects, remote daemons, federation, and hosted mode.
+-   [__Share projects between hubs__](guide/project-relays.md). Connect
+    selected projects to your personal hub and devices.
+-   [__Federation__](operations/federation.md). Replicate projects across hubs
+    and spokes with [request signing](operations/federation-signing.md).
+-   [__Daemons & hosting__](operations/remote-daemon.md). Remote daemons,
+    [local profiles](operations/local-daemon-profiles.md),
+    [systemd socket activation](operations/socket-activation.md),
+    [hosted mode](operations/hosted-mode.md),
+    [containers](operations/containers.md), and
+    [diagnosing setup](operations/doctor.md).
+-   [__Storage & recovery__](operations/backup-restore.md). JSONL backups and
+    restores, plus [PostgreSQL operations](operations/postgres.md).
+-   __External tracker sync__. Mirror issues with
+    [GitHub](operations/github-sync.md),
+    [GitLab](operations/gitlab-sync.md),
+    [Linear](operations/linear-sync.md),
+    [Notion](operations/notion-sync.md),
+    [Plane](operations/plane-sync.md),
+    [Twenty](operations/twenty-sync.md),
+    [Todoist](operations/todoist-sync.md),
+    [TickTick](operations/ticktick-sync.md), or
+    [Forgejo](operations/forgejo-connector.md).
+
+</div>
+
+### Reference & embedding
+
+<div class="grid cards" markdown>
+
+-   [__CLI reference__](reference/cli.md). Every command, flag, and
+    [`--agent` output format](reference/agent-output.md).
+-   [__Configuration__](reference/configuration.md). `config.toml`, environment
+    variables, and [daemon discovery](reference/daemon-discovery.md).
+-   [__HTTP API schema__](reference/http-api.md). Versioned OpenAPI contract,
+    preconditions, and auth boundaries.
+-   [__Go client & embedding__](reference/go-client.md). Typed Go client and
+    [embedding Kata in-process](development/embedding.md).
+
+</div>
+
+## For agents and LLMs
+
+Every page on this site has a clean Markdown twin for machine readers and
+prompt context:
+
+- Read the full site index at [`/llms.txt`](https://katatracker.com/llms.txt).
+- Fetch any docs page as raw Markdown by replacing its trailing `/` with `.md`
+  (for example, [`/docs/guide/web-ui.md`](https://katatracker.com/docs/guide/web-ui.md)
+  or [`/docs/reference/cli.md`](https://katatracker.com/docs/reference/cli.md)).
+- Use **Copy Markdown** or **View Markdown** at the top of any page to copy or
+  open its Markdown source directly.

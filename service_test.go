@@ -306,7 +306,9 @@ func TestServiceRejectsInvalidEmbeddingConfig(t *testing.T) {
 		want       string
 	}{
 		{"partial", kata.EmbeddingsConfig{BaseURL: "http://127.0.0.1:1234"}, "kata: embeddings:"},
+		{"off with partial provider", kata.EmbeddingsConfig{Off: true, BaseURL: "http://127.0.0.1:1234"}, "kata: embeddings:"},
 		{"sqlite", kata.EmbeddingsConfig{BaseURL: "http://127.0.0.1:1234", Model: "test", Dims: 2}, "embeddings require Postgres"},
+		{"local default width", kata.EmbeddingsConfig{Local: true, Dims: 384}, "embeddings require Postgres"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			path := filepath.Join(t.TempDir(), "service.db")
@@ -339,4 +341,38 @@ func TestServiceSemanticSearchWithoutEmbeddings(t *testing.T) {
 	status, _, body := searchTitles(t.Context(), server, project.Project.ID, "search", "semantic")
 	require.Equal(t, http.StatusBadRequest, status)
 	require.Contains(t, body, "embeddings are not configured")
+}
+
+type accessFunc func(context.Context, kata.AccessRequest) (kata.AccessDecision, error)
+
+func (f accessFunc) Authorize(ctx context.Context, request kata.AccessRequest) (kata.AccessDecision, error) {
+	return f(ctx, request)
+}
+
+func TestServiceCloseAnswersInFlightRequestWithShuttingDown(t *testing.T) {
+	entered := make(chan struct{})
+	service, err := kata.New(t.Context(), kata.Config{
+		DSN: filepath.Join(t.TempDir(), "service.db"),
+		Access: accessFunc(func(ctx context.Context, _ kata.AccessRequest) (kata.AccessDecision, error) {
+			close(entered)
+			<-ctx.Done()
+			return kata.AccessDecision{}, ctx.Err()
+		}),
+	})
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, service.Close()) })
+
+	request := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/api/v1/projects", nil)
+	request = request.WithContext(kata.WithPrincipal(request.Context(), kata.Principal{Subject: "user-123", Actor: "Example User"}))
+	response, done := httptest.NewRecorder(), make(chan struct{})
+	go func() {
+		defer close(done)
+		service.Handler().ServeHTTP(response, request)
+	}()
+
+	<-entered
+	require.NoError(t, service.Close())
+	<-done
+	assert.Equal(t, http.StatusServiceUnavailable, response.Code)
+	assert.Contains(t, response.Body.String(), `"code":"shutting_down"`)
 }

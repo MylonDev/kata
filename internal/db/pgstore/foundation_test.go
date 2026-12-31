@@ -22,7 +22,7 @@ import (
 	"go.kenn.io/kata/internal/cron"
 	"go.kenn.io/kata/internal/db"
 	"go.kenn.io/kata/internal/db/pgstore"
-	"go.kenn.io/kata/internal/testenv"
+	"go.kenn.io/kata/internal/testenv/pgenv"
 )
 
 func TestConfigValidatePostgresIdentifiers(t *testing.T) {
@@ -116,8 +116,9 @@ func TestExternalRootMigrationUpgradesVersion25(t *testing.T) {
 	if testing.Short() {
 		t.Skip("requires postgres testcontainer")
 	}
+	pgstore.ParallelTestSlot(t)
 	ctx := t.Context()
-	dsn, cleanup := testenv.NewPostgresContainer(t, ctx)
+	dsn, cleanup := pgenv.NewPostgresContainer(t, ctx)
 	t.Cleanup(cleanup)
 
 	admin, err := sql.Open("pgx", dsn)
@@ -161,8 +162,9 @@ func TestCommentTeammateMigrationUpgradesVersion26(t *testing.T) {
 	if testing.Short() {
 		t.Skip("requires postgres testcontainer")
 	}
+	pgstore.ParallelTestSlot(t)
 	ctx := t.Context()
-	dsn, cleanup := testenv.NewPostgresContainer(t, ctx)
+	dsn, cleanup := pgenv.NewPostgresContainer(t, ctx)
 	t.Cleanup(cleanup)
 
 	admin, err := sql.Open("pgx", dsn)
@@ -220,8 +222,9 @@ func TestIssueScopedTokensMigrationUpgradesVersion27(t *testing.T) {
 	if testing.Short() {
 		t.Skip("requires postgres testcontainer")
 	}
+	pgstore.ParallelTestSlot(t)
 	ctx := t.Context()
-	dsn, cleanup := testenv.NewPostgresContainer(t, ctx)
+	dsn, cleanup := pgenv.NewPostgresContainer(t, ctx)
 	t.Cleanup(cleanup)
 
 	admin, err := sql.Open("pgx", dsn)
@@ -240,9 +243,9 @@ ALTER TABLE issue_token_upgrade.api_tokens DROP CONSTRAINT api_tokens_scope_shap
 ALTER TABLE issue_token_upgrade.api_tokens DROP COLUMN expires_at;
 ALTER TABLE issue_token_upgrade.api_tokens DROP COLUMN scope_root_issue_uid;
 ALTER TABLE issue_token_upgrade.api_tokens DROP COLUMN scope_project_uid;
-ALTER TABLE issue_token_upgrade.api_tokens DROP COLUMN scope_kind;
-UPDATE issue_token_upgrade.meta SET value='27' WHERE key='schema_version'`)
+ALTER TABLE issue_token_upgrade.api_tokens DROP COLUMN scope_kind`)
 	require.NoError(t, err)
+	stampSchemaVersion(ctx, t, admin, "issue_token_upgrade", "27")
 
 	migrated, err := pgstore.OpenWithConfig(ctx, dsn, pgstore.Config{
 		Schema: schema, SchemaMode: pgstore.SchemaModeBootstrap,
@@ -272,8 +275,9 @@ func TestExpiringAssignmentsMigrationUpgradesVersion28(t *testing.T) {
 	if testing.Short() {
 		t.Skip("requires postgres testcontainer")
 	}
+	pgstore.ParallelTestSlot(t)
 	ctx := t.Context()
-	dsn, cleanup := testenv.NewPostgresContainer(t, ctx)
+	dsn, cleanup := pgenv.NewPostgresContainer(t, ctx)
 	t.Cleanup(cleanup)
 
 	admin, err := sql.Open("pgx", dsn)
@@ -291,9 +295,9 @@ func TestExpiringAssignmentsMigrationUpgradesVersion28(t *testing.T) {
 DROP INDEX assignment_expiry_upgrade.idx_issues_assignment_expires_on;
 ALTER TABLE assignment_expiry_upgrade.issues
   DROP CONSTRAINT issues_assignment_expiry_requires_owner,
-  DROP COLUMN assignment_expires_on;
-UPDATE assignment_expiry_upgrade.meta SET value='28' WHERE key='schema_version'`)
+  DROP COLUMN assignment_expires_on`)
 	require.NoError(t, err)
+	stampSchemaVersion(ctx, t, admin, "assignment_expiry_upgrade", "28")
 
 	migrated, err := pgstore.OpenWithConfig(ctx, dsn, pgstore.Config{
 		Schema: schema, SchemaMode: pgstore.SchemaModeBootstrap,
@@ -338,8 +342,9 @@ func TestExternalRootMigrationRollsBackSchemaAndVersionTogether(t *testing.T) {
 	if testing.Short() {
 		t.Skip("requires postgres testcontainer")
 	}
+	pgstore.ParallelTestSlot(t)
 	ctx := t.Context()
-	dsn, cleanup := testenv.NewPostgresContainer(t, ctx)
+	dsn, cleanup := pgenv.NewPostgresContainer(t, ctx)
 	t.Cleanup(cleanup)
 
 	admin, err := sql.Open("pgx", dsn)
@@ -391,9 +396,9 @@ ALTER TABLE %s.api_tokens DROP COLUMN scope_kind;
 DROP TABLE %s.external_field_states;
 DROP TABLE %s.external_field_mappings;
 DROP TABLE %s.external_root_bindings;
-ALTER TABLE %s.comments DROP COLUMN teammate;
-UPDATE %s.meta SET value='25' WHERE key='schema_version'`, schema, schema, schema, schema, schema, schema, schema, schema, schema, schema)) // #nosec G201 -- schema is a fixed test identifier.
+ALTER TABLE %s.comments DROP COLUMN teammate`, schema, schema, schema, schema, schema, schema, schema, schema, schema)) // #nosec G201 -- schema is a fixed test identifier.
 	require.NoError(t, err)
+	stampSchemaVersion(ctx, t, admin, schema, "25")
 }
 
 func setCommentTeammateMigrationSource(
@@ -408,9 +413,9 @@ func setCommentTeammateMigrationSource(
 ALTER TABLE %s.api_tokens DROP CONSTRAINT api_tokens_scope_shape,
   DROP COLUMN expires_at, DROP COLUMN scope_root_issue_uid,
   DROP COLUMN scope_project_uid, DROP COLUMN scope_kind;
-ALTER TABLE %s.comments DROP COLUMN teammate;
-UPDATE %s.meta SET value='26' WHERE key='schema_version'`, schema, schema, schema)) // #nosec G201 -- schema is a fixed test identifier.
+ALTER TABLE %s.comments DROP COLUMN teammate`, schema, schema)) // #nosec G201 -- schema is a fixed test identifier.
 	require.NoError(t, err)
+	stampSchemaVersion(ctx, t, admin, schema, "26")
 }
 
 func dropExpiringAssignmentsSchema(
@@ -463,8 +468,9 @@ func TestOpenWithConfigIsolatesAndValidatesSchema(t *testing.T) {
 	if testing.Short() {
 		t.Skip("requires postgres testcontainer")
 	}
+	pgstore.ParallelTestSlot(t)
 	ctx := t.Context()
-	dsn, cleanup := testenv.NewPostgresContainer(t, ctx)
+	dsn, cleanup := pgenv.NewPostgresContainer(t, ctx)
 	t.Cleanup(cleanup)
 
 	admin, err := sql.Open("pgx", dsn)
@@ -565,9 +571,7 @@ func TestOpenWithConfigIsolatesAndValidatesSchema(t *testing.T) {
 	})
 	require.NoError(t, err)
 	require.NoError(t, stale.Close())
-	_, err = admin.ExecContext(ctx,
-		`UPDATE stale_store.meta SET value='999' WHERE key='schema_version'`)
-	require.NoError(t, err)
+	stampSchemaVersion(ctx, t, admin, "stale_store", "999")
 	_, err = pgstore.OpenWithConfig(ctx, dsn, pgstore.Config{
 		Schema:      "stale_store",
 		SchemaMode:  pgstore.SchemaModeValidate,
@@ -575,14 +579,29 @@ func TestOpenWithConfigIsolatesAndValidatesSchema(t *testing.T) {
 	}, db.ReadOnly())
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "schema_version 999 does not match")
+
+	// An older schema version that is missing columns added in newer migrations
+	// must report the schema_version mismatch rather than a missing column.
+	_, err = admin.ExecContext(ctx, `ALTER TABLE stale_store.comments DROP COLUMN tsv`)
+	require.NoError(t, err)
+	stampSchemaVersion(ctx, t, admin, "stale_store", "39")
+	_, err = pgstore.OpenWithConfig(ctx, dsn, pgstore.Config{
+		Schema:      "stale_store",
+		SchemaMode:  pgstore.SchemaModeValidate,
+		SchemaOwner: schemaOwner,
+	}, db.ReadOnly())
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "schema_version 39 does not match")
+	assert.NotContains(t, err.Error(), "missing canonical column")
 }
 
 func TestValidationRejectsUnexpectedSchemaAndObjectOwnership(t *testing.T) {
 	if testing.Short() {
 		t.Skip("requires postgres testcontainer")
 	}
+	pgstore.ParallelTestSlot(t)
 	ctx := t.Context()
-	dsn, cleanup := testenv.NewPostgresContainer(t, ctx)
+	dsn, cleanup := pgenv.NewPostgresContainer(t, ctx)
 	t.Cleanup(cleanup)
 	admin, err := sql.Open("pgx", dsn)
 	require.NoError(t, err)
@@ -617,7 +636,7 @@ func TestValidationRejectsUnexpectedSchemaAndObjectOwnership(t *testing.T) {
 		`, attackerRole, runtimeRole, attackerRole, runtimeRole)) // #nosec G201 -- role names are fixed prefixes plus process ID.
 	})
 
-	assertRejected := func(t *testing.T, want string) {
+	assertRejected := func(t *testing.T, want string) string {
 		t.Helper()
 		untrusted, openErr := pgstore.OpenWithConfig(ctx,
 			postgresDSNWithUser(t, dsn, runtimeRole, "runtime-password"),
@@ -631,6 +650,7 @@ func TestValidationRejectsUnexpectedSchemaAndObjectOwnership(t *testing.T) {
 		}
 		require.Error(t, openErr)
 		assert.Contains(t, openErr.Error(), want)
+		return openErr.Error()
 	}
 
 	t.Run("namespace owner", func(t *testing.T) {
@@ -644,7 +664,9 @@ func TestValidationRejectsUnexpectedSchemaAndObjectOwnership(t *testing.T) {
 	t.Run("metadata owner", func(t *testing.T) {
 		_, err := admin.ExecContext(ctx, `ALTER TABLE ownership_store.meta OWNER TO `+attackerRole) // #nosec G202 -- role is a fixed prefix plus process ID.
 		require.NoError(t, err)
-		assertRejected(t, `relation "meta"`)
+		// Changing a table's owner also changes its index owner; either can be reported first.
+		message := assertRejected(t, `owner "`+attackerRole+`" does not match trusted owner "`+trustedOwner+`"`)
+		assert.Regexp(t, `relation "meta(_pkey)?" owner`, message)
 		_, err = admin.ExecContext(ctx, `ALTER TABLE ownership_store.meta OWNER TO `+trustedOwner) // #nosec G202 -- owner came from PostgreSQL current_user.
 		require.NoError(t, err)
 	})
@@ -678,8 +700,9 @@ func TestRestrictedRuntimeRoleCanAdoptExistingProject(t *testing.T) {
 	if testing.Short() {
 		t.Skip("requires postgres testcontainer")
 	}
+	pgstore.ParallelTestSlot(t)
 	ctx := t.Context()
-	dsn, cleanup := testenv.NewPostgresContainer(t, ctx)
+	dsn, cleanup := pgenv.NewPostgresContainer(t, ctx)
 	t.Cleanup(cleanup)
 	admin, err := sql.Open("pgx", dsn)
 	require.NoError(t, err)
@@ -797,8 +820,9 @@ func TestBootstrapMultipleSchemasSharesUnaccent(t *testing.T) {
 	if testing.Short() {
 		t.Skip("requires postgres testcontainer")
 	}
+	pgstore.ParallelTestSlot(t)
 	ctx := t.Context()
-	dsn, cleanup := testenv.NewPostgresContainer(t, ctx)
+	dsn, cleanup := pgenv.NewPostgresContainer(t, ctx)
 	t.Cleanup(cleanup)
 
 	for _, schema := range []string{"first_store", "second_store"} {
@@ -820,8 +844,9 @@ func TestBootstrapRejectsPreexistingSchemaObjectsBeforeExecutingThem(t *testing.
 	if testing.Short() {
 		t.Skip("requires postgres testcontainer")
 	}
+	pgstore.ParallelTestSlot(t)
 	ctx := t.Context()
-	dsn, cleanup := testenv.NewPostgresContainer(t, ctx)
+	dsn, cleanup := pgenv.NewPostgresContainer(t, ctx)
 	t.Cleanup(cleanup)
 	admin, err := sql.Open("pgx", dsn)
 	require.NoError(t, err)
@@ -861,8 +886,9 @@ func TestBootstrapRejectsUnshippedOlderPostgresVersion(t *testing.T) {
 	if testing.Short() {
 		t.Skip("requires postgres testcontainer")
 	}
+	pgstore.ParallelTestSlot(t)
 	ctx := t.Context()
-	dsn, cleanup := testenv.NewPostgresContainer(t, ctx)
+	dsn, cleanup := pgenv.NewPostgresContainer(t, ctx)
 	t.Cleanup(cleanup)
 	admin, err := sql.Open("pgx", dsn)
 	require.NoError(t, err)
@@ -885,8 +911,9 @@ func TestReadOnlyOpenRequiresSystemProject(t *testing.T) {
 	if testing.Short() {
 		t.Skip("requires postgres testcontainer")
 	}
+	pgstore.ParallelTestSlot(t)
 	ctx := t.Context()
-	dsn, cleanup := testenv.NewPostgresContainer(t, ctx)
+	dsn, cleanup := pgenv.NewPostgresContainer(t, ctx)
 	t.Cleanup(cleanup)
 	store, err := pgstore.OpenWithConfig(ctx, dsn, pgstore.Config{
 		Schema: "missing_system_store", SchemaMode: pgstore.SchemaModeBootstrap,
@@ -910,6 +937,7 @@ func TestSystemProjectCannotBeRenamed(t *testing.T) {
 	if testing.Short() {
 		t.Skip("requires postgres testcontainer")
 	}
+	pgstore.ParallelTestSlot(t)
 	ctx := t.Context()
 	dsn, cleanup := pgstoretest.NewDatabase(t, ctx)
 	t.Cleanup(cleanup)
@@ -940,8 +968,9 @@ func TestConcurrentBootstrapSerializesOneSchemaInstallation(t *testing.T) {
 	if testing.Short() {
 		t.Skip("requires postgres testcontainer")
 	}
+	pgstore.ParallelTestSlot(t)
 	ctx := t.Context()
-	dsn, cleanup := testenv.NewPostgresContainer(t, ctx)
+	dsn, cleanup := pgenv.NewPostgresContainer(t, ctx)
 	t.Cleanup(cleanup)
 
 	const workers = 6
@@ -990,8 +1019,9 @@ func TestValidatePreparedCanonicalSchema(t *testing.T) {
 	if testing.Short() {
 		t.Skip("requires postgres testcontainer")
 	}
+	pgstore.ParallelTestSlot(t)
 	ctx := t.Context()
-	dsn, cleanup := testenv.NewPostgresContainer(t, ctx)
+	dsn, cleanup := pgenv.NewPostgresContainer(t, ctx)
 	t.Cleanup(cleanup)
 
 	for _, schema := range []string{"external_store", "a"} {
@@ -1022,8 +1052,9 @@ func TestValidationRejectsIncompleteCanonicalSchema(t *testing.T) {
 	if testing.Short() {
 		t.Skip("requires postgres testcontainer")
 	}
+	pgstore.ParallelTestSlot(t)
 	ctx := t.Context()
-	dsn, cleanup := testenv.NewPostgresContainer(t, ctx)
+	dsn, cleanup := pgenv.NewPostgresContainer(t, ctx)
 	t.Cleanup(cleanup)
 	admin, err := sql.Open("pgx", dsn)
 	require.NoError(t, err)
@@ -1076,8 +1107,9 @@ func TestBootstrapRejectsIncompleteCurrentSchema(t *testing.T) {
 	if testing.Short() {
 		t.Skip("requires postgres testcontainer")
 	}
+	pgstore.ParallelTestSlot(t)
 	ctx := t.Context()
-	dsn, cleanup := testenv.NewPostgresContainer(t, ctx)
+	dsn, cleanup := pgenv.NewPostgresContainer(t, ctx)
 	t.Cleanup(cleanup)
 	store, err := pgstore.OpenWithConfig(ctx, dsn, pgstore.Config{
 		Schema: "bootstrap_manifest", SchemaMode: pgstore.SchemaModeBootstrap,

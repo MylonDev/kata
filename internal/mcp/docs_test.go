@@ -6,6 +6,9 @@ import (
 	"testing/fstest"
 
 	"github.com/stretchr/testify/require"
+	"github.com/yuin/goldmark"
+	"github.com/yuin/goldmark/ast"
+	"github.com/yuin/goldmark/text"
 )
 
 func TestSearchAndReadBundledDocs(t *testing.T) {
@@ -14,7 +17,7 @@ func TestSearchAndReadBundledDocs(t *testing.T) {
 		Actor: "example-agent", Version: "test-version",
 	})
 
-	found := callAdministrationTool(t, session, "kata.search_docs", map[string]any{"query": "progressive tool catalog", "limit": 3})
+	found := callAdministrationTool(t, session, "kata_search_docs", map[string]any{"query": "progressive tool catalog", "limit": 3})
 	matches := found["matches"].([]any)
 	require.NotEmpty(t, matches)
 	first := matches[0].(map[string]any)
@@ -23,19 +26,19 @@ func TestSearchAndReadBundledDocs(t *testing.T) {
 	require.Equal(t, "https://katatracker.com/docs/reference/mcp/#progressive-tool-catalog", first["url"])
 	require.NotContains(t, first["excerpt"], "\n")
 
-	read := callAdministrationTool(t, session, "kata.read_doc", map[string]any{"id": first["id"]})
+	read := callAdministrationTool(t, session, "kata_read_doc", map[string]any{"id": first["id"]})
 	content := read["content"].(string)
 	require.True(t, strings.HasPrefix(content, "## Progressive tool catalog"), content)
-	require.Contains(t, content, "kata.load_docs")
+	require.Contains(t, content, "kata_load_docs")
 	require.NotContains(t, content, "## Scheduling and someday", "a section ends at the next heading")
 
-	page := callAdministrationTool(t, session, "kata.read_doc", map[string]any{"id": "reference/mcp.md"})
+	page := callAdministrationTool(t, session, "kata_read_doc", map[string]any{"id": "reference/mcp.md"})
 	require.Equal(t, "Model Context Protocol server", page["heading"])
 	require.Equal(t, "https://katatracker.com/docs/reference/mcp/", page["url"])
 
-	callToolError(t, session, "kata.read_doc", map[string]any{"id": "design/architecture.md"})
-	callToolError(t, session, "kata.search_docs", map[string]any{"query": "?!"})
-	none := callAdministrationTool(t, session, "kata.search_docs", map[string]any{"query": "zzzz-no-such-word"})
+	callToolError(t, session, "kata_read_doc", map[string]any{"id": "design/architecture.md"})
+	callToolError(t, session, "kata_search_docs", map[string]any{"query": "?!"})
+	none := callAdministrationTool(t, session, "kata_search_docs", map[string]any{"query": "zzzz-no-such-word"})
 	require.Empty(t, none["matches"])
 }
 
@@ -92,4 +95,46 @@ func TestDocSectionsRespectClosingFences(t *testing.T) {
 			require.NotContains(t, sections[1].content, "## After")
 		})
 	}
+}
+
+// The embedded guides link into the published site; each link must name an
+// embedded page, and a fragment must name one of that page's sections.
+func TestSkillGuideLinksResolve(t *testing.T) {
+	sections, err := docSections()
+	require.NoError(t, err)
+	urls := map[string]bool{}
+	for _, section := range sections {
+		urls[section.url] = true
+		page, _, _ := strings.Cut(section.url, "#")
+		urls[page] = true
+	}
+	for _, name := range []string{"cron", "sandbox"} {
+		t.Run(name, func(t *testing.T) {
+			md, ok := SkillMarkdown(name)
+			require.True(t, ok)
+			source := []byte(md)
+			var links []string
+			require.NoError(t, ast.Walk(goldmark.DefaultParser().Parse(text.NewReader(source)), func(node ast.Node, entering bool) (ast.WalkStatus, error) {
+				if link, ok := node.(*ast.Link); ok && entering {
+					links = append(links, string(link.Destination))
+				}
+				return ast.WalkContinue, nil
+			}))
+			require.NotEmpty(t, links)
+			for _, link := range links {
+				require.True(t, strings.HasPrefix(link, docsBaseURL), "guide output leaves the site, so links must be absolute: %s", link)
+				require.True(t, urls[link], "no embedded page or section for %s", link)
+			}
+		})
+	}
+}
+
+func TestDocExcerptKeepsAccentedLettersWholeAtBothEnds(t *testing.T) {
+	// Each "é" is a letter and a combining accent, two code points.
+	accented := func(n int) string { return strings.Repeat("e\u0301", n) }
+
+	end := "a" + accented(200)
+	require.Equal(t, "a"+accented(119), docExcerpt(end, end, nil), "end")
+	start := "x" + accented(100) + " needle"
+	require.Equal(t, accented(40)+" needle", docExcerpt(start, start, []string{"needle"}), "start")
 }

@@ -91,9 +91,16 @@ func docbankOriginReference(raw jsontext.Value) bool {
 	return json.Unmarshal(raw, &ref) == nil && ref.Origin != ""
 }
 
-// RelayBatchRequiredFeatures inspects exact event source bytes without
-// rewriting envelopes; receipts and embedding artifacts contain no issue data.
+// RelayBatchRequiredFeatures identifies formats used by a relay batch.
 func RelayBatchRequiredFeatures(batch RelayBatch) (string, error) {
+	if batch.Stream == RelayStreamReceipt {
+		for _, envelope := range batch.Envelopes {
+			if strings.Contains(envelope.SourceUID, ":") {
+				return RelayReceiptRevisionFeature, nil
+			}
+		}
+		return "", nil
+	}
 	if batch.Stream != RelayStreamEvent {
 		return "", nil
 	}
@@ -103,13 +110,11 @@ func RelayBatchRequiredFeatures(batch RelayBatch) (string, error) {
 		if err != nil {
 			return "", err
 		}
-		origin, err := payloadHasDocbankOrigin(event.Type, string(event.Payload))
+		features, err := relayPayloadFeatures(event.Type, string(event.Payload))
 		if err != nil {
 			return "", err
 		}
-		if origin {
-			required = DocbankOriginEventFeature
-		}
+		required = MergeEventFeatures(required, features)
 	}
 	return required, nil
 }
@@ -118,27 +123,37 @@ func RelayBatchRequiredFeatures(batch RelayBatch) (string, error) {
 // source records, including a retained checkpoint prepared before this request.
 func RelayResetRequiredFeatures(snapshot RootResetSnapshot) (string, error) {
 	var required string
+	err := EachResetSourceEvent(snapshot, func(event RemoteEvent) error {
+		features, err := relayPayloadFeatures(event.Type, string(event.Payload))
+		required = MergeEventFeatures(required, features)
+		return err
+	})
+	if err != nil {
+		return "", err
+	}
+	return required, nil
+}
+
+// EachResetSourceEvent visits every source record a reset snapshot carries,
+// both original history and current-state records.
+func EachResetSourceEvent(snapshot RootResetSnapshot, visit func(RemoteEvent) error) error {
 	for _, section := range [][]byte{snapshot.Events, snapshot.Entities} {
 		if len(section) == 0 || string(section) == "null" {
 			continue
 		}
 		var bodies [][]byte
 		if err := json.Unmarshal(section, &bodies); err != nil {
-			return "", err
+			return err
 		}
 		for _, body := range bodies {
 			event, err := DecodeRelaySourceEvent(body)
 			if err != nil {
-				return "", err
+				return err
 			}
-			origin, err := payloadHasDocbankOrigin(event.Type, string(event.Payload))
-			if err != nil {
-				return "", err
-			}
-			if origin {
-				required = DocbankOriginEventFeature
+			if err := visit(event); err != nil {
+				return err
 			}
 		}
 	}
-	return required, nil
+	return nil
 }

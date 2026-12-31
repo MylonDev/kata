@@ -122,6 +122,22 @@ func discoverLocalProfileWithVerifier(
 	return resolved, false, unreachable
 }
 
+type profileIdentityTimeout struct{ profile string }
+
+func (e *profileIdentityTimeout) Error() string {
+	return e.Summary()
+}
+
+func (e *profileIdentityTimeout) Unwrap() error { return ErrLocalDaemonUnreachable }
+
+func (e *profileIdentityTimeout) Summary() string {
+	return "local profile identity check timed out"
+}
+
+func (e *profileIdentityTimeout) RecoveryAdvice() string {
+	return "To inspect the selected profile, " + profileCommandAdvice(e.profile, "diagnose")
+}
+
 func verifyLocalProfileInstance(ctx context.Context, resolved ResolvedDaemon) error {
 	timeout, _ := ParseHTTPTimeout(os.Getenv(HTTPTimeoutEnvVar), DefaultHTTPTimeout)
 	hc, err := NewHTTPClientForResolved(ctx, resolved, Opts{Timeout: timeout})
@@ -134,6 +150,9 @@ func verifyLocalProfileInstance(ctx context.Context, resolved ResolvedDaemon) er
 	}
 	resp, err := apiClient.InstanceWithResponse(ctx)
 	if resp == nil {
+		if errors.Is(err, context.DeadlineExceeded) {
+			return &profileIdentityTimeout{profile: resolved.Name}
+		}
 		return fmt.Errorf("local profile instance is unavailable: %w", ErrLocalDaemonUnreachable)
 	}
 	if resp.StatusCode != 200 {
@@ -190,6 +209,12 @@ func ensureLocalProfile(ctx context.Context, selection DaemonSelection) (Resolve
 		if found.Outcome == daemonScanCompatible {
 			return resolved, nil
 		}
+		if mode := found.Daemon.Record.Metadata[daemonruntime.RuntimeSocketActivationKey]; mode != "" {
+			return resolved, config.SocketActivationControlError(mode)
+		}
+		if err := config.RequireUnmanagedDaemonHome(ctx, profile.Home); err != nil {
+			return resolved, err
+		}
 		if err := refuseDaemonDowngrade(found.Daemon.Info); err != nil {
 			return resolved, err
 		}
@@ -208,6 +233,9 @@ func ensureLocalProfile(ctx context.Context, selection DaemonSelection) (Resolve
 		if err := stopRunningDaemonsForEnsure(ctx, resolved.LocalProfile.DataDir, profile.StorageID); err != nil {
 			return resolved, err
 		}
+	}
+	if err := config.RequireUnmanagedDaemonHome(ctx, profile.Home); err != nil {
+		return resolved, err
 	}
 	env, err := config.LocalProfileEnvironment(profile, true)
 	if err != nil {
@@ -279,10 +307,18 @@ func waitForSupervisedProfile(ctx context.Context, resolved ResolvedDaemon, prof
 		}
 		return found, nil
 	}
-	_, err := waitForSupervisedDaemon(ctx, filepath.Join(profile.Home, "config.toml"), profileCutoverLocked(profile), scan)
+	_, err := waitForSupervisedDaemon(ctx, filepath.Join(profile.Home, "config.toml"), dsnBackendLabel(profile.DSN), profileCutoverLocked(profile), scan)
 	return resolved, err
 }
 
 func profileCutoverLocked(profile config.LocalProfileConfig) func(context.Context) bool {
-	return func(context.Context) bool { return SQLiteCutoverLockedForDSN(profile.DSN) }
+	return func(ctx context.Context) bool {
+		if config.IsPostgresDSN(profile.DSN) {
+			if profile.Config.Storage.Postgres.IsValidateMode() {
+				return false
+			}
+			return profilePostgresMigrationLocked(ctx, profile)
+		}
+		return SQLiteCutoverLockedForDSN(profile.DSN)
+	}
 }

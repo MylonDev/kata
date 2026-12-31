@@ -97,7 +97,7 @@ func NewReporter(opts Options) (*Reporter, error) {
 			posthog.RequireProperty("kind", outcomeValues("issue_created", "issue_closed")),
 		),
 		posthog.WithAllowedEvent("sync_failed",
-			posthog.RequireProperty("sync_source", outcomeValues("github", "linear", "notion", "plane", "ticktick", "todoist", "twenty", "federation")),
+			posthog.RequireProperty("sync_source", outcomeValues("github", "gitlab", "linear", "notion", "plane", "ticktick", "todoist", "twenty", "federation")),
 			posthog.RequireProperty("reason", outcomeValues("auth", "rate_limit", "server", "network", "timeout")),
 		),
 		posthog.WithAllowedEvent("session_ended",
@@ -191,7 +191,7 @@ func NewReporterOrDisabled(opts Options) *Reporter {
 	return reporter
 }
 
-var screenNames = posthog.AllowStringValues("inbox", "today", "delegated", "scheduled", "issues", "logbook", "issue", "graph", "attention", "credentials", "projects", "daemons", "federation", "help", "empty")
+var screenNames = posthog.AllowStringValues("inbox", "today", "delegated", "scheduled", "issues", "logbook", "issue", "graph", "board", "attention", "credentials", "projects", "daemons", "federation", "help", "empty")
 var screenSurfaces = posthog.AllowStringValues("web", "tui")
 
 // outcomeValues collapses unlisted values without sending free text.

@@ -1,15 +1,14 @@
 package tui
 
 import (
-	"context"
 	"errors"
 	"fmt"
 	"slices"
 	"strings"
-	"time"
 
 	"charm.land/bubbles/v2/textinput"
 	tea "charm.land/bubbletea/v2"
+	"go.kenn.io/kata/internal/tui/tuiclient"
 	"go.kenn.io/kit/tui/termtext"
 )
 
@@ -20,7 +19,7 @@ type deleteFormState struct {
 	issueTitle string
 }
 
-func newDeleteForm(target formTarget, issue Issue, expected string) inputState {
+func newDeleteForm(target formTarget, issue tuiclient.Issue, expected string) inputState {
 	input := textinput.New()
 	input.Prompt = ""
 	input.Blur()
@@ -40,8 +39,19 @@ func (m Model) deleteHidden() bool {
 	return !m.mutationAllowed(false)
 }
 
-// helpKeymap is the keymap the help overlay lists: without the delete and
-// move keys when they are not on offer.
+// writesHidden keeps write hints aligned with credentials that cannot write
+// at all, such as a read-only token; dispatch refuses the same keys through
+// mutationAllowed.
+func (m Model) writesHidden() bool {
+	return !m.mutationAllowed(true)
+}
+
+func (m Model) detailFooter() detailFooter {
+	return detailFooter{deleteHidden: m.deleteHidden(), writesHidden: m.writesHidden(), undoAvailable: len(m.undoHistory.entries) > 0}
+}
+
+// helpKeymap is the keymap the help overlay lists: without the delete, move
+// and write keys when they are not on offer.
 func (m Model) helpKeymap() keymap {
 	km := m.keymap
 	if m.deleteHidden() {
@@ -49,6 +59,16 @@ func (m Model) helpKeymap() keymap {
 	}
 	if m.moveHidden() {
 		km.MoveIssue = key{}
+	}
+	if !m.attachmentsEnabled {
+		km.UploadAttachment, km.SaveAttachment, km.UnlinkAttachment = key{}, key{}, key{}
+	}
+	if m.writesHidden() {
+		km.NewIssue, km.NewChild, km.EditBody, km.NewComment, km.ReplyComment = key{}, key{}, key{}, key{}, key{}
+		km.Close, km.CloseWithEvidence, km.Reopen, km.Undo, km.SetDates, km.SetRecurrence = key{}, key{}, key{}, key{}, key{}, key{}
+		km.SetParent, km.AddBlocker, km.AddLink, km.SetPriority = key{}, key{}, key{}, key{}
+		km.AddLabel, km.RemoveLabel, km.AssignOwner, km.ClearOwner, km.TimedAssignment = key{}, key{}, key{}, key{}, key{}
+		km.UploadAttachment, km.UnlinkAttachment = key{}, key{}
 	}
 	return km
 }
@@ -64,6 +84,7 @@ func (m Model) routeDeleteKey(msg tea.KeyPressMsg) (Model, tea.Cmd, bool) {
 	if !ok {
 		return m, nil, true
 	}
+	m.list = m.list.cancelPriorityPrompt()
 	expected, ok := m.deleteConfirmation(issue)
 	if !ok {
 		next, cmd := m.undoNotice("Cannot delete issue: project name is unknown", toastError)
@@ -76,7 +97,7 @@ func (m Model) routeDeleteKey(msg tea.KeyPressMsg) (Model, tea.Cmd, bool) {
 	return m, nil, true
 }
 
-func (m Model) deleteConfirmation(issue Issue) (string, bool) {
+func (m Model) deleteConfirmation(issue tuiclient.Issue) (string, bool) {
 	if issue.QualifiedID != "" {
 		return issue.QualifiedID, true
 	}
@@ -110,7 +131,7 @@ func dispatchFormDelete(apiClient any, target formTarget, qualifiedID, actor str
 				err: errors.New("TUI client does not support deleting issues"),
 			}
 		}
-		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		ctx, cancel := tuiclient.RequestContext(writer)
 		defer cancel()
 		resp, err := writer.DeleteIssue(ctx, target.projectID, target.issueShortID, qualifiedID, actor)
 		return mutationDoneMsg{
@@ -194,7 +215,7 @@ func (m Model) forgetDeletedIssue(target formTarget) (Model, tea.Cmd) {
 		previous.detail = forget(previous.detail, &previous.focus, &previous.view, &previous.prevView, &previous.foreground)
 		m.attention.returnContext = &previous
 	}
-	m.attention.setRows(slices.DeleteFunc(slices.Clone(m.attention.rows), func(row attentionRequest) bool { return row.issue.UID == uid }))
+	m.attention.setRows(slices.DeleteFunc(slices.Clone(m.attention.rows), func(row tuiclient.AttentionRequest) bool { return row.Issue.UID == uid }))
 	wasDeleted := deleted(m.detail)
 	detail, reset := forgetDetail(m.detail)
 	m.detail = detail
@@ -204,8 +225,8 @@ func (m Model) forgetDeletedIssue(target formTarget) (Model, tea.Cmd) {
 	if wasDeleted {
 		return m, withConnGen(m.detail.refetch(m.api), m.connGen)
 	}
-	if slices.ContainsFunc(m.detail.children, func(child Issue) bool { return child.UID == uid }) {
-		m.detail.children = slices.DeleteFunc(slices.Clone(m.detail.children), func(child Issue) bool { return child.UID == uid })
+	if slices.ContainsFunc(m.detail.children, func(child tuiclient.Issue) bool { return child.UID == uid }) {
+		m.detail.children = slices.DeleteFunc(slices.Clone(m.detail.children), func(child tuiclient.Issue) bool { return child.UID == uid })
 		return m, withConnGen(m.detail.refetch(m.api), m.connGen)
 	}
 	return m, nil
@@ -224,7 +245,9 @@ func (lm listModel) droppingIssues(anchor string, gone []string) listModel {
 	isGone := func(uid string) bool { return slices.Contains(gone, uid) }
 	rows := lm.visibleRows()
 	at := slices.IndexFunc(rows, func(row queueRow) bool { return row.issue.UID == anchor })
-	lm.issues = slices.DeleteFunc(slices.Clone(lm.issues), func(issue Issue) bool { return isGone(issue.UID) })
+	lm.issues = slices.DeleteFunc(slices.Clone(lm.issues), func(issue tuiclient.Issue) bool { return isGone(issue.UID) })
+	lm.rows = &queueRowsCache{}
+	lm.ranked.hits = slices.DeleteFunc(slices.Clone(lm.ranked.hits), func(issue tuiclient.Issue) bool { return isGone(issue.UID) })
 	if at < 0 || lm.selectedUID != anchor {
 		return lm.restoreCursorToSelection()
 	}
@@ -250,7 +273,7 @@ func (lm listModel) droppingIssues(anchor string, gone []string) listModel {
 func renderDeleteForm(s inputState, innerW int) string {
 	parts := []string{
 		titleStyle.Render(strings.Join(termtext.Wrap(sanitizeForLine(s.title), innerW-2), "\n")),
-		subtleStyle.Render(truncate(sanitizeForLine(s.del.issueTitle), innerW-2)),
+		subtleStyle.Render(truncate(sanitizeProseLine(s.del.issueTitle), innerW-2)),
 		renderNewIssueField(s, 0, innerW),
 	}
 	if status := renderFormStatus(s); status != "" {

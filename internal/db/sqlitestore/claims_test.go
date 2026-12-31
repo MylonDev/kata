@@ -465,6 +465,48 @@ func TestClaimViolationQueriesIgnoreNeverClaimedIssue(t *testing.T) {
 	assert.Empty(t, projectViolations)
 }
 
+func TestProjectClaimViolationsAcrossIssuesAndProjects(t *testing.T) {
+	d, ctx, p, first := setupTestIssue(t)
+	second, _, err := d.CreateIssue(ctx, db.CreateIssueParams{ProjectID: p.ID, Title: "Second", Author: "tester"})
+	require.NoError(t, err)
+	other, err := d.CreateProject(ctx, "other-project")
+	require.NoError(t, err)
+	foreign, _, err := d.CreateIssue(ctx, db.CreateIssueParams{ProjectID: other.ID, Title: "Foreign", Author: "tester"})
+	require.NoError(t, err)
+	principal := claimPrincipal(t, "holder")
+	acquire := func(project db.Project, issue db.Issue) {
+		t.Helper()
+		_, err := d.AcquireClaim(ctx, db.AcquireClaimParams{ProjectID: project.ID, IssueRef: issue.ShortID, Principal: principal, ClaimKind: "hard", Now: time.Now().UTC()})
+		require.NoError(t, err)
+	}
+	violation := func(project db.Project, issue db.Issue, name string) {
+		t.Helper()
+		insertLegacyClaimViolationEvent(ctx, t, d, project, issue, `{"event_uid":"`+name+`"}`)
+	}
+	acquire(p, first)
+	violation(p, first, "resolved")
+	_, err = d.ReleaseClaim(ctx, db.ReleaseClaimParams{ProjectID: p.ID, IssueRef: first.ShortID, Principal: principal, Reason: "done", Now: time.Now().UTC()})
+	require.NoError(t, err)
+	acquire(p, first)
+	violation(p, first, "first")
+	acquire(p, second)
+	violation(p, second, "second")
+	violation(p, second, "third")
+	acquire(other, foreign)
+	violation(other, foreign, "foreign")
+	got, count, err := d.UnresolvedClaimViolationsForProject(ctx, p.ID, 2)
+	require.NoError(t, err)
+	require.Equal(t, int64(3), count)
+	require.Len(t, got, 2)
+	assert.Equal(t, "third", got[0].OffendingEventUID)
+	assert.Equal(t, "second", got[1].OffendingEventUID)
+	got, count, err = d.UnresolvedClaimViolationsForProject(ctx, p.ID, 10)
+	require.NoError(t, err)
+	require.Equal(t, int64(3), count)
+	require.Len(t, got, 3)
+	assert.Equal(t, "first", got[2].OffendingEventUID)
+}
+
 func TestClaimViolationQueriesTreatReleaseEventsAsResolutionBoundary(t *testing.T) {
 	t.Parallel()
 	tests := []struct {
@@ -862,7 +904,7 @@ func TestClaimsCanBeReacquiredForSoftDeletedIssue(t *testing.T) {
 		Now:       now,
 	})
 	require.NoError(t, err)
-	_, _, _, err = d.SoftDeleteIssue(ctx, issue.ID, "alice")
+	_, _, _, err = d.SoftDeleteIssue(ctx, issue.ID, "alice", "")
 	require.NoError(t, err)
 
 	released, err := d.ReleaseClaim(ctx, db.ReleaseClaimParams{
@@ -906,7 +948,7 @@ func TestClaimStatusExpiresTimedClaimForSoftDeletedIssue(t *testing.T) {
 		Now:       now.Add(-2 * time.Minute),
 	})
 	require.NoError(t, err)
-	_, _, _, err = d.SoftDeleteIssue(ctx, issue.ID, "alice")
+	_, _, _, err = d.SoftDeleteIssue(ctx, issue.ID, "alice", "")
 	require.NoError(t, err)
 
 	status, err := d.ClaimStatus(ctx, p.ID, issue.ShortID, now)
@@ -1876,6 +1918,7 @@ func TestApplyClaimStatusPersistsChangedFieldsWithOneConnection(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
 			d, ctx, p, issue := setupTestIssue(t)
+			d = d.WithSinglePoolForTest(d.DB)
 			d.SetMaxOpenConns(1)
 			ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
 			defer cancel()

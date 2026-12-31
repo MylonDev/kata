@@ -3,12 +3,15 @@ import { describe, expect, it, vi } from 'vitest'
 import { parseRoute } from '../router'
 import {
   createUISnapshotRequest,
+  keepsEditingEnabled,
   projectUISnapshot,
+  reuseOpenSnapshotIntent,
   selectsInSameList,
   SnapshotController,
   snapshotIntentForRoute,
   snapshotRequestIntent,
   uiSnapshotIntentKey,
+  withSelectedTask,
   type SnapshotRequest,
   type UISnapshot,
   type UISnapshotIntent,
@@ -25,6 +28,88 @@ interface TestSnapshot {
 }
 
 describe('SnapshotController', () => {
+  it('patches only the selected task and cursor, for the shown view, past older loads', async () => {
+    const { controller, reads, answer, merge } = patchable()
+    const load = controller.load({ key: 'list' })
+    answer(0, 'list', 2)
+    await load
+
+    const newer = controller.patch({ key: 'task' }, merge)
+    answer(1, 'task', 3)
+    expect(await newer).toBe(true)
+    expect(controller.state).toMatchObject({
+      intent: { key: 'list' },
+      etag: '"list"',
+      cursor: 3,
+      listBehind: true,
+      snapshot: { value: 'list+task' },
+    })
+
+    const older = controller.patch({ key: 'task' }, merge)
+    answer(2, 'older', 1)
+    expect(await older).toBe(true)
+    expect(controller.state.snapshot?.value).toBe('list+task')
+
+    const reload = controller.load({ key: 'list' }, { full: true })
+    const during = controller.patch({ key: 'task' }, merge)
+    answer(4, 'during', 5)
+    await during
+    answer(3, 'reloaded', 4)
+    await reload
+    expect(controller.state).toMatchObject({
+      cursor: 5,
+      listBehind: false,
+      snapshot: { value: 'reloaded+during' },
+    })
+
+    const later = controller.load({ key: 'list' }, { full: true })
+    answer(5, 'restored', 1)
+    await later
+    expect(controller.state.snapshot?.value).toBe('restored')
+
+    const late = controller.patch({ key: 'task' }, merge)
+    const moved = controller.load({ key: 'other-list' })
+    answer(7, 'other-list', 4)
+    await moved
+    answer(6, 'late', 9)
+    expect(await late).toBe(false)
+    expect(reads).toHaveLength(8)
+    expect(controller.state).toMatchObject({ cursor: 4, snapshot: { value: 'other-list' } })
+  })
+
+  it('cancels a stalled task read when the list catches up', async () => {
+    const { controller, reads, answer, merge } = patchable()
+    const load = controller.load({ key: 'list' })
+    answer(0, 'list', 1)
+    await load
+    const patch = controller.patch({ key: 'task' }, merge)
+    const reload = controller.load({ key: 'list' }, { full: true })
+    expect(reads[1]?.signal?.aborted).toBe(false)
+    answer(2, 'list', 2)
+    await reload
+    expect(reads[1]?.signal?.aborted).toBe(true)
+    answer(1, 'late', 3)
+    expect(await patch).toBe(false)
+  })
+
+  it('drops a patch read that began before the data was cleared', async () => {
+    const { controller, answer, merge } = patchable()
+    const load = controller.load({ key: 'task' })
+    answer(0, 'earlier', 2)
+    await load
+    const patch = controller.patch({ key: 'task' }, merge)
+
+    // Signing in again clears, then loads the same route.
+    controller.clear()
+    const reload = controller.load({ key: 'task' })
+    answer(2, 'signed-in', 3)
+    await reload
+    answer(1, 'earlier-task', 9)
+
+    expect(await patch).toBe(false)
+    expect(controller.state).toMatchObject({ cursor: 3, snapshot: { value: 'signed-in' } })
+  })
+
   it('aborts the previous generation and rejects a slow old route', async () => {
     const pending: Array<ReturnType<typeof deferredSnapshot>> = []
     const request: SnapshotRequest<TestIntent, TestSnapshot> = (intent, options) => {
@@ -55,6 +140,35 @@ describe('SnapshotController', () => {
     expect(controller.state.intent).toEqual({ key: 'new-route' })
     expect(controller.state.snapshot?.value).toBe('new-route')
     expect(controller.state.cursor).toBe(2)
+  })
+
+  it('settles only after every load that replaced the one in flight', async () => {
+    const pending: Array<ReturnType<typeof deferredSnapshot>> = []
+    const request: SnapshotRequest<TestIntent, TestSnapshot> = () => {
+      const deferred = deferredSnapshot()
+      pending.push(deferred)
+      return deferred.promise
+    }
+    const controller = new SnapshotController(request, (intent) => intent.key)
+    const accept = (index: number) =>
+      pending[index]!.resolve({ status: 200, etag: '"ok"', snapshot: snapshot('new', index) })
+    void controller.load({ key: 'same-route' })
+    let settled = false
+    const waiting = controller.settled().then(() => {
+      settled = true
+    })
+
+    void controller.load({ key: 'same-route' })
+    accept(0)
+    await new Promise((resolve) => setTimeout(resolve, 0))
+    void controller.load({ key: 'same-route' })
+    accept(1)
+    await new Promise((resolve) => setTimeout(resolve, 0))
+    expect(settled).toBe(false)
+    accept(2)
+    await waiting
+
+    expect(controller.state.canMutate).toBe(true)
   })
 
   it('retains accepted authority on 304 and hands its cursor to subscribers', async () => {
@@ -92,7 +206,7 @@ describe('SnapshotController', () => {
     expect(request.mock.calls.map(([, options]) => options.retry)).toEqual([true, false])
   })
 
-  it('retains but stale-marks authority after a safe generic failure', async () => {
+  it('marks authority stale after a failed load', async () => {
     const request = vi
       .fn<SnapshotRequest<TestIntent, TestSnapshot>>()
       .mockResolvedValueOnce({ status: 200, etag: '"ok"', snapshot: snapshot('safe', 4) })
@@ -153,7 +267,7 @@ describe('SnapshotController', () => {
     expect(controller.state.canMutate).toBe(true)
   })
 
-  it('withdraws write authority while a full reload or another intent loads', async () => {
+  it('keeps writes enabled for a full reload but not for another intent', async () => {
     const pending: Array<ReturnType<typeof deferredSnapshot>> = []
     const request: SnapshotRequest<TestIntent, TestSnapshot> = () => {
       const deferred = deferredSnapshot()
@@ -166,7 +280,7 @@ describe('SnapshotController', () => {
     await first
 
     void controller.load({ key: 'same-route' }, { full: true })
-    expect(controller.state).toMatchObject({ loading: true, canMutate: false })
+    expect(controller.state).toMatchObject({ loading: true, canMutate: true })
     void controller.load({ key: 'other-route' })
     expect(controller.state).toMatchObject({ loading: true, canMutate: false })
   })
@@ -202,6 +316,77 @@ describe('SnapshotController', () => {
     expect(controller.state).toMatchObject({ loading: true, canMutate: false })
   })
 
+  it('keeps write authority for the same task across a graph toggle only', () => {
+    const uid = '01J00000000000000000000001'
+    const intent = (search: string) => {
+      const route = parseRoute(new URL(`https://daemon.example/kata${search}`))
+      if (route.kind === 'route-error') throw new Error('expected a Kata route')
+      return snapshotRequestIntent(snapshotIntentForRoute(route))
+    }
+    const scope = '01J00000000000000000000009'
+    const list = intent(`?scope=${scope}&issue=${uid}`)
+    const board = intent(`?layout=board&scope=${scope}&issue=${uid}`)
+    const graph = intent(`?scope=${scope}&issue=${uid}&graph=1`)
+
+    expect(keepsEditingEnabled(list, graph)).toBe(true)
+    expect(keepsEditingEnabled(graph, list)).toBe(true)
+    expect(keepsEditingEnabled(board, graph)).toBe(false)
+    expect(keepsEditingEnabled(graph, board)).toBe(false)
+    expect(keepsEditingEnabled(graph, intent('?issue=01J00000000000000000000002&graph=1'))).toBe(
+      false,
+    )
+  })
+
+  it.each(['today', 'delegated'])(
+    'keeps editing enabled while refreshing a task in %s',
+    async (view) => {
+      const route = parseRoute(new URL('https://daemon.example/kata?view=' + view))
+      if (route.kind === 'route-error') throw new Error('expected a Kata route')
+      const selected = {
+        ...snapshotIntentForRoute(route),
+        selectedIssueUID: '01J00000000000000000000001',
+        includeHistory: true,
+      }
+      const open = { ...selected, view: 'all-open' }
+      delete open.localDate
+      const request: SnapshotRequest<UISnapshotIntent, TestSnapshot> = async () => ({
+        status: 200 as const,
+        etag: '"open"',
+        snapshot: snapshot('task', 3),
+      })
+      const controller = new SnapshotController(request, uiSnapshotIntentKey, keepsEditingEnabled)
+      await controller.load(open)
+      void controller.load(selected)
+      expect(controller.state).toMatchObject({ loading: true, canMutate: true })
+    },
+  )
+
+  it('offers the held list when closing the graph after selecting another task', async () => {
+    const request = vi.fn<SnapshotRequest<UISnapshotIntent, TestSnapshot>>(async (intent) => ({
+      status: 200 as const,
+      etag: '"graph"',
+      snapshot: snapshot(intent.selectedIssueUID ?? '', 3),
+    }))
+    const controller = new SnapshotController(request, uiSnapshotIntentKey, selectsInSameList)
+    const graph: UISnapshotIntent = {
+      view: 'all-open',
+      statuses: [],
+      owners: [],
+      labels: [],
+      relationships: [],
+      selectedIssueUID: '01J00000000000000000000001',
+      includeGraph: true,
+      includeHistory: true,
+    }
+    await controller.load(graph)
+    const next = { ...graph, selectedIssueUID: '01J00000000000000000000002' }
+    await controller.load(next)
+    const held = controller.state.snapshot
+    await controller.load({ ...next, includeGraph: false })
+
+    expect(request.mock.calls[2]?.[2]).toBe(held)
+  })
+
   it('clears accepted authority before changing daemon ownership', async () => {
     const controller = new SnapshotController<TestIntent, TestSnapshot>(
       async () => ({ status: 200, etag: '"first"', snapshot: snapshot('first', 9) }),
@@ -223,6 +408,56 @@ describe('SnapshotController', () => {
 })
 
 describe('snapshotIntentForRoute', () => {
+  it('loads open and closed issues for the board so Done has cards', () => {
+    const route = parseRoute(new URL('https://daemon.example/kata?layout=board'))
+    if (route.kind === 'route-error') throw new Error('expected a Kata route')
+
+    const intent = snapshotIntentForRoute(route, new Date('2026-09-01T00:30:00Z'), 'UTC')
+
+    expect(intent.view).toBe('all-open')
+    expect(intent.statuses).toEqual(['all'])
+  })
+
+  it('shows the whole scope on the board whatever system view the URL names', () => {
+    const route = parseRoute(new URL('https://daemon.example/kata?view=today&layout=board'))
+    if (route.kind === 'route-error') throw new Error('expected a Kata route')
+
+    const intent = snapshotIntentForRoute(route, new Date('2026-09-01T00:30:00Z'), 'UTC')
+
+    expect(intent.view).toBe('all-open')
+    expect(intent.localDate).toBeUndefined()
+  })
+
+  it('asks the board for one page of closed issues', () => {
+    const route = parseRoute(new URL('https://daemon.example/kata?layout=board'))
+    if (route.kind === 'route-error') throw new Error('expected a Kata route')
+
+    expect(snapshotIntentForRoute(route).closedLimit).toBe(30)
+    expect(
+      snapshotIntentForRoute(route, undefined, undefined, { closedLimit: 90 }).closedLimit,
+    ).toBe(90)
+  })
+
+  it('pages the Logbook independently and keeps all history reachable', () => {
+    const route = parseRoute(new URL('https://daemon.example/kata?view=logbook'))
+    if (route.kind === 'route-error') throw new Error('expected a Kata route')
+
+    expect(snapshotIntentForRoute(route).closedLimit).toBe(100)
+    expect(
+      snapshotIntentForRoute(route, undefined, undefined, { logbookLimit: 200 }).closedLimit,
+    ).toBe(200)
+    expect(
+      snapshotIntentForRoute(route, undefined, undefined, { logbookLimit: 'all' }),
+    ).not.toHaveProperty('closedLimit')
+  })
+
+  it('keeps an explicit status filter on the board', () => {
+    const route = parseRoute(new URL('https://daemon.example/kata?layout=board&status=open'))
+    if (route.kind === 'route-error') throw new Error('expected a Kata route')
+
+    expect(snapshotIntentForRoute(route).statuses).toEqual(['open'])
+  })
+
   it('includes the browser timezone for non-calendar collections', () => {
     const route = parseRoute(new URL('https://daemon.example/kata?view=all-open'))
     if (route.kind === 'route-error') throw new Error('expected a Kata route')
@@ -242,6 +477,7 @@ describe('snapshotIntentForRoute', () => {
       'https://daemon.example/kata',
       'https://daemon.example/kata?view=inbox',
       'https://daemon.example/kata?view=scheduled',
+      'https://daemon.example/kata?view=attention',
     ]) {
       const route = parseRoute(new URL(url))
       if (route.kind === 'route-error') throw new Error('expected a Kata route')
@@ -293,6 +529,54 @@ describe('snapshotIntentForRoute', () => {
 })
 
 describe('snapshotRequestIntent', () => {
+  it.each(['delegated', 'today'])('only reuses a compatible default open list for %s', (view) => {
+    const request = (query: string) => {
+      const route = parseRoute(new URL('https://daemon.example/kata?view=' + query))
+      if (route.kind === 'route-error') throw new Error('expected a Kata route')
+      return snapshotIntentForRoute(route)
+    }
+    const open = request('inbox')
+    const target = request(view)
+    expect(reuseOpenSnapshotIntent(snapshotRequestIntent(target))).toEqual(target)
+    expect(reuseOpenSnapshotIntent(snapshotRequestIntent(target), open)).toEqual(open)
+    let held = reuseOpenSnapshotIntent(target, open)
+    for (const selectedIssueUID of ['01J00000000000000000000001', '01J00000000000000000000002']) {
+      const selection = { selectedIssueUID, includeHistory: true }
+      const next = reuseOpenSnapshotIntent({ ...target, ...selection }, held)
+      expect(next).toEqual({ ...open, ...selection })
+      expect(selectsInSameList(held, next)).toBe(true)
+      held = next
+    }
+    expect(selectsInSameList(held, open)).toBe(true)
+    const scoped = snapshotRequestIntent({ ...target, projectUID: '01J00000000000000000000002' })
+    expect(reuseOpenSnapshotIntent(scoped, open)).toEqual(open)
+    for (const overrides of [
+      { statuses: ['open'] },
+      { statuses: ['closed'] },
+      { statuses: ['all'] },
+      { owners: ['user-a'] },
+      { labels: ['ready'] },
+      { relationships: ['parent'] },
+      { text: 'search' },
+      { selectedIssueUID: '01J00000000000000000000002', includeHistory: true, includeGraph: true },
+    ]) {
+      const filtered = { ...target, ...overrides }
+      expect(
+        reuseOpenSnapshotIntent(snapshotRequestIntent(filtered), { ...open, ...overrides }),
+      ).toEqual(filtered)
+    }
+    for (const changes of [
+      { daemonID: 'other' },
+      { timeZone: 'Other/Zone' },
+      { statuses: ['closed'] },
+      { closedLimit: 30 },
+    ]) {
+      expect(reuseOpenSnapshotIntent(target, { ...open, ...changes })).toEqual(target)
+    }
+    const remote = { ...open, daemonID: 'remote' }
+    expect(reuseOpenSnapshotIntent({ ...target, daemonID: 'remote' }, remote)).toEqual(remote)
+  })
+
   it('requests every project, since the project list is filtered from it', () => {
     expect(
       snapshotRequestIntent({
@@ -302,7 +586,6 @@ describe('snapshotRequestIntent', () => {
         owners: ['user-a'],
         labels: [],
         relationships: [],
-        text: 'deploy',
         includeGraph: false,
         includeHistory: false,
         timeZone: 'UTC',
@@ -313,11 +596,51 @@ describe('snapshotRequestIntent', () => {
       owners: ['user-a'],
       labels: [],
       relationships: [],
-      text: 'deploy',
       includeGraph: false,
       includeHistory: false,
       timeZone: 'UTC',
     })
+  })
+
+  it("keeps a paged board's project, so Done pages and counts that project's closed issues", () => {
+    const board = {
+      view: 'all-open' as const,
+      projectUID: '01J00000000000000000000002',
+      statuses: ['all'],
+      owners: [],
+      labels: [],
+      relationships: [],
+      includeGraph: false,
+      includeHistory: false,
+      timeZone: 'UTC',
+      closedLimit: 30,
+    }
+    expect(snapshotRequestIntent(board)).toEqual(board)
+  })
+
+  it('keeps the project when loading all Logbook history', () => {
+    const route = parseRoute(
+      new URL('https://daemon.example/kata?view=logbook&scope=01J00000000000000000000002'),
+    )
+    if (route.kind === 'route-error') throw new Error('expected a Kata route')
+    const intent = snapshotIntentForRoute(route, undefined, undefined, { logbookLimit: 'all' })
+    expect(snapshotRequestIntent(intent)).toEqual(intent)
+  })
+
+  it('keeps the project of a text search, so other projects cannot affect its matches', () => {
+    const search = {
+      view: 'all-open' as const,
+      projectUID: '01J00000000000000000000002',
+      statuses: ['open' as const],
+      owners: [],
+      labels: [],
+      relationships: [],
+      text: 'deploy',
+      includeGraph: false,
+      includeHistory: false,
+      timeZone: 'UTC',
+    }
+    expect(snapshotRequestIntent(search)).toEqual(search)
   })
 })
 
@@ -365,6 +688,77 @@ describe('projectUISnapshot', () => {
 })
 
 describe('createUISnapshotRequest', () => {
+  it('reuses All open for a Today click, then refreshes Today after a change', async () => {
+    const route = parseRoute(new URL('https://daemon.example/kata?view=today'))
+    if (route.kind === 'route-error') throw new Error('expected a Kata route')
+    const today = snapshotIntentForRoute(route)
+    const open = { ...today, view: 'all-open' }
+    delete open.localDate
+    const selected = {
+      ...today,
+      selectedIssueUID: '01J00000000000000000000001',
+      includeHistory: true,
+    }
+    const transport = vi.fn(async () => ({
+      status: 200 as const,
+      headers: new Headers(),
+      data: { list_reused: true, capabilities: { writable: true, updates: 'poll' } } as UISnapshot,
+    }))
+    const held = { list_version: 'v1', collection: [] } as unknown as UISnapshot
+    const click = reuseOpenSnapshotIntent(selected, open)
+    const result = await createUISnapshotRequest(transport)(
+      click,
+      { signal: new AbortController().signal, full: false },
+      held,
+    )
+    expect(transport).toHaveBeenCalledWith(
+      expect.objectContaining({
+        view: 'all-open',
+        list_version: 'v1',
+        selected_issue_uid: selected.selectedIssueUID,
+      }),
+      expect.anything(),
+    )
+    if (result.status !== 200) throw new Error('expected a snapshot')
+    expect(result.snapshot.collection).toBe(held.collection)
+    const refresh = reuseOpenSnapshotIntent(selected, click)
+    expect(refresh).toEqual(selected)
+    const dismissed = reuseOpenSnapshotIntent(today, refresh)
+    expect(dismissed).toEqual(today)
+    expect(reuseOpenSnapshotIntent(open, dismissed)).toEqual(open)
+  })
+
+  it('keeps the current list and closed count when dismissing a task', async () => {
+    const current = {
+      list_version: 'v1',
+      catalog: [],
+      collection: [],
+      collection_links: [],
+      closed_total: 42,
+    } as unknown as UISnapshot
+    const transport = vi.fn(async () => ({
+      status: 200 as const,
+      headers: new Headers(),
+      data: { list_reused: true, capabilities: { writable: true, updates: 'poll' } } as UISnapshot,
+    }))
+    const route = parseRoute(new URL('https://daemon.example/kata?layout=board'))
+    if (route.kind === 'route-error') throw new Error('expected a Kata route')
+    const result = await createUISnapshotRequest(transport)(
+      snapshotIntentForRoute(route),
+      { signal: new AbortController().signal, full: false },
+      current,
+    )
+    expect(transport).toHaveBeenCalledWith(
+      expect.objectContaining({ list_version: 'v1' }),
+      expect.anything(),
+    )
+    if (result.status !== 200) throw new Error('expected a snapshot')
+    expect(result.snapshot.collection).toBe(current.collection)
+    expect(result.snapshot.collection_links).toBe(current.collection_links)
+    expect(result.snapshot.catalog).toBe(current.catalog)
+    expect(result.snapshot.closed_total).toBe(42)
+  })
+
   it('delegates snapshot transport and query serialization to the generated client', async () => {
     const generatedRequest = vi.fn(async () => ({
       status: 200 as const,
@@ -387,6 +781,7 @@ describe('createUISnapshotRequest', () => {
         includeGraph: true,
         includeHistory: false,
         timeZone: 'America/New_York',
+        closedLimit: 60,
       },
       { signal, etag: '"previous"', full: false },
     )
@@ -401,13 +796,14 @@ describe('createUISnapshotRequest', () => {
         include_graph: true,
         include_history: false,
         time_zone: 'America/New_York',
+        closed_limit: 60,
       },
       { signal, headers: { 'If-None-Match': '"previous"' } },
     )
     expect(response).toEqual({
       status: 200,
       etag: '"snapshot"',
-      snapshot: expect.objectContaining({ cursor: 9 }),
+      snapshot: expect.objectContaining({ cursor: 9 }) as unknown,
     })
   })
 
@@ -496,6 +892,28 @@ function snapshot(value: string, cursor: number): TestSnapshot {
   return { cursor, value, capabilities: { writable: true, updates: 'sse' } }
 }
 
+// A controller whose reads are answered by hand, in the order they were sent.
+function patchable() {
+  const reads: Array<ReturnType<typeof deferredSnapshot>> = []
+  const controller = new SnapshotController<TestIntent, TestSnapshot>(
+    (_, options) => {
+      const deferred = deferredSnapshot()
+      deferred.signal = options.signal
+      reads.push(deferred)
+      return deferred.promise
+    },
+    (intent) => intent.key,
+  )
+  const answer = (index: number, value: string, cursor: number) =>
+    reads[index]!.resolve({ status: 200, etag: `"${value}"`, snapshot: snapshot(value, cursor) })
+  const merge = (shown: TestSnapshot, read: TestSnapshot) => ({
+    ...shown,
+    cursor: read.cursor,
+    value: `${shown.value}+${read.value}`,
+  })
+  return { controller, reads, answer, merge }
+}
+
 function deferredSnapshot() {
   let resolve!: (value: { status: 200; etag: string; snapshot: TestSnapshot }) => void
   const promise = new Promise<{
@@ -512,3 +930,23 @@ function deferredSnapshot() {
     signal: undefined as AbortSignal | undefined,
   }
 }
+
+describe('withSelectedTask', () => {
+  it('keeps the shown list and refuses a read without the same task', () => {
+    const selected = { state: 'available', issue: { uid: 'task' } }
+    const shown = {
+      cursor: 2,
+      collection: [],
+      list_version: 'v2',
+      selected: { state: 'available', issue: { uid: 'task', title: 'Old' } },
+    } as unknown as UISnapshot
+    const read = { cursor: 3, collection: [{}], selected } as unknown as UISnapshot
+
+    expect(withSelectedTask(shown, read)).toEqual({ ...shown, cursor: 3, selected })
+    expect(
+      withSelectedTask(shown, { cursor: 3, selected: { state: 'deleted' } } as UISnapshot),
+    ).toBeUndefined()
+    const other = { ...shown, selected: { state: 'available', issue: { uid: 'other' } } }
+    expect(withSelectedTask(other as unknown as UISnapshot, read)).toBeUndefined()
+  })
+})

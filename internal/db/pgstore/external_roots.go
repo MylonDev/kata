@@ -416,6 +416,9 @@ func (d *Store) CreateExternalRootBinding(
 		if err := lockExternalRootConnectorTx(ctx, tx, params.ConnectorInstance); err != nil {
 			return db.ExternalRootBinding{}, db.Event{}, err
 		}
+		if err := publications.EnsureNoPending(ctx, tx, params.ProjectID, issue.ID); err != nil {
+			return db.ExternalRootBinding{}, db.Event{}, err
+		}
 		if err := rejectIssueSyncManagedExternalRootTx(ctx, tx, params.ProjectID, issue.ID); err != nil {
 			return db.ExternalRootBinding{}, db.Event{}, err
 		}
@@ -430,7 +433,7 @@ func (d *Store) CreateExternalRootBinding(
  WHERE connector_instance=$1 AND external_root_key=$2 ORDER BY id LIMIT 1 FOR SHARE`,
 			params.ConnectorInstance, params.ExternalRootKey).Scan(&historicalIssueID)
 		if historyErr == nil && historicalIssueID != issueID {
-			return db.ExternalRootBinding{}, db.Event{}, db.ErrExternalRootAlreadyBound
+			return db.ExternalRootBinding{}, db.Event{}, &db.ExternalRootHolderError{IssueID: historicalIssueID}
 		}
 		if historyErr != nil && !errors.Is(historyErr, sql.ErrNoRows) {
 			return db.ExternalRootBinding{}, db.Event{}, mapSQLError(historyErr, nil)
@@ -438,8 +441,8 @@ func (d *Store) CreateExternalRootBinding(
 		existingMapping, mappingErr := importMappingBySourceTx(
 			ctx, tx, params.ProjectID, "connector:"+params.ConnectorInstance, "issue", params.ExternalRootKey,
 		)
-		if mappingErr == nil && (existingMapping.IssueID == nil || *existingMapping.IssueID != issueID) {
-			return db.ExternalRootBinding{}, db.Event{}, db.ErrExternalRootAlreadyBound
+		if mappingErr == nil && existingMapping.IssueID != nil && *existingMapping.IssueID != issueID {
+			return db.ExternalRootBinding{}, db.Event{}, &db.ExternalRootHolderError{IssueID: *existingMapping.IssueID}
 		}
 		if mappingErr != nil && !errors.Is(mappingErr, db.ErrNotFound) {
 			return db.ExternalRootBinding{}, db.Event{}, mappingErr
@@ -830,6 +833,9 @@ func (d *Store) ApplyExternalRootProjection(
 	ctx context.Context,
 	params db.ExternalRootProjectionParams,
 ) (db.Issue, *db.Event, bool, error) {
+	// External root state comes from the provider, independent of the caller's
+	// request contribution. The derived context preserves cancellation.
+	ctx = db.WithoutEventTeammate(ctx)
 	if err := db.ValidateExternalRootProjectionParams(params); err != nil {
 		return db.Issue{}, nil, false, err
 	}
@@ -963,6 +969,9 @@ func (d *Store) UpsertExternalCommentProjection(
 	ctx context.Context,
 	params db.ExternalCommentProjectionParams,
 ) (db.Comment, *db.Event, bool, error) {
+	// External comments come from the provider, independent of the caller's
+	// request contribution. The derived context preserves cancellation.
+	ctx = db.WithoutEventTeammate(ctx)
 	if err := db.ValidateExternalCommentProjectionParams(params); err != nil {
 		return db.Comment{}, nil, false, err
 	}
@@ -1159,6 +1168,9 @@ func (d *Store) EnsureExternalRootLifecycleRequest(
 	if err := db.ValidateExternalRootLifecycleRequestParams(params); err != nil {
 		return db.Comment{}, nil, false, err
 	}
+	// External lifecycle state comes from the provider, independent of the caller's
+	// request contribution. The derived context preserves cancellation.
+	ctx = db.WithoutEventTeammate(ctx)
 	return retryExternalRootWrite3(ctx, d, func() (db.Comment, []db.Event, bool, error) {
 		tx, err := d.BeginTx(ctx, &sql.TxOptions{Isolation: sql.LevelSerializable})
 		if err != nil {
@@ -1426,7 +1438,8 @@ func (d *Store) ResumeExternalRootBinding(
 	params db.ExternalRootActionParams,
 ) (db.ExternalRootBinding, db.Event, error) {
 	return d.externalRootAction(ctx, params, "resumed", "issue.external_root_resumed", `
- enabled=1, paused_reason='', next_attempt_at=NULL, updated_at=?`)
+ enabled=1, paused_reason='', next_attempt_at=NULL, last_error='', last_error_at=NULL,
+ consecutive_failures=0, updated_at=?`)
 }
 
 func (d *Store) UnbindExternalRootBinding(
@@ -1811,7 +1824,7 @@ ON CONFLICT(source, external_id, object_type, project_id) DO UPDATE SET
 WHERE import_mappings.issue_id=excluded.issue_id
   AND import_mappings.comment_id=excluded.comment_id
 RETURNING id, source, external_id, object_type, project_id,
-          issue_id, comment_id, link_id, label, source_updated_at, imported_at`,
+          issue_id, comment_id, link_id, label, source_updated_at, imported_at, source_snapshot`,
 		mapping.Source, mapping.ExternalID, mapping.ObjectType, mapping.ProjectID,
 		mapping.IssueID, mapping.CommentID, mapping.LinkID, mapping.Label, sourceUpdatedAt))
 	if errors.Is(err, db.ErrNotFound) {
@@ -1866,6 +1879,9 @@ func (d *Store) ApplyExternalFieldProjection(
 			return db.Issue{}, nil, false, fmt.Errorf("validate %q: %w", key, err)
 		}
 	}
+	// External field values come from the provider, independent of the caller's
+	// request contribution. The derived context preserves cancellation.
+	ctx = db.WithoutEventTeammate(ctx)
 	return retryExternalRootWrite3(ctx, d, func() (db.Issue, *db.Event, bool, error) {
 		tx, err := d.BeginTx(ctx, &sql.TxOptions{Isolation: sql.LevelSerializable})
 		if err != nil {
@@ -1889,7 +1905,7 @@ func (d *Store) ApplyExternalFieldProjection(
 		if err := ensureProjectWritableTx(ctx, tx, issue.ProjectID); err != nil {
 			return db.Issue{}, nil, false, err
 		}
-		updated, diff, err := patchedMetadata(issue.Metadata, params.Patch)
+		updated, diff, err := patchAndDiffMetadata(issue.Metadata, params.Patch)
 		if err != nil {
 			return db.Issue{}, nil, false, err
 		}
@@ -1905,11 +1921,7 @@ func (d *Store) ApplyExternalFieldProjection(
  SET metadata=$1, revision=$2, updated_at=$3 WHERE id=$4`, string(updated), newRevision, updatedAt, issue.ID); err != nil {
 			return db.Issue{}, nil, false, mapSQLError(err, nil)
 		}
-		payload, err := json.Marshal(struct {
-			Diff        map[string]metadataKeyDiffPayload `json:"diff"`
-			RevisionNew int64                             `json:"revision_new"`
-			UpdatedAt   string                            `json:"updated_at"`
-		}{Diff: diff, RevisionNew: newRevision, UpdatedAt: updatedAt})
+		payload, err := db.MarshalIssueMetadataUpdatePayload(diff, newRevision, updatedAt)
 		if err != nil {
 			return db.Issue{}, nil, false, fmt.Errorf("marshal external field projection event: %w", err)
 		}
@@ -2175,7 +2187,8 @@ ON CONFLICT(binding_id, mapping_id) DO UPDATE SET
 			if err != nil {
 				return db.ExternalFieldState{}, nil, err
 			}
-			inserted, err := d.insertEventTx(ctx, tx, eventInsert{
+			// The provider owns the conflict, so the request teammate did not author it.
+			inserted, err := d.insertEventTx(db.WithoutEventTeammate(ctx), tx, eventInsert{
 				ProjectID: issue.ProjectID, ProjectUID: issue.ProjectUID, ProjectName: projectName,
 				IssueID: &issue.ID, IssueUID: &issue.UID,
 				Type: "issue.external_field_conflicted", Actor: eventActor, Payload: payload,

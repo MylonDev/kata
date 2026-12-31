@@ -116,6 +116,10 @@ var (
 	// Force on the only remaining alias for a project.
 	ErrAliasIsLast = errors.New("alias is the last alias for its project")
 
+	// ErrProjectNameExists is returned when a rename asks for a name that
+	// another active or archived project holds.
+	ErrProjectNameExists = errors.New("project name already exists")
+
 	// ErrProjectMergeSameProject is returned when source and target are the
 	// same project row.
 	ErrProjectMergeSameProject = errors.New("cannot merge a project into itself")
@@ -147,7 +151,40 @@ var (
 	// ErrProjectMergeAccessPolicy is returned when a source project restricted
 	// to teams would merge into a target with a different access policy.
 	ErrProjectMergeAccessPolicy = errors.New("project merge access policy")
+
+	// ErrProjectMergeCronPassover is returned when a source job's discard
+	// cutoff is unreadable, so the merge could not carry it to the target.
+	ErrProjectMergeCronPassover = errors.New("project merge cron passover")
 )
+
+// CronPassoverMergeError names the unreadable source cutoff that refused a
+// merge: one job's cutoff, or the project-wide cutoff that applies to it.
+type CronPassoverMergeError struct {
+	SourceProject string
+	JobUID        string
+	ProjectWide   bool
+}
+
+func (e *CronPassoverMergeError) Error() string {
+	if e.ProjectWide {
+		return fmt.Sprintf("project %s has an invalid project-wide discard cutoff", e.SourceProject)
+	}
+	return fmt.Sprintf("job %s in project %s has an invalid discard cutoff", e.JobUID, e.SourceProject)
+}
+
+// Unwrap lets callers match ErrProjectMergeCronPassover.
+func (e *CronPassoverMergeError) Unwrap() error { return ErrProjectMergeCronPassover }
+
+// CronPauseMergeError refuses a merge from a project whose cron is paused into
+// one whose cron is not, because the source's enabled jobs would start.
+type CronPauseMergeError struct {
+	SourceProject string
+	TargetProject string
+}
+
+func (e *CronPauseMergeError) Error() string {
+	return fmt.Sprintf("cron is paused in project %s but not in project %s, so the merge would start its enabled jobs", e.SourceProject, e.TargetProject)
+}
 
 // Issue sync sentinels.
 var (
@@ -160,8 +197,13 @@ var (
 	ErrIssueSyncAlreadyRunning = errors.New("issue sync already running")
 
 	// ErrIssueSyncProjectAlreadyBound is returned when a project is already
-	// bound to a different provider source.
-	ErrIssueSyncProjectAlreadyBound = errors.New("issue sync project already bound")
+	// bound to a different source for the same provider.
+	ErrIssueSyncProjectAlreadyBound = errors.New("issue sync provider already bound to another source")
+
+	// ErrIssueSyncSourceInUse is returned when another binding on the project
+	// already has the source key. Import mappings name a source by project and
+	// source key only, so two bindings cannot share one.
+	ErrIssueSyncSourceInUse = errors.New("another issue sync binding on this project already uses this source")
 
 	// ErrIssueSyncFederationBinding is returned when issue sync conflicts with
 	// a federation spoke binding. Issue sync may run on federation hubs.
@@ -320,7 +362,9 @@ var (
 	ErrFederationProjectNotEmpty = errors.New("federation attachment requires an empty project")
 )
 
-// LinkServerMismatchError identifies projects that cannot sync a link.
+// LinkServerMismatchError identifies projects that cannot sync a link. From is
+// a spoke project of the link, and To is the project the message asks to
+// connect to From's hub. Neither field gives the link direction.
 type LinkServerMismatchError struct {
 	From, To string
 }
@@ -385,6 +429,17 @@ type ProjectFederatedError struct {
 
 func (e *ProjectFederatedError) Error() string {
 	return fmt.Sprintf("project is federated (role=%s)", e.Role)
+}
+
+// ProjectMergeUIDCollisionError identifies the existing object that prevents
+// a project snapshot from being merged into the target.
+type ProjectMergeUIDCollisionError struct {
+	Kind string
+	UID  string
+}
+
+func (e *ProjectMergeUIDCollisionError) Error() string {
+	return fmt.Sprintf("project merge refused: %s UID %q already exists", e.Kind, e.UID)
 }
 
 // ProjectMergeImportMappingCollision identifies one import mapping identity
@@ -484,3 +539,11 @@ func (e *FederationProjectNotEnrolledError) Error() string {
 }
 
 func (e *FederationProjectNotEnrolledError) Unwrap() error { return e.Err }
+
+// ExternalRootHolderError identifies the issue that owns a tracker issue's history.
+type ExternalRootHolderError struct {
+	IssueID int64
+}
+
+func (e *ExternalRootHolderError) Error() string { return ErrExternalRootAlreadyBound.Error() }
+func (e *ExternalRootHolderError) Unwrap() error { return ErrExternalRootAlreadyBound }

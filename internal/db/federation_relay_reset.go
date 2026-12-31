@@ -147,13 +147,8 @@ type RelayResetBootstrapStore interface {
 // WithRelayRequestedEpoch carries the peer's requested namespace, never authority.
 // Native storage validates it against the live grant and a retained checkpoint.
 func WithRelayRequestedEpoch(ctx context.Context, epoch int64) context.Context {
-	return context.WithValue(ctx, relayRequestedEpochKey{}, epoch)
+	return context.WithValue(ctx, RelayRequestedEpochKey{}, epoch)
 }
 
-type relayRequestedEpochKey struct{}
-
-// RelayRequestedEpoch returns the requested namespace, never an authorization grant.
-func RelayRequestedEpoch(ctx context.Context) int64 {
-	epoch, _ := ctx.Value(relayRequestedEpochKey{}).(int64)
-	return epoch
-}
+// RelayRequestedEpochKey is the context key of WithRelayRequestedEpoch.
+type RelayRequestedEpochKey struct{}

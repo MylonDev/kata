@@ -1,5 +1,7 @@
 import { authorName } from '@kenn-io/kata-ui'
 
+import { buildAttentionGroups, type AttentionViewer } from './attention'
+import type { UISnapshot } from '../state/snapshot'
 import { localDateString } from './dates'
 import type {
   KataProjectSummary,
@@ -15,6 +17,7 @@ interface BuildKataTaskViewOptions {
   projects: KataProjectSummary[]
   today?: string
   fetched_at?: string
+  viewer?: AttentionViewer | undefined
 }
 
 type ProjectLookup = Map<string, KataProjectSummary>
@@ -63,11 +66,13 @@ export function closedReasonLabel(reason: KataTaskSummary['closed_reason']): str
   }
 }
 
-export function scheduledDate(issue: KataTaskSummary): string | undefined {
+type TaskDates = Pick<KataTaskSummary, 'scheduled_on_date' | 'deadline_on_date' | 'metadata'>
+
+export function scheduledDate(issue: TaskDates): string | undefined {
   return issue.scheduled_on_date ?? issueDate(issue.metadata.scheduled_on)
 }
 
-export function deadlineDate(issue: KataTaskSummary): string | undefined {
+export function deadlineDate(issue: TaskDates): string | undefined {
   return issue.deadline_on_date ?? issueDate(issue.metadata.deadline_on)
 }
 
@@ -79,7 +84,7 @@ export function deadlineDate(issue: KataTaskSummary): string | undefined {
  */
 export function kataViewIncludesDates(
   view: KataTaskViewName,
-  issue: KataTaskSummary,
+  issue: TaskDates,
   today: string,
 ): boolean {
   if (view === 'scheduled') return Boolean(scheduledDate(issue) || deadlineDate(issue))
@@ -90,20 +95,35 @@ export function kataViewIncludesDates(
   return true
 }
 
+export function newestTopLevel(page: UISnapshot, inbox: boolean): UISnapshot | undefined {
+  const today = localDateString()
+  const hidden = new Set<string>()
+  for (const link of page.collection_links) {
+    if (link.type !== 'parent' || link.to_status !== 'open') continue
+    hidden.add(link.from_issue_uid)
+  }
+  const collection = page.collection.filter(
+    (issue) => !hidden.has(issue.uid) && (!inbox || kataViewIncludesDates('inbox', issue, today)),
+  )
+  return collection.length ? { ...page, collection } : undefined
+}
+
+const defaultCollator = new Intl.Collator()
+
 function compareIssues(a: KataTaskSummary, b: KataTaskSummary): number {
   const ap = a.priority ?? Number.MAX_SAFE_INTEGER
   const bp = b.priority ?? Number.MAX_SAFE_INTEGER
   if (ap !== bp) return ap - bp
-  const title = a.title.localeCompare(b.title)
+  const title = defaultCollator.compare(a.title, b.title)
   if (title !== 0) return title
-  return a.uid.localeCompare(b.uid)
+  return defaultCollator.compare(a.uid, b.uid)
 }
 
 // Issues without a deadline sort after those with one.
 function compareByDeadline(a: KataTaskSummary, b: KataTaskSummary): number {
   const ad = deadlineDate(a) ?? '9999-12-31'
   const bd = deadlineDate(b) ?? '9999-12-31'
-  if (ad !== bd) return ad.localeCompare(bd)
+  if (ad !== bd) return defaultCollator.compare(ad, bd)
   return compareIssues(a, b)
 }
 
@@ -130,9 +150,9 @@ function groupByProject(issues: KataTaskSummary[], projects: ProjectLookup): Kat
   return [...groups.values()]
     .map((group) => ({ ...group, issues: [...group.issues].sort(compareIssues) }))
     .sort((a, b) => {
-      const title = a.title.localeCompare(b.title)
+      const title = defaultCollator.compare(a.title, b.title)
       if (title !== 0) return title
-      return a.id.localeCompare(b.id)
+      return defaultCollator.compare(a.id, b.id)
     })
 }
 
@@ -300,6 +320,9 @@ export function buildKataTaskView(options: BuildKataTaskViewOptions): KataTaskVi
       break
     case 'logbook':
       groups = buildLogbook(options.issues, today)
+      break
+    case 'attention':
+      groups = buildAttentionGroups(options.issues, options.viewer)
       break
   }
 

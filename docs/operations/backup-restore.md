@@ -1,20 +1,31 @@
 ---
 title: Backup and restore
 description: Back up, restore, and move Kata data safely with JSONL export and import workflows.
-last_edited: 2026-11-20
+last_edited: 2026-12-30
 ---
 
 # Backup and restore
 
-`kata export` writes your host-local database to JSONL. Because it is an
-offline storage operation rather than a remote-daemon API, passing
-`KATA_SERVER`, a remote workspace target, or `--daemon` makes it fail before
-opening any local database. Run exports on the daemon host with that daemon's
-storage configuration. Use `kata import` to rebuild a database from that file
-or add one scoped project snapshot to an existing database. These commands
-cover backups, selective project restores, machine moves, and schema cutovers.
+Run `kata export` on the daemon host to write a JSONL backup. Export reads
+storage directly and refuses `--daemon`, workspace profiles, and remote
+targets such as `KATA_SERVER`. If a local profile is active,
+[select the database explicitly](../reference/cli.md#backup-and-import)
+with `KATA_DSN` or the legacy `KATA_DB`.
+
+For PostgreSQL, export uses the caller's environment and `KATA_HOME`
+configuration. With an active local profile, you must also set
+`KATA_POSTGRES_SCHEMA` to select the schema to back up. Use
+`KATA_POSTGRES_SCHEMA=kata` for the default schema.
+
+Use `kata import` to rebuild a database from a backup or add one scoped
+project snapshot to an existing database.
 
 ## Use JSONL exports
+
+Back up Docbank separately before moving or deleting the original data.
+Kata exports references to attached files, but the files stay in Docbank.
+If the exported issues have attachments, `kata export` prints the count
+to stderr unless you use `--quiet`.
 
 Do not copy `~/.kata/kata.db` while the daemon is running. Kata uses SQLite WAL
 mode, so recent writes can live in `kata.db-wal`; a plain file copy can look
@@ -56,10 +67,15 @@ database that is already damaged.
 
 ## Slow or interrupted upgrade startup
 
-SQLite in-place upgrades from schemas 41 through 52 to 53 add the missing
+SQLite in-place upgrades from schema 41 to the current schema add the missing
 indexes and the empty MCP Events subscriptions table inside the existing
 database in one transaction. The step to 51 also drops the payload-derived
-issue history index. Leave free space for the new indexes, their WAL pages, and
+issue history index, and the step to 59 rebuilds `cron_runs`, copying its rows, without
+the status constraint and adds an index for skipped runs. The step to 69
+scans the event log once to index historical close messages. The step to 74
+rebuilds the full-text indexes for issues, comments, and close messages, so it
+takes longer on large databases. Stop older
+daemons before upgrading. Leave space for the new indexes, their WAL pages, and
 temporary sort files. These upgrades keep no `kata.db.bak.*` backup. If a
 transaction is interrupted or fails, the old schema version stays intact and
 the next start retries. If you need to return to an older binary, take a backup
@@ -107,9 +123,9 @@ files and reports both errors so you can recover the original source. A
 current-schema source with unexpected temp files also needs inspection;
 standalone cutover does not guess which side of an interrupted swap to use.
 
-Never delete or move the original database's own WAL or SHM files by hand,
-because they may contain committed data. Cutover checkpoints the source WAL before
-export and again before swapping files. If a checkpoint is busy or source WAL
+During an upgrade, never delete or move the original database's own WAL or SHM
+files by hand, because they may contain committed data. Cutover checkpoints the
+source WAL before export and again before swapping files. If a checkpoint is busy or source WAL
 or SHM sidecars remain after closing its connection, cutover refuses
 replacement; stop all other database users and retry. Both the upgraded
 database and its rollback backup therefore include committed source WAL state,
@@ -184,22 +200,35 @@ signing secrets.
 
 ## Scheduled backups
 
-To run scheduled backups, start an explicit foreground daemon service with
-`KATA_BACKUP_DIR=/data/backups`. It takes an immediate full JSONL snapshot and
-another every `24h`. Set `KATA_BACKUP_INTERVAL` and `KATA_BACKUP_RETAIN` to
-positive Go durations such as `6h` and `720h`. Retention defaults to `720h`, or
-30 days. You can configure the same settings in `config.toml`:
+In Settings, open Backups to choose a folder, how often backups run, and how
+many to keep. Save applies the schedule at once; the window stays open. Leave
+the folder blank to turn scheduled backups off while keeping the interval and
+retention policy.
+When the service environment sets the backup variables below, these controls
+are read-only. Run `kata daemon restart` after editing `config.toml` by hand.
+With backups enabled, an auto-started daemon stays up between backups; disabling
+backups releases it to shut down when idle.
+
+To configure scheduled backups through the environment, set
+`KATA_BACKUP_DIR=/data/backups`. The daemon takes a full JSONL snapshot shortly
+after startup (or right away when you save a new schedule in **Settings**), then
+takes another every `24h`. Set `KATA_BACKUP_INTERVAL` and `KATA_BACKUP_RETAIN`
+to positive Go durations such as `6h` and `720h`. Retention defaults to `720h`
+(30 days), or it can instead be a count of newest backups, including the new
+one. You can configure the same settings in `config.toml`:
 
 ```toml
 [backup]
 dir = "/data/backups"
 interval = "24h"
 retain = "720h"
+# retain = "7"
 ```
 
-Environment settings override the matching config keys. Without `dir`, the
-section must be empty and scheduling is disabled. A partially configured
-schedule or an invalid duration stops startup.
+Environment settings override the matching config keys, and an invalid duration
+stops startup. Without `dir`, scheduling is disabled, though the interval and
+retention can remain configured. Each daemon creates its owner-only storage
+subdirectory when its schedule starts.
 
 Kata exports all projects, including soft-deleted rows, through the same
 consistent snapshot exporter as `kata export`. Exports run serially, and each
@@ -207,9 +236,9 @@ file is published atomically with mode `0600` in an owner-only subdirectory
 named for the database's storage identity. Retention uses the UTC timestamp in
 Kata's backup filenames and removes only old regular backup files in that
 subdirectory, leaving unrelated files, symlinks, and other databases'
-subdirectories untouched. If an export fails, Kata keeps earlier backups, logs
-the error, and retries at the next interval. During shutdown, Kata cancels and
-joins the worker before closing storage.
+subdirectories untouched. If a backup fails, Kata keeps earlier backups, shows
+the error in Settings, logs it, and retries at the next interval. During
+shutdown, Kata cancels and joins the worker before closing storage.
 
 JSONL backups hold database state, including database-managed tokens, but they
 do not include `config.toml`, mounted secrets, or the generated `auth-token`
@@ -219,15 +248,92 @@ against volume loss.
 
 ## Restore
 
-To restore into a fresh SQLite database file, run:
+To return a SQLite database to a full backup, replace its contents while the
+daemon is stopped. This discards everything that isn't in the backup. For a
+single-project export, [merge it](#merge-a-single-project-snapshot) instead;
+merging can add a project that's missing from the database but can't roll back
+one that's already there.
+
+First, make sure the commands act on the database you want to replace:
+
+- **Default database:** the commands below replace `kata.db` in the current
+  `KATA_HOME`, or in `~/.kata` when it is unset.
+- **Another database:** if `KATA_DSN`, `KATA_DB`, or `[storage].dsn` is set,
+  change `--target` to the path of the
+  [database it selects](../reference/configuration.md#database-selection).
+- **Local daemon profile:** the commands ignore the
+  [profile](local-daemon-profiles.md) that a workspace selects. To restore a
+  profile's database, open a new terminal, clear the overrides, and select its
+  home. Close that terminal after the restore. In Bash/Zsh, run
+  `unset KATA_DSN KATA_DB` and
+  `export KATA_HOME=/absolute/profile-home`. In PowerShell, run
+  `Remove-Item Env:KATA_DSN, Env:KATA_DB -ErrorAction SilentlyContinue` and
+  `$env:KATA_HOME = "C:/absolute/profile-home"`. If the profile's `config.toml`
+  sets `[storage].dsn`, change `--target` as above.
+
+On a new machine or home, the restored database needs the keys it was backed up
+with. A daemon that has already run there may have created its own, and those
+won't work. With the daemon stopped:
+
+1. Run `kata daemon diagnose --json`. Check that `home` is the home you're
+   restoring into, and note `storage_id`. If `home` is missing or different,
+   another daemon is selected. Clear `KATA_SERVER`, remove `active_daemon` from
+   that home's `config.toml` for now, and run the command again from a folder
+   whose workspace doesn't select a server or profile.
+2. In `<KATA_HOME>/runtime/<storage-id>/`, move any existing
+   `federation-root.key` and `mcp-events.key` to another folder. Create the
+   storage folder if it doesn't exist.
+3. Copy the keys there from their [separate backup](#full-backup) and run
+   `chmod 600` on them.
+
+If systemd starts the daemon through
+[socket activation](socket-activation.md#restart-stop-and-upgrade),
+`kata daemon stop` refuses. Stop its socket and service with `systemctl`, run
+only the `kata import` command below, and then start the socket again.
+
+In Bash/Zsh, run:
 
 ```sh
-kata import --input backups/kata-20260531.jsonl --target ~/.kata/restored.db
+kata daemon stop &&
+  kata import --force --input backups/kata-20260531.jsonl --target "${KATA_HOME:-$HOME/.kata}/kata.db" &&
+  kata daemon start
 ```
 
+In PowerShell, run:
+
+```powershell
+$kataHome = if ($env:KATA_HOME) { $env:KATA_HOME } else { "$HOME/.kata" }
+kata daemon stop
+if ($LASTEXITCODE -eq 0) { kata import --force --input backups/kata-20260531.jsonl --target "$kataHome/kata.db" }
+if ($LASTEXITCODE -eq 0) { kata daemon start }
+```
+
+If the import fails because the database is damaged (for example,
+`file is not a database`), move `kata.db`, `kata.db-wal`, and `kata.db-shm` (whichever
+exist) together into another folder, then run the commands again. If you
+changed `--target`, move that file and its `-wal` and `-shm` files instead. If
+the database path is a symlink, leave the link, move the file it points to and
+that file's `-wal` and `-shm` files, and set `--target` to that file's original
+path, because import can't create a database through a link.
+
+To restore into a separate copy, omit `--force` and choose a new path.
+Import checks for a running daemon in the current `KATA_HOME` before it
+checks `--target`. If the source daemon needs to stay up, use a separate
+idle home and a fresh SQLite path:
+
+```sh
+KATA_HOME="$HOME/.kata-restore" kata import --input backups/kata-20260531.jsonl --target "$PWD/restored.db"
+```
+
+Do not use another home to replace a database that is in use.
 The target must not exist unless you pass `--force`. To switch to the restored
-database, stop the daemon, point `KATA_DSN` or `KATA_DB` at the restored file
-or move it into `KATA_HOME` as `kata.db`, and then restart.
+database, stop the daemon, set `[storage].dsn` in `<KATA_HOME>/config.toml` to
+the restored file's absolute path, and remove any `KATA_DSN` or `KATA_DB`
+setting (they override it). The storage ID changes with the path, so copy any
+`federation-root.key` and `mcp-events.key` from the old `runtime/<storage-id>/`
+to the new one (create it if needed). To get the new ID, run
+`kata daemon diagnose --json` and check `home` first, as in step 1 of the key
+instructions above. Then start the daemon.
 
 Without `--merge`, `kata import` replaces the target contents with the input
 snapshot instead of adding records to an existing database.
@@ -235,7 +341,7 @@ snapshot instead of adding records to an existing database.
 For SQLite, `--force` replaces an existing current-schema database in one
 transaction while keeping its file identity. It refuses an existing target with
 an older or unknown schema version without upgrading or modifying it; restore
-to a fresh path with the command above, or explicitly upgrade the existing
+into a separate copy as described above, or explicitly upgrade the existing
 target separately before retrying. Orphan `-wal` or `-shm` files also cause a
 refusal, so recover or remove that file set explicitly or choose a fresh
 destination. A destination that appears after import starts is never
@@ -286,6 +392,14 @@ snapshot or `pg_dump` archive is your exact-version rollback artifact. For the
 split-role upgrade and restore ordering, see
 [PostgreSQL operations](postgres.md).
 
+### Reconnect spokes after restoring a hub
+
+A relay directly connected to a restored root hub resends acknowledged edits the backup lost, even when the relay is several resets ahead of the root. During recovery, `kata federation status` reports `root hub lost ... acknowledged relay edits; resending`. Recovery continues automatically on the next sync. A checkpoint that omits a retained receipt stays pending until the author relay recovers that edit. If the author relay is gone, `kata federation bridge disconnect --local-only` keeps the sibling's content locally. A reused receipt position can temporarily remove creator verification until the root accepts the edit again. Upgrade the root and relays together: an older relay can lose an edit when it installs a checkpoint after a receipt position is reused.
+
+After restoring a hub, [leave and rejoin](federation.md#rejoining-after-a-leave) every legacy direct spoke with fresh enrollment authority, even if it shows no error. A spoke whose cursor is ahead of the restored hub reports `federation_cursor_ahead` until the hub catches up. The same error appears while a hub finishes replaying an interrupted replica reset from an older release; there, let the hub complete a successful sync, then retry. If the hub catches up before the pull, including through the spoke's own pushes, the spoke can miss events written after the restore without reporting an error. Omit `--adopt-existing` if the printed join command includes it. Edits lost from the hub remain on the spoke and are not sent back.
+
+The hub may refuse an edit to a task the restore removed with `references unknown issue`, before or after rejoining. This quarantines the push and holds later edits. Run `kata federation quarantine list`, then `kata federation quarantine show <id>` to inspect the batch. To resume later edits, run `kata federation quarantine skip <id> --confirm "SKIP FEDERATION BATCH <id>" --reason "..."`. Skipping drops the whole batch from the hub, including unrelated edits in it; those edits remain on the spoke.
+
 ## Make an independent copy of a federated hub
 
 To copy a hub's data for a rehearsal or a move to a different hub, use
@@ -328,13 +442,44 @@ applies, storing task timestamps at millisecond precision.
 
 The copy strips federation bindings, enrollments, root pins and signed
 provenance, root-key transitions, relay delivery and reset metadata, pending
-attribution state, sync status, quarantine, and live or pending claims. It also
-removes the API-token creation and revocation events that ordinary restore uses
-to rebuild token authority. Exporting the copy and restoring that export cannot
-bring back those source authorities or tokens. Task claim history
-remains, though old claims cannot lock work in the copy. As in an ordinary
-restore, issue-sync bindings stay disabled and external-root bindings stay
-paused.
+attribution state, sync status, quarantine, federation write leases, and pending
+lease requests. It also removes the API-token creation and revocation events
+that ordinary restore uses to rebuild token authority. Exporting the copy and
+restoring that export cannot bring back those source authorities or tokens.
+As in an ordinary restore, issue-sync bindings stay disabled and external-root
+bindings stay paused.
+
+The copy keeps assignment history and the owner recorded on each issue.
+A local `kata claim --ttl 2h` sets an assignment with an absolute deadline
+(`assignment_expires_on`). Until that original deadline, the issue stays out of
+`kata ready --unowned` and another worker's `kata claim --if-unowned` fails.
+
+To release the assignment early in the SQLite copy only, use the copy home
+printed above. Replace `sample#abc4` and `alice` with the issue and its expected
+owner. Replace `bob` with the operator's identity for the audit trail, since
+`env -i` removes `USER`. If the owner has changed, `--expect-owner` prevents
+clearing the new assignment.
+Run the command outside any directory that has a `.kata.local.toml` file.
+
+```sh
+copy_home=/absolute/path/to/copy
+copy_kata() (
+  cd / && env -i PATH="$PATH" HOME="$HOME" KATA_HOME="$copy_home" \
+    KATA_DB="$copy_home/kata.db" kata "$@"
+)
+copy_kata unassign sample#abc4 --expect-owner alice --as bob
+```
+
+For a Postgres copy, replace `KATA_DB` inside `env -i` with `KATA_DSN` for the
+copy's runtime DSN, `KATA_POSTGRES_SCHEMA` for its schema,
+`KATA_POSTGRES_SCHEMA_MODE=validate`, and `KATA_POSTGRES_SCHEMA_OWNER` for its
+schema owner as in [PostgreSQL operations](postgres.md#configure-the-runtime).
+The unassign command can start the copy's daemon. To stop it after rehearsal,
+use the same function.
+
+```sh
+copy_kata daemon stop
+```
 
 Keep the new home separate. Do not copy the source's daemon configuration,
 credential files, or environment into it, because those live outside the JSONL
@@ -428,9 +573,11 @@ If another project already uses the imported name, Kata assigns the next
 available suffix, such as `example-project-2`.
 
 If an imported project or object UID already exists, Kata refuses the import
-without modifying the target. As a result, re-importing the same snapshot is
-not an incremental refresh. When restoring several projects, run one merge per
-scoped snapshot.
+without modifying the target. The error names the colliding UID and exits
+with status 5 (conflict). With `--json`, the error code is
+`project_merge_uid_conflict`. Re-importing the same snapshot is not an
+incremental refresh. When restoring several projects, run one merge per scoped
+snapshot.
 
 ### Links between merged projects
 
@@ -484,3 +631,33 @@ again with credentials for the target environment.
 reading a file or building a separate database, it drives the `bd` CLI and
 merges issues into the current Kata project. For prerequisites and the field
 mapping, see [Migrating from Beads](../guide/migrating-from-beads.md).
+
+## Restore with published issues
+
+Issue publication adds a local recovery journal. JSONL exports omit this journal
+and imports ignore injected journal records, though exported mappings still
+identify publications attached before the backup. A raw database snapshot
+contains only the state present when that snapshot was taken.
+
+Restoring older data cannot undo remote creations, and Kata cannot universally
+prevent duplicates after a rollback that erased a publication or its mapping.
+
+1. Before raw database replacement, stop every daemon using the target database.
+   Keep provider credentials unavailable during the first restored startup so
+   scheduled sync cannot run before reconciliation.
+2. Disable each restored provider binding in its project with
+   `kata sync <provider> disable`, and restore credential access only after the
+   bindings are disabled.
+3. Inspect upstream objects created since the backup. For each confirmed
+   publication whose native issue exists in the restored project, attach its
+   identity with `kata sync <provider> publish <issue-ref> --adopt <remote-id>`.
+   Adoption requires the same source and does not create another object. If the
+   native issue is absent or ownership conflicts, reconcile the records before
+   continuing.
+4. Resolve any retained pending attempts with the
+   [publication recovery commands](../reference/cli.md#recover-an-uncertain-result).
+   Re-enable bindings only after reconciliation, then resume ordinary sync and
+   new publications.
+
+A live unresolved attempt also blocks destructive in-place JSONL replay.
+Resolve that attempt before replay, and do not discard the journal to bypass it.

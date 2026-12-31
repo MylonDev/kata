@@ -5,17 +5,17 @@ import (
 	"encoding/json/v2"
 	"fmt"
 	"net/url"
-	"regexp"
 	"slices"
 	"strings"
 	"time"
 	"unicode"
 
 	"go.kenn.io/kata/internal/db"
+	"go.kenn.io/kata/internal/lazyre"
 )
 
-var uuidPattern = regexp.MustCompile(`^(?:[0-9a-fA-F]{32}|[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12})$`)
-var locatorSuffixPattern = regexp.MustCompile(`(?:^|-)([0-9a-fA-F]{32}|[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12})$`)
+var uuidPattern = lazyre.New(`^(?:[0-9a-fA-F]{32}|[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12})$`)
+var locatorSuffixPattern = lazyre.New(`(?:^|-)([0-9a-fA-F]{32}|[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12})$`)
 
 func canonicalID(value string) (string, error) {
 	if !uuidPattern.MatchString(value) {
@@ -378,7 +378,8 @@ func ValidateReenable(previous, next Config) error {
 		return fmt.Errorf("notion source and selected mapping IDs cannot change on re-enable")
 	}
 	if previous.CompleteGroupID != "" {
-		initialTodo := previous.TodoGroupID == "" && next.StatusSync == "two-way"
+		// Publication needs an initial open target even when status sync remains one-way.
+		initialTodo := previous.TodoGroupID == ""
 		if previous.CompleteGroupID != next.CompleteGroupID || (previous.TodoGroupID != next.TodoGroupID && !initialTodo) {
 			return fmt.Errorf("notion selected workflow group IDs cannot change on re-enable")
 		}

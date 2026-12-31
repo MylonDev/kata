@@ -1,7 +1,6 @@
 package tui
 
 import (
-	"context"
 	"encoding/json/jsontext"
 	"encoding/json/v2"
 	"errors"
@@ -14,6 +13,7 @@ import (
 	"github.com/charmbracelet/x/ansi"
 	kataapi "go.kenn.io/kata/internal/api"
 	"go.kenn.io/kata/internal/db"
+	"go.kenn.io/kata/internal/tui/tuiclient"
 	"go.kenn.io/kit/tui/helplayout"
 	"go.kenn.io/kit/tui/termtext"
 )
@@ -48,6 +48,9 @@ func (m Model) routeCronJobKey(key string, lines []cronLine, cursor int) (Model,
 	if !m.cronJobsScope() || m.cron.data == nil {
 		return m, nil, false
 	}
+	if m.cron.action != nil {
+		return m, nil, true
+	}
 	if next, cmd, blocked := m.blockMutation(false); blocked {
 		return next, cmd, true
 	}
@@ -80,6 +83,9 @@ func (m Model) routeCronJobKey(key string, lines []cronLine, cursor int) (Model,
 func (m Model) cronWorkflowChoices() []cronChoice {
 	var out []cronChoice
 	for _, w := range m.cron.data.workflows {
+		if w.DeletedAt != nil {
+			continue
+		}
 		out = append(out, cronChoice{w.UID, w.Name})
 	}
 	return out
@@ -110,10 +116,10 @@ type cronSavedMsg struct {
 func (m Model) cronOpenEdit(uid string, seq uint64) tea.Cmd {
 	api, pid, conn, scope := m.api, m.scope.projectID, m.connGen, m.scopeGen
 	return func() tea.Msg {
-		ctx, cancel := context.WithTimeout(context.Background(), defaultHTTPTimeout)
+		ctx, cancel := tuiclient.RequestContext(api)
 		defer cancel()
-		rec, err := api.ShowCronJob(ctx, pid, uid)
-		return cronEditOpenedMsg{conn: conn, scope: scope, seq: seq, uid: uid, record: rec, err: err}
+		read, err := api.ShowCronJob(ctx, pid, uid)
+		return cronEditOpenedMsg{conn: conn, scope: scope, seq: seq, uid: uid, record: read.Job, err: err}
 	}
 }
 
@@ -125,7 +131,7 @@ func (m Model) cronEditOpened(msg cronEditOpenedMsg) (Model, tea.Cmd) {
 		return m.undoNotice("Could not open the job: "+msg.err.Error(), toastError)
 	}
 	if msg.record.DeletedAt != nil {
-		return m.undoNotice("The job was archived; use the CLI to restore it before editing", toastInfo)
+		return m.undoNotice("Job archived; restore it with x on the Jobs list (a shows archived)", toastInfo)
 	}
 	f, err := cronFormFor(msg.record, m.cronWorkflowChoices())
 	if err != nil {
@@ -159,15 +165,15 @@ func (m Model) cronSaveCmd(f cronForm) tea.Cmd {
 	api, pid, actor := m.api, m.scope.projectID, m.list.actor
 	conn, scope := m.connGen, m.scopeGen
 	return func() tea.Msg {
-		ctx, cancel := context.WithTimeout(context.Background(), defaultHTTPTimeout)
+		ctx, cancel := tuiclient.RequestContext(api)
 		defer cancel()
 		fail := func(err error) tea.Msg { return cronSavedMsg{conn: conn, scope: scope, err: err} }
 		resolved := map[string]string{}
 		for _, r := range f.issueRefs() {
-			detail, err := api.readIssue(ctx, pid, r.ref)
+			detail, err := api.ReadIssue(ctx, pid, r.ref)
 			if err != nil || detail == nil || detail.Issue == nil || detail.Issue.UID == "" {
 				text := fmt.Sprintf("no issue %q in this project", r.ref)
-				var apiErr *APIError
+				var apiErr *tuiclient.APIError
 				if err != nil && (!errors.As(err, &apiErr) || apiErr == nil || apiErr.Status != http.StatusNotFound) {
 					text = err.Error()
 				}
@@ -188,8 +194,8 @@ func (m Model) cronSaveCmd(f cronForm) tea.Cmd {
 			write.ExpectedEventUID, notice = f.expected, "Saved "+name
 		}
 		if err := api.PutCronJob(ctx, pid, f.uid, write); err != nil {
-			if raw, ok := cronConflictCurrent(err); ok {
-				current, readErr := decodeCronJob(raw)
+			if raw, ok := tuiclient.CronConflictCurrent(err); ok {
+				current, readErr := tuiclient.DecodeCronJob(raw)
 				if readErr == nil {
 					_, readErr = cronFormFor(current, f.workflows)
 				}
@@ -240,7 +246,7 @@ func (m Model) routeCronFormKey(msg tea.KeyPressMsg) (Model, tea.Cmd) {
 	f := m.cron.form
 	key := msg.String()
 	if key == "ctrl+c" {
-		return m, tea.Quit
+		return m, m.quitCmd()
 	}
 	if f.saving {
 		return m, nil
@@ -442,8 +448,7 @@ func renderCronForm(m Model) string {
 		title = "Edit " + f.noun() + " · " + sanitizeForLine(f.openedName)
 	}
 	body := []string{
-		renderTitleBar(m.width, m.scope, kataVersion, m.chrome().daemon),
-		cronTabs(m.cron.tab),
+		renderTabHeader(m.width, m.cron.tab, m.scope, kataVersion, m.chrome().daemon),
 		statsLineStyle.Render(padLeftRightInside(title, f.uid, titleBarInnerWidth(m.width))),
 		"",
 	}

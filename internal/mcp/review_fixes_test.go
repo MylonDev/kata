@@ -16,6 +16,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"go.kenn.io/kata/internal/daemon"
+	"go.kenn.io/kata/internal/daemon/httpd"
 	"go.kenn.io/kata/internal/db"
 	"go.kenn.io/kata/internal/db/sqlitestore"
 	"go.kenn.io/kata/internal/storageadmin"
@@ -665,9 +666,14 @@ func TestEventsWaitDeadlineDuringPollReturnsTimeout(t *testing.T) {
 // catalog: the wait_seconds deadline must bound the scope lookup that
 // precedes the stream, not only the stream itself.
 func TestEventsWaitDeadlineBoundsScopeResolution(t *testing.T) {
+	canceled := make(chan struct{}, 1)
 	client := reviewClient(t, func(writer http.ResponseWriter, request *http.Request) {
 		select {
 		case <-request.Context().Done():
+			select {
+			case canceled <- struct{}{}:
+			default:
+			}
 		case <-time.After(10 * time.Second):
 		}
 		http.NotFound(writer, request)
@@ -678,11 +684,14 @@ func TestEventsWaitDeadlineBoundsScopeResolution(t *testing.T) {
 	require.NoError(t, err)
 	handlers := toolHandlers{options: Options{Client: client, LongRunningClient: client, Scope: scope}}
 
-	started := time.Now()
 	_, output, err := handlers.events(t.Context(), nil, EventsInput{Mode: "wait", Project: "spoke-project", WaitSeconds: 1})
 	require.NoError(t, err, "a deadline expiring during scope resolution is the documented timeout outcome")
 	require.True(t, output.TimedOut)
-	require.Less(t, time.Since(started), 5*time.Second, "wait_seconds must bound the scope lookup")
+	select {
+	case <-canceled:
+	case <-time.After(5 * time.Second):
+		t.Fatal("wait_seconds must cancel the scope lookup request")
+	}
 }
 
 func TestScopedFederationStatusRedactsErrorText(t *testing.T) {
@@ -1050,7 +1059,7 @@ func TestEditReportsCommittedMutationWhenLinkChangeScopingFails(t *testing.T) {
 }
 
 func TestEditRelationshipTargetSurvivesScopedProjectNameReuse(t *testing.T) {
-	store, err := sqlitestore.Open(t.Context(), filepath.Join(t.TempDir(), "kata.db"))
+	store, err := sqlitestore.Open(t.Context(), filepath.Join(t.TempDir(), "kata_db"))
 	require.NoError(t, err)
 	t.Cleanup(func() { require.NoError(t, store.Close()) })
 	sourceProject, err := store.CreateProject(t.Context(), "source-project")
@@ -1074,7 +1083,7 @@ func TestEditRelationshipTargetSurvivesScopedProjectNameReuse(t *testing.T) {
 	})
 	require.NoError(t, err)
 
-	daemonServer := daemon.NewServer(daemon.ServerConfig{DB: store, StartedAt: time.Now().UTC()})
+	daemonServer := daemon.NewServer(httpd.Config{DB: store, StartedAt: time.Now().UTC()})
 	t.Cleanup(func() { require.NoError(t, daemonServer.Close()) })
 	var namesReused atomic.Bool
 	daemonHandler := daemonServer.Handler()
@@ -1103,7 +1112,7 @@ func TestEditRelationshipTargetSurvivesScopedProjectNameReuse(t *testing.T) {
 		Client: client, Scope: scope, Actor: "example-agent", Version: "test-version",
 	})
 
-	callWorkflowTool(t, session, "kata.edit", map[string]any{
+	callWorkflowTool(t, session, "kata_edit", map[string]any{
 		"ref": sourceProject.Name + "#" + source.ShortID,
 		"add_blocks": []any{
 			targetProject.Name + "#" + target.ShortID,
@@ -1302,38 +1311,6 @@ func TestEventPeerRedactionDropsShortIDsWithoutUIDs(t *testing.T) {
 	require.NotContains(t, payload, "related_issue_short_id")
 }
 
-func TestShowFiltersLinksOutsideFixedProjectScope(t *testing.T) {
-	client := reviewClient(t, func(writer http.ResponseWriter, request *http.Request) {
-		switch request.URL.Path {
-		case "/api/v1/projects":
-			writeJSON(writer, map[string]any{"projects": []any{
-				projectJSON(1, "01HAAAAAAAAAAAAAAAAAAAAAAA", "spoke-project"),
-				projectJSON(2, "01HBBBBBBBBBBBBBBBBBBBBBBB", "other-project"),
-			}})
-		case "/api/v1/projects/1/issues/spk1":
-			writeJSON(writer, showLinksJSON(
-				showLinkPeerJSON("spoke-project", "in1", "01HCCCCCCCCCCCCCCCCCCCCCCC"),
-				showLinkPeerJSON("other-project", "out1", "01HDDDDDDDDDDDDDDDDDDDDDDD"),
-			))
-		case "/api/v1/issues/01HCCCCCCCCCCCCCCCCCCCCCCC":
-			writeJSON(writer, showByUIDJSON(1, "spoke-project", "in1", "01HCCCCCCCCCCCCCCCCCCCCCCC"))
-		case "/api/v1/issues/01HDDDDDDDDDDDDDDDDDDDDDDD":
-			writeJSON(writer, showByUIDJSON(2, "other-project", "out1", "01HDDDDDDDDDDDDDDDDDDDDDDD"))
-		default:
-			http.NotFound(writer, request)
-		}
-	})
-	scope, err := NewAllowlistScope([]ProjectIdentity{{
-		ID: 1, UID: "01HAAAAAAAAAAAAAAAAAAAAAAA", Name: "spoke-project",
-	}})
-	require.NoError(t, err)
-	handlers := toolHandlers{options: Options{Client: client, Scope: scope}}
-
-	_, output, err := handlers.show(t.Context(), nil, ShowInput{Ref: "spoke-project#spk1"})
-	require.NoError(t, err)
-	require.Equal(t, []LinkSummary{{Type: "related", QualifiedRef: "spoke-project#in1", Status: "open"}}, output.Issue.Links)
-}
-
 // TestShowAuthorizesLinkPeersByImmutableProjectIdentity covers a project
 // rename that reuses a name between the show response and the scope catalog:
 // the peer whose display name matches an in-scope project but whose UID lives
@@ -1354,10 +1331,11 @@ func TestShowAuthorizesLinkPeersByImmutableProjectIdentity(t *testing.T) {
 				showLinkPeerJSON("spoke-project", "out1", reusedNamePeer),
 				showLinkPeerJSON("renamed-project", "in1", renamedScopePeer),
 			))
-		case "/api/v1/issues/" + reusedNamePeer:
-			writeJSON(writer, showByUIDJSON(2, "spoke-project", "out1", reusedNamePeer))
-		case "/api/v1/issues/" + renamedScopePeer:
-			writeJSON(writer, showByUIDJSON(1, "renamed-project", "in1", renamedScopePeer))
+		case "/api/v1/projects/1/issues/01ARZ3NDEKTSV4RRFFQ69G5FAV/graph":
+			writeJSON(writer, showGraphJSON(
+				graphNodeJSON(2, "spoke-project", "out1", reusedNamePeer),
+				graphNodeJSON(1, "renamed-project", "in1", renamedScopePeer),
+			))
 		default:
 			http.NotFound(writer, request)
 		}
@@ -1375,14 +1353,23 @@ func TestShowAuthorizesLinkPeersByImmutableProjectIdentity(t *testing.T) {
 }
 
 func TestShowFailsClosedWhenLinkPeerScopeLookupFails(t *testing.T) {
+	var byUIDCalls atomic.Int32
 	client := reviewClient(t, func(writer http.ResponseWriter, request *http.Request) {
-		switch request.URL.Path {
-		case "/api/v1/projects":
+		switch {
+		case request.URL.Path == "/api/v1/health":
+			writeJSON(writer, map[string]any{"api_schema_version": "0.28.0"})
+		case request.URL.Path == "/api/v1/projects":
 			writeJSON(writer, map[string]any{"projects": []any{
 				projectJSON(1, "01HAAAAAAAAAAAAAAAAAAAAAAA", "spoke-project"),
 			}})
-		case "/api/v1/projects/1/issues/spk1":
-			writeJSON(writer, showLinksJSON(showLinkPeerJSON("spoke-project", "in1", "01HCCCCCCCCCCCCCCCCCCCCCCC")))
+		case request.URL.Path == "/api/v1/projects/1/issues/spk1":
+			writeJSON(writer, showLinksJSON(
+				showLinkPeerJSON("spoke-project", "in1", "01HCCCCCCCCCCCCCCCCCCCCCCC"),
+				showLinkPeerJSON("spoke-project", "in2", "01HDDDDDDDDDDDDDDDDDDDDDDD"),
+			))
+		case strings.HasPrefix(request.URL.Path, "/api/v1/issues/"):
+			byUIDCalls.Add(1)
+			http.Error(writer, "unexpected per-issue lookup", http.StatusInternalServerError)
 		default:
 			http.Error(writer, "daemon unavailable", http.StatusInternalServerError)
 		}
@@ -1396,6 +1383,26 @@ func TestShowFailsClosedWhenLinkPeerScopeLookupFails(t *testing.T) {
 	_, _, err = handlers.show(t.Context(), nil, ShowInput{Ref: "spoke-project#spk1"})
 	require.Error(t, err, "a transient peer lookup failure must not silently publish or drop links")
 	require.NotContains(t, err.Error(), "daemon unavailable", "daemon error bodies must stay redacted")
+
+	_, _, err = handlers.brief(t.Context(), nil, BriefInput{Ref: "spoke-project#spk1"})
+	require.Error(t, err, "restricted brief must also fail closed when peer scope lookup fails")
+	require.NotContains(t, err.Error(), "daemon unavailable", "daemon error bodies must stay redacted")
+
+	unrestricted := toolHandlers{options: Options{Client: client, Scope: NewAllScope()}}
+	_, out, err := unrestricted.brief(t.Context(), nil, BriefInput{Ref: "spoke-project#spk1"})
+	require.NoError(t, err, "unrestricted brief must still return the task when graph lookup fails")
+	require.Equal(t, []LinkSummary{
+		{Type: "related", QualifiedRef: "spoke-project#in1", Status: "open"},
+		{Type: "related", QualifiedRef: "spoke-project#in2", Status: "open"},
+	}, out.Issue.Links)
+	require.Len(t, out.Context.Issues, 2)
+	for index, ref := range []string{"spoke-project#in1", "spoke-project#in2"} {
+		require.Equal(t, "related", out.Context.Issues[index].Kind)
+		require.Equal(t, ref, out.Context.Issues[index].Ref)
+		require.Equal(t, "unavailable", out.Context.Issues[index].Status)
+		require.Empty(t, out.Context.Issues[index].Title)
+	}
+	require.Zero(t, byUIDCalls.Load())
 }
 
 func showLinkPeerJSON(project, ref, uid string) map[string]any {
@@ -1420,10 +1427,20 @@ func showLinksJSON(peers ...map[string]any) map[string]any {
 	return map[string]any{"issue": issue, "labels": []any{}, "comments": []any{}, "links": links}
 }
 
-func showByUIDJSON(projectID int64, projectName, shortID, uid string) map[string]any {
-	issue := issueJSON(projectID, projectName, shortID)
-	issue["uid"] = uid
-	return map[string]any{"issue": issue, "labels": []any{}, "comments": []any{}, "links": []any{}}
+func graphNodeJSON(projectID int64, projectName, shortID, uid string) map[string]any {
+	node := issueJSON(projectID, projectName, shortID)
+	node["uid"] = uid
+	return node
+}
+
+func showGraphJSON(nodes ...map[string]any) map[string]any {
+	return map[string]any{
+		"source_uid": "01ARZ3NDEKTSV4RRFFQ69G5FAV",
+		"depth":      "1",
+		"hide_done":  false,
+		"nodes":      nodes,
+		"edges":      []any{},
+	}
 }
 
 func TestTokenAdministrationRequiresDaemonWideScope(t *testing.T) {
@@ -1479,6 +1496,29 @@ func TestFederationLeaveRequiresPhaseAndCommitConfirmation(t *testing.T) {
 	_, _, err = handlers.federationLeave(t.Context(), nil, FederationLeaveInput{Project: "spoke-project", Phase: "commit"})
 	require.ErrorContains(t, err, `confirm must equal "COMMIT FEDERATION LEAVE spoke-project"`)
 	require.Zero(t, requests.Load())
+}
+
+func TestFederationLeaveUsesLongRunningClient(t *testing.T) {
+	client := reviewClient(t, func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/api/v1/projects" {
+			writeJSON(w, map[string]any{"projects": []any{projectJSON(1, "01HAAAAAAAAAAAAAAAAAAAAAAA", "spoke-project")}})
+			return
+		}
+		http.NotFound(w, r)
+	})
+	longClient := reviewClient(t, func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/api/v1/federation/replicas/1/actions/leave" {
+			http.NotFound(w, r)
+			return
+		}
+		writeJSON(w, map[string]any{"project": projectJSON(1, "01HAAAAAAAAAAAAAAAAAAAAAAA", "spoke-project"), "disposition": "detach", "detached": true})
+	})
+	scope, err := NewBoundScope(ProjectIdentity{ID: 1, Name: "spoke-project"})
+	require.NoError(t, err)
+	handlers := toolHandlers{options: Options{Client: client, LongRunningClient: longClient, Scope: scope, Actor: "worker"}}
+	_, output, err := handlers.federationLeave(t.Context(), nil, FederationLeaveInput{Project: "spoke-project", Phase: "commit", Confirm: "COMMIT FEDERATION LEAVE spoke-project"})
+	require.NoError(t, err)
+	require.True(t, output.Detached)
 }
 
 // An agent whose hub revoke failed after prepare releases that preparation
@@ -1677,15 +1717,17 @@ func TestAllowlistListAndReadyApplyLimitAfterScopedFanout(t *testing.T) {
 			require.NoError(t, err)
 			handlers := toolHandlers{options: Options{Client: client, Scope: scope}}
 
-			var output IssueListOutput
 			if ready {
-				_, output, err = handlers.ready(t.Context(), nil, ReadyInput{Limit: 1})
+				_, output, err := handlers.ready(t.Context(), nil, ReadyInput{Limit: 1})
+				require.NoError(t, err)
+				require.True(t, output.Truncated)
+				require.Equal(t, "hub-project#hub1", output.Issues[0].QualifiedRef)
 			} else {
-				_, output, err = handlers.list(t.Context(), nil, ListInput{Limit: 1})
+				_, output, err := handlers.list(t.Context(), nil, ListInput{Limit: 1})
+				require.NoError(t, err)
+				require.True(t, output.Truncated)
+				require.Equal(t, "hub-project#hub1", output.Issues[0].QualifiedRef)
 			}
-			require.NoError(t, err)
-			require.True(t, output.Truncated)
-			require.Equal(t, "hub-project#hub1", output.Issues[0].QualifiedRef)
 			require.Equal(t, map[bool]int64{true: 0, false: 1}[ready], globalRequests.Load())
 		})
 	}

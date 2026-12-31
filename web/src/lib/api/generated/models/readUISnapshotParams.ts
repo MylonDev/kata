@@ -4,6 +4,10 @@
 import type { ReadUISnapshotRelationshipItem } from './readUISnapshotRelationshipItem.ts'
 
 export type ReadUISnapshotParams = {
+  /**
+   * Version of the list held by the browser when selecting an issue.
+   */
+  list_version?: string
   view?: string
   project_uid?: string
   status?: string[]
@@ -14,7 +18,15 @@ export type ReadUISnapshotParams = {
   selected_issue_uid?: string
   include_graph?: boolean
   include_history?: boolean
+  /**
+   * When true, descendants holds every issue below a collection issue through parent links, at any depth and in any project the principal can read, whatever the view and filters. Issues already in collection are left out.
+   */
+  include_descendants?: boolean
   local_date?: string
   time_zone?: string
   limit?: number
+  /**
+   * When set (1-1000), collection holds every matching open issue but only this many of the most recently closed matching issues, and closed_total counts every matching closed issue. Not accepted for the today, upcoming, deadlines, and delegated views.
+   */
+  closed_limit?: number
 }

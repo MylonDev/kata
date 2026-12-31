@@ -17,7 +17,6 @@ import (
 	"go.kenn.io/kata/pkg/client/generated"
 
 	"go.kenn.io/kata/internal/daemonruntime"
-	kitdaemon "go.kenn.io/kit/daemon"
 )
 
 var errRemoteWebUILoginRequired = errors.New("remote web UI login required")
@@ -82,6 +81,7 @@ func PrepareWebUI(ctx context.Context, opts PrepareWebUIOptions) (PreparedWebUI,
 			return PreparedWebUI{}, err
 		}
 		anonymousClient, err := NewHTTPClientForTarget(ctx, baseURL, TargetAuth{
+			Transport:           resolved.Transport.Anonymous(),
 			TrustPrivateNetwork: prepared.TrustPrivateNetwork,
 			AllowInsecure:       allowInsecure,
 		}, Opts{
@@ -118,12 +118,15 @@ func PrepareWebUI(ctx context.Context, opts PrepareWebUIOptions) (PreparedWebUI,
 func resolveWebUIHostTarget(
 	ctx context.Context, opts PrepareWebUIOptions,
 ) (ResolvedDaemon, error) {
-	if opts.DaemonName != "" {
-		return EnsureResolvedNamed(ctx, opts.DaemonName)
-	}
-	selection, err := InspectSelection(ctx, opts.WorkspaceStart, "")
+	selection, err := InspectSelection(ctx, opts.WorkspaceStart, opts.DaemonName)
 	if err != nil {
 		return ResolvedDaemon{}, err
+	}
+	if selection.Resolved.ConfiguredRemote() && selection.Resolved.UnixSocket != "" {
+		return ResolvedDaemon{}, errors.New("browser access to a configured Unix API socket is not supported; open the daemon's web UI address (kata daemon status on its host shows it) in a browser, or run kata ui --daemon NAME for a catalog entry whose url is HTTP(S)")
+	}
+	if opts.DaemonName != "" {
+		return EnsureResolvedNamed(ctx, opts.DaemonName)
 	}
 	if selection.Profile != nil {
 		return EnsureLocalProfileSelection(ctx, selection)
@@ -140,7 +143,7 @@ func resolveWebUIHostTarget(
 }
 
 func discoverWebRuntimeForBaseURL(ctx context.Context, dataDir, baseURL, address string) (DiscoveredWebRuntime, error) {
-	records, err := (kitdaemon.RuntimeStore{Dir: dataDir}).List()
+	records, err := daemonruntime.ListRuntimeRecords(dataDir)
 	if err != nil {
 		return DiscoveredWebRuntime{}, fmt.Errorf("list daemon runtime records: %w", err)
 	}

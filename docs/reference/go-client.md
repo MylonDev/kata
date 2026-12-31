@@ -1,7 +1,7 @@
 ---
 title: Go client
 description: Connect Go programs to a Kata daemon with the typed client, CLI-compatible daemon discovery, and an in-process test server.
-last_edited: 2026-11-20
+last_edited: 2026-12-29
 ---
 
 # Go client
@@ -41,10 +41,14 @@ if errors.Is(err, client.ErrDaemonUnavailable) {
 1. `KATA_SERVER`.
 2. `[server].url` or `[server].daemon` in the nearest `.kata.local.toml`,
    walking upward from `Workspace`, or from the process working directory
-   when `Workspace` is empty. `[server].daemon` selects a pinned local profile.
+   when `Workspace` is empty. `[server].daemon` selects a configured daemon.
 3. The `active_daemon` catalog entry, which can be a remote or a pinned local
    profile.
 4. The running default local daemon.
+
+Only `Discover` also finds a local daemon from before Kata followed links, one
+that an older Kata started with `KATA_HOME` or the database path reached through
+a link. `kata daemon locate` and other `kata` commands don't find it.
 
 The bearer token comes from the selected source, as it does in the CLI.
 The default local daemon uses `KATA_AUTH_TOKEN`, then the current home's
@@ -62,6 +66,16 @@ start a stopped local daemon for you, set
 `Discover` does not probe configured remotes, even when you select one by name.
 Your first request reports whether the remote is reachable; to check sooner,
 call `api.PingWithResponse(ctx)`.
+
+`KATA_SERVER`, workspace `server.url`, and named
+catalog URLs accept explicit `unix:///absolute/path/daemon.sock` endpoints. Discover does not
+require a runtime record or probe that socket. The first request reports
+reachability. `StartWith` is never used for an explicit endpoint, even when the
+socket is missing.
+
+A local reconnection retains its selected target and credential source. The
+shared internal `http://kata.invalid` request base is not a socket identity;
+it never selects another active target's credentials.
 
 `Discover` finds a PostgreSQL-backed default local daemon from its storage DSN.
 Because client-only programs do not include the PostgreSQL driver, they cannot
@@ -88,10 +102,22 @@ if target, ok := api.Discovered(); ok && target.Remote {
 }
 ```
 
-`Discovered` returns a `client.DiscoveredDaemon` whose `Remote` field is true
-for a configured remote daemon. Kata clients treat a remote daemon as unable to
-read the caller's files, even at a loopback address, and resolve projects
-without sending local paths. This matches `kind=remote` in
+`Discovered` returns a `client.DiscoveredDaemon` with three fields. `Name` is
+the catalog entry that selected the daemon, empty for `KATA_SERVER`, a
+workspace `[server].url`, the default local daemon, and a legacy local
+`active_daemon` entry. `Source` is a
+`client.DiscoverySource` holding the same labels `kata daemon locate` reports
+as `source`: `daemon_flag` (`client.SourceDaemonFlag`, from
+`DiscoverOptions.Daemon`), `configured` (`client.SourceConfigured`, from
+`KATA_SERVER`, `.kata.local.toml`, or an `active_daemon` remote or pinned
+profile) and `local_default` (`client.SourceLocalDefault`, the default local
+daemon, including a legacy local `active_daemon` entry). See the
+[selection order](daemon-discovery.md#selection-order). `Remote` is true
+for a configured endpoint, including an explicit Unix socket. Kata clients do
+not assume such a target can read the caller's files or belongs to the current
+Kata home, even at a loopback address; it does not necessarily mean another
+machine. They resolve projects without sending local paths. This matches
+`kind=remote` in
 [`kata daemon locate`](daemon-discovery.md#output-contract). A pinned local
 profile selected by `[server].daemon` or `active_daemon` is local.
 
@@ -101,8 +127,7 @@ For a client built from an explicit endpoint, such as `New` or `NewForTarget`,
 ### Connect to a catalog daemon by name
 
 `client.DaemonCatalog` lists the `[[daemon]]` entries in
-`<KATA_HOME>/config.toml` in file order, matching the choices in the TUI daemon
-switcher:
+`<KATA_HOME>/config.toml` in file order:
 
 ```go
 daemons, err := client.DaemonCatalog()
@@ -116,10 +141,16 @@ for _, d := range daemons {
 | `Name` | The entry's `name`. |
 | `Local` | True for a `local = true` entry, including a pinned local profile. |
 | `Endpoint` | `local` for a local entry. For a remote entry, the URL's host and port, such as `daemon.example:7443`. |
-| `HasToken` | True when the entry sets `token`, `token_file` or `token_env`. Kata reads no credential files or variables here, so the selected source may still be unavailable. |
+| `URL` | For an HTTP(S) entry, the scheme and host and port as `kata daemon locate` prints them, such as `https://daemon.example:7443`; userinfo, path, query and fragment are dropped. For a Unix socket entry, the absolute `unix://` URL as configured. Empty for a local entry and for a relative socket path or unparsable URL. |
+| `Home` | A pinned local profile's `home`. Empty for other entries. |
+| `InstanceUID` | A pinned local profile's `instance_uid`. Empty for other entries. |
+| `AllowInsecure` | The entry's `allow_insecure` setting. |
+| `Certificate` | The validated PEM trust bundle, or an empty string for system trust. |
+| `TokenSource` | The configured source, one of `token`, `token_file`, `token_env`, `credential_provider` (`client.TokenSourceProvider`), or `none`. |
+| `HasToken` | True when the entry has a credential source. Listing never runs a helper or reads credential files or variables. |
 | `Active` | True for the entry `active_daemon` names. |
 
-Entries carry no token values. If there is no config file, the list is empty;
+Entries carry no token values or helper arguments. If there is no config file, the list is empty;
 if the catalog is invalid, `DaemonCatalog` returns the error the CLI reports.
 See [Daemon config](configuration.md#daemon-config) for the entry fields.
 
@@ -130,10 +161,12 @@ global `--daemon` flag:
 api, err := client.Discover(ctx, client.DiscoverOptions{Daemon: "example-workspace"})
 ```
 
-The named entry replaces every other selection source and ignores `Workspace`.
-`Discover` resolves it with the same catalog rules as `--daemon`:
+The named entry replaces every other selection source and ignores `Workspace`;
+a blank name counts as no name. `Discover` resolves a named entry with the
+same catalog rules as `--daemon`:
 
-- A remote entry resolves `token` > `token_file` > `token_env`.
+- A remote entry uses its [certificate and credential provider](configuration.md#named-remote-daemons)
+  when configured. Static credentials resolve `token` > `token_file` > `token_env`.
   `KATA_AUTH_TOKEN` overrides the catalog credential without reading its source.
 - A local entry uses the same catalog precedence. Without a selector, it falls
   back to `KATA_AUTH_TOKEN`, then the current home's `[auth].token`.
@@ -178,6 +211,11 @@ remote, or a local daemon whose process is running but unreachable. If the
 command fails, `Discover` returns an error matching
 `client.ErrDaemonUnavailable` with the command's output included. The child
 process inherits the calling process's environment and working directory.
+
+If the selected home has `socket_activation` configured, Discover refuses to
+execute `StartWith`; use its service manager or select the explicit socket
+address for cold activation. A compatible running managed daemon can still be
+discovered normally.
 
 ## Connect to a known endpoint
 

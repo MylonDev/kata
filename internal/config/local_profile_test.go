@@ -448,6 +448,20 @@ func TestLocalProfileEnvironmentTrustsConfiguredCertificateAuthority(t *testing.
 	}
 }
 
+func TestLocalProfileEnvironmentOffKeepsCredentials(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("KATA_HOME", home)
+	t.Setenv("EXAMPLE_EMBEDDING_KEY", "secret")
+	t.Setenv("GOOGLE_APPLICATION_CREDENTIALS", "/example/credentials.json")
+	require.NoError(t, os.WriteFile(filepath.Join(home, "config.toml"), []byte("[search.embeddings]\noff = true\nbase_url = 'https://example.com/v1'\nmodel = 'example'\napi_key_env = 'EXAMPLE_EMBEDDING_KEY'\n"), 0o600))
+	cfg, err := config.ReadDaemonConfig()
+	require.NoError(t, err)
+	require.False(t, cfg.Search.Embeddings.Enabled())
+	env, err := config.LocalProfileEnvironment(config.LocalProfileConfig{Home: home, Config: cfg}, true)
+	require.NoError(t, err)
+	require.Contains(t, env, "EXAMPLE_EMBEDDING_KEY=secret")
+}
+
 func TestLocalProfileEnvironmentVertexCredentials(t *testing.T) {
 	if os.Getenv("PROFILE_AWS_ADC_PROBE") == "1" {
 		creds, err := credentials.DetectDefault(&credentials.DetectOptions{Scopes: []string{"https://www.googleapis.com/auth/cloud-platform"}})
@@ -631,4 +645,38 @@ func TestLocalProfileEnvironmentIncludesTodoistTokenEnv(t *testing.T) {
 		require.NoError(t, err)
 		assert.Contains(t, env, cfg.TodoistSync.TokenEnv+"=example-todoist-token")
 	}
+}
+
+// Contract: selected profiles forward their configured AgentsView token reference
+// and still reject reserved environment keys.
+func TestLocalProfileEnvironmentIncludesAgentsViewTokenEnv(t *testing.T) {
+	t.Setenv("EXAMPLE_AGENTSVIEW_TOKEN", "example-agentsview-token")
+	home := t.TempDir()
+	require.NoError(t, os.WriteFile(filepath.Join(home, "config.toml"), []byte("[agentsview]\nurl = \"https://agentsview.example\"\ntoken_env = \"EXAMPLE_AGENTSVIEW_TOKEN\"\n"), 0o600))
+	profile, err := config.ResolveLocalProfile(config.CatalogDaemonConfig{
+		Name: "example-profile", Local: true, Home: home, InstanceUID: "01HZZZZZZZZZZZZZZZZZZZZZ01",
+	})
+	require.NoError(t, err)
+
+	env, err := config.LocalProfileEnvironment(profile, true)
+	require.NoError(t, err)
+	assert.Contains(t, env, "EXAMPLE_AGENTSVIEW_TOKEN=example-agentsview-token")
+
+	for _, key := range []string{"KATA_AUTH_TOKEN", "PATH"} {
+		reserved := config.LocalProfileConfig{Home: t.TempDir(), Config: &config.DaemonConfig{
+			AgentsView: config.AgentsViewConfig{URL: "https://agentsview.example", TokenEnv: key},
+		}}
+		_, err = config.LocalProfileEnvironment(reserved, true)
+		require.ErrorContains(t, err, "names a reserved environment key")
+	}
+}
+
+func TestResolveLocalProfileExpandsHome(t *testing.T) {
+	home, work := t.TempDir(), t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("USERPROFILE", home)
+	require.NoError(t, os.WriteFile(filepath.Join(work, "config.toml"), []byte("[storage]\ndsn = '~/work.db'\n"), 0o600))
+	profile, err := config.ResolveLocalProfile(config.CatalogDaemonConfig{Name: "work", Local: true, Home: work, InstanceUID: "01HZZZZZZZZZZZZZZZZZZZZZ01"})
+	require.NoError(t, err)
+	assert.Equal(t, home+"/work.db", profile.DSN)
 }

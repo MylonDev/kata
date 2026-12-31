@@ -1,6 +1,13 @@
 import type { KataCommentLink, KataCreationAttributionWire, KataReplyKind } from '@kenn-io/kata-ui'
 
-export type KataTaskViewName = 'inbox' | 'today' | 'delegated' | 'scheduled' | 'all' | 'logbook'
+export type KataTaskViewName =
+  | 'inbox'
+  | 'today'
+  | 'delegated'
+  | 'scheduled'
+  | 'attention'
+  | 'all'
+  | 'logbook'
 
 export interface KataTaskChecklistItem {
   id: string
@@ -48,6 +55,7 @@ export interface KataOpenBlocker extends KataLinkPeer {
 
 export interface KataTaskLinkPeer extends KataLinkPeer {
   qualified_id: string
+  title?: string | undefined
   status: 'open' | 'closed'
 }
 
@@ -79,6 +87,8 @@ export interface KataTaskSummary extends KataCreationAttributionWire {
   open_blocked_by?: KataOpenBlocker[] | undefined
   related?: KataLinkPeer[] | undefined
   child_counts?: { open: number; total: number } | undefined
+  /** Comments on the issue; snapshot collection issues only. */
+  comment_count?: number | undefined
   recurrence_id?: number | undefined
   occurrence_key?: string | undefined
   created_at: string
@@ -147,6 +157,7 @@ export interface KataCommentReplyIntent {
 }
 
 export interface KataComment extends KataCreationAttributionWire {
+  attributed_teammate?: string | null
   uid?: string
   handle?: string
   reply?: KataCommentLink
@@ -204,6 +215,8 @@ export interface KataTaskDetail {
 export type KataWorkspaceTarget = Record<string, unknown>
 
 export interface KataTaskEvent {
+  transcript_url?: string
+  attributed_teammate?: string
   event_id: number
   event_uid: string
   origin_instance_uid: string
@@ -263,7 +276,10 @@ export interface KataCreateRecurrenceInput {
   initialIssueRef: string
   rrule: string
   dtstart: string
-  timezone: string
+  /** Omitted for System default, so the daemon's default zone applies. */
+  timezone?: string | undefined
+  /** This browser's zone, used when the daemon has no default. */
+  fallbackTimezone?: string | undefined
   template: KataRecurrenceTemplateInput
 }
 
@@ -283,6 +299,8 @@ export interface KataPatchRecurrenceInput {
   rrule?: string | undefined
   dtstart?: string | undefined
   timezone?: string | undefined
+  /** Sent without timezone to move to the daemon's default zone; this browser's applies when it has none. */
+  fallbackTimezone?: string | undefined
   template?: KataRecurrenceTemplateUpdateInput | undefined
 }
 
@@ -337,8 +355,16 @@ export interface KataTaskCloseRequest {
   evidence: import('../api/generated').Evidence[]
 }
 
+/** 'already-closed': someone else closed the task first, so nothing was saved. */
+export type KataTaskCloseResult = boolean | 'already-closed'
+
 export interface KataTaskMutationResponse {
   changed: boolean
+}
+
+export interface KataCreatedProject extends KataTaskMutationResponse {
+  /** The project the daemon returned for a created Inbox. */
+  project?: { id: number; uid: string }
 }
 
 export interface KataPinnedDaemonOptions {
@@ -356,7 +382,7 @@ export interface KataTaskAPI {
     actor: string,
     draft: KataTaskCreateDraft,
     options: KataPinnedDaemonOptions,
-    idempotencyKey?: string | undefined,
+    idempotencyKey?: string,
   ): Promise<KataTaskMutationResponse>
   addComment(
     target: KataTaskMutationTarget,

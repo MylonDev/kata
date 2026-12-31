@@ -17,9 +17,12 @@ import (
 	sdkmcp "github.com/modelcontextprotocol/go-sdk/mcp"
 	"golang.org/x/mod/semver"
 
+	"go.kenn.io/kata/internal/api"
 	"go.kenn.io/kata/internal/authorname"
 	"go.kenn.io/kata/internal/shortid"
+	"go.kenn.io/kata/internal/teammate/selection"
 	"go.kenn.io/kata/internal/uid"
+	"go.kenn.io/kata/internal/wait"
 	"go.kenn.io/kata/pkg/client/generated"
 )
 
@@ -39,6 +42,7 @@ type NextOutput struct {
 
 // EditCommentInput identifies a comment and its replacement body.
 type EditCommentInput struct {
+	ContributionInput
 	Ref        string `json:"ref"`
 	CommentRef string `json:"comment_ref"`
 	Body       string `json:"body"`
@@ -73,6 +77,8 @@ type GraphOutput struct {
 
 // MoveInput selects an issue and destination project.
 type MoveInput struct {
+	TranscriptOverrideInput
+	ContributionInput
 	Ref       string `json:"ref"`
 	ToProject string `json:"to_project"`
 	Revision  *int64 `json:"revision,omitempty"`
@@ -95,6 +101,8 @@ type MoveOutput struct {
 
 // DeleteInput carries a soft-delete confirmation.
 type DeleteInput struct {
+	TranscriptOverrideInput
+	ContributionInput
 	Ref     string `json:"ref"`
 	Confirm string `json:"confirm"`
 	Reason  string `json:"reason,omitempty"`
@@ -102,6 +110,8 @@ type DeleteInput struct {
 
 // RestoreInput identifies a soft-deleted issue to restore.
 type RestoreInput struct {
+	TranscriptOverrideInput
+	ContributionInput
 	Ref string `json:"ref"`
 }
 
@@ -124,15 +134,21 @@ type PurgeOutput struct {
 type WaitInput struct {
 	Refs           []string `json:"refs"`
 	Status         string   `json:"status,omitempty"`
+	Until          string   `json:"until,omitempty" jsonschema:"closed, attention, needs-human, stuck, or reply; mutually exclusive with status"`
+	For            string   `json:"for,omitempty" jsonschema:"Exact reply recipient; defaults to the effective actor and startup teammate; only with until=reply"`
 	Any            bool     `json:"any,omitzero"`
 	TimeoutSeconds int      `json:"timeout_seconds,omitzero"`
 }
 
 // WaitState reports one observed issue state.
 type WaitState struct {
-	Ref     string `json:"ref"`
-	Status  string `json:"status"`
-	Matched bool   `json:"matched"`
+	wait.Change
+	Ref          string `json:"ref"`
+	Status       string `json:"status"`
+	Matched      bool   `json:"matched"`
+	Reason       string `json:"reason,omitempty"`
+	Attention    string `json:"attention,omitempty"`
+	AttentionMsg string `json:"attention_msg,omitempty"`
 }
 
 // WaitOutput reports why an issue-state wait ended.
@@ -147,6 +163,8 @@ type AuditClosesInput struct {
 	Since      string `json:"since,omitempty"`
 	Until      string `json:"until,omitempty"`
 	Actor      string `json:"actor,omitempty" jsonschema:"Exact actor_filter from a close audit row"`
+	Issue      string `json:"issue,omitempty" jsonschema:"Issue ref in the selected project or project#ref"`
+	Session    string `json:"session,omitempty" jsonschema:"Exact session_id from the close transcript"`
 	Parent     string `json:"parent,omitempty"`
 	Reason     string `json:"reason,omitempty"`
 	NoEvidence bool   `json:"no_evidence,omitzero"`
@@ -235,7 +253,7 @@ type StreamEvent struct {
 	IssueShortID        string `json:"issue_short_id,omitempty"`
 	RelatedIssueUID     string `json:"related_issue_uid,omitempty"`
 	RelatedIssueShortID string `json:"related_issue_short_id,omitempty"`
-	Payload             any    `json:"payload,omitempty"`
+	Payload             any    `json:"payload,omitempty" jsonschema:"Event-type-specific JSON payload"`
 }
 
 func registerActivityTools(server *sdkmcp.Server, handlers toolHandlers) {
@@ -323,7 +341,7 @@ func (h toolHandlers) allReadyIssues(ctx context.Context, input NextInput) ([]Is
 		return nil, err
 	}
 	for _, issue := range response.Issues {
-		issues = append(issues, summaryFromReadyGlobalIssue(issue))
+		issues = append(issues, summaryFromReadyGlobalIssue(h.options.Scope.Mode(), issue))
 	}
 	return issues, nil
 }
@@ -387,10 +405,10 @@ func (h toolHandlers) graph(ctx context.Context, _ *sdkmcp.CallToolRequest, inpu
 		}
 		allowedUIDs[node.UID] = struct{}{}
 		nodes = append(nodes, IssueSummary{
-			UID: node.UID, Ref: node.ShortID, QualifiedRef: node.QualifiedID, Title: node.Title,
+			UID: node.UID, Ref: outputRef(h.options.Scope.Mode(), node.ShortID, node.QualifiedID), QualifiedRef: node.QualifiedID, Title: node.Title,
 			Status: node.Status, Owner: node.Owner,
 			AssignmentExpiresOn: formatOptionalTime(node.AssignmentExpiresOn),
-			Priority:            node.Priority, Revision: node.Revision,
+			Priority:            node.Priority, Revision: node.Revision, ContentRevision: &node.ContentRevision,
 			UpdatedAt: formatTime(node.UpdatedAt), ScheduledOn: metadataString(node.Metadata, "scheduled_on"),
 			Timezone: metadataString(node.Metadata, "timezone"),
 		})
@@ -467,6 +485,7 @@ func (h toolHandlers) move(ctx context.Context, _ *sdkmcp.CallToolRequest, input
 	if input.Single && subtreeMoves {
 		body.Single = &input.Single
 	}
+	ctx = selection.WithTranscriptProject(ctx, to.Name)
 	response, err := h.options.Client.MoveIssue(ctx, &generated.MoveIssueRequestOptions{
 		PathParams: &generated.MoveIssuePath{ProjectID: from.ID, Ref: ref},
 		Body:       body,
@@ -505,6 +524,7 @@ func (h toolHandlers) deleteIssue(ctx context.Context, _ *sdkmcp.CallToolRequest
 	if err != nil {
 		return nil, MutationOutput{}, err
 	}
+	ctx = selection.WithTranscriptProject(ctx, project.Name)
 	response, err := h.options.Client.DeleteIssue(ctx, &generated.DeleteIssueRequestOptions{
 		PathParams: &generated.DeleteIssuePath{ProjectID: project.ID, Ref: target.UID},
 		Body:       &generated.DeleteIssueBody{Actor: h.options.Actor, Reason: optionalString(input.Reason)},
@@ -521,6 +541,7 @@ func (h toolHandlers) restoreIssue(ctx context.Context, _ *sdkmcp.CallToolReques
 	if err != nil {
 		return nil, MutationOutput{}, err
 	}
+	ctx = selection.WithTranscriptProject(ctx, project.Name)
 	response, err := h.options.Client.RestoreIssue(ctx, &generated.RestoreIssueRequestOptions{
 		PathParams: &generated.RestoreIssuePath{ProjectID: project.ID, Ref: ref},
 		Body:       &generated.RestoreIssueBody{Actor: h.options.Actor},
@@ -583,87 +604,19 @@ func (h toolHandlers) destructiveTarget(ctx context.Context, rawRef, confirm, ve
 	return project, destructiveIssue{UID: shown.Issue.UID, ShortID: shown.Issue.ShortID}, expected, nil
 }
 
-func (h toolHandlers) wait(ctx context.Context, _ *sdkmcp.CallToolRequest, input WaitInput) (*sdkmcp.CallToolResult, WaitOutput, error) {
-	if len(input.Refs) == 0 || len(input.Refs) > maximumResultLimit {
-		return nil, WaitOutput{}, fmt.Errorf("refs must contain between 1 and %d issue references", maximumResultLimit)
-	}
-	status := strings.TrimSpace(input.Status)
-	if status == "" {
-		status = "closed"
-	}
-	if status != "open" && status != "closed" && status != "deleted" {
-		return nil, WaitOutput{}, errors.New("status must be open, closed, or deleted")
-	}
-	timeout := input.TimeoutSeconds
-	if timeout == 0 {
-		timeout = 30
-	}
-	if timeout < 1 || timeout > 300 {
-		return nil, WaitOutput{}, errors.New("timeout_seconds must be between 1 and 300")
-	}
-	waitContext, cancel := context.WithTimeout(ctx, time.Duration(timeout)*time.Second)
-	defer cancel()
-	h = h.withLongRunningClient()
-	// The deadline can expire while a lookup is in flight; that is the
-	// documented timeout outcome, not a tool error. States from the last
-	// complete round keep the output honest.
-	lastStates := make([]WaitState, 0)
-	for {
-		states := make([]WaitState, 0, len(input.Refs))
-		matches := 0
-		for _, raw := range input.Refs {
-			project, ref, targetErr := h.options.Scope.IssueTarget(waitContext, h.options.Client, raw, false)
-			if targetErr != nil {
-				if errors.Is(waitContext.Err(), context.DeadlineExceeded) {
-					return successResult(), WaitOutput{Reason: "timeout", States: lastStates}, nil
-				}
-				return nil, WaitOutput{}, targetErr
-			}
-			includeDeleted := true
-			shown, showErr := h.options.Client.ShowIssue(waitContext, &generated.ShowIssueRequestOptions{
-				PathParams: &generated.ShowIssuePath{ProjectID: project.ID, Ref: ref},
-				Query:      &generated.ShowIssueQuery{IncludeDeleted: &includeDeleted},
-			})
-			if showErr != nil {
-				if errors.Is(waitContext.Err(), context.DeadlineExceeded) {
-					return successResult(), WaitOutput{Reason: "timeout", States: lastStates}, nil
-				}
-				return nil, WaitOutput{}, showErr
-			}
-			project, showErr = h.currentIssueProject(waitContext, project, issueFromShow(shown.Issue))
-			if showErr != nil {
-				if errors.Is(waitContext.Err(), context.DeadlineExceeded) {
-					return successResult(), WaitOutput{Reason: "timeout", States: lastStates}, nil
-				}
-				return nil, WaitOutput{}, showErr
-			}
-			actual := shown.Issue.Status
-			if shown.Issue.DeletedAt != nil {
-				actual = "deleted"
-			}
-			matched := actual == status
-			if matched {
-				matches++
-			}
-			states = append(states, WaitState{Ref: project.Name + "#" + shown.Issue.ShortID, Status: actual, Matched: matched})
-		}
-		if input.Any && matches > 0 || !input.Any && matches == len(states) {
-			return successResult(), WaitOutput{Reason: "matched", States: states}, nil
-		}
-		lastStates = states
-		select {
-		case <-waitContext.Done():
-			if errors.Is(waitContext.Err(), context.DeadlineExceeded) {
-				return successResult(), WaitOutput{Reason: "timeout", States: states}, nil
-			}
-			return nil, WaitOutput{}, waitContext.Err()
-		case <-time.After(250 * time.Millisecond):
-		}
-	}
-}
-
 func (h toolHandlers) auditCloses(ctx context.Context, _ *sdkmcp.CallToolRequest, input AuditClosesInput) (*sdkmcp.CallToolResult, AuditClosesOutput, error) {
-	project, err := h.createTarget(ctx, input.Project)
+	if input.Issue != "" || input.Session != "" {
+		if err := h.requireDaemonAPI(ctx, api.AuditClosesFiltersAPIVersion, "audit closes by issue or session"); err != nil {
+			return nil, AuditClosesOutput{}, err
+		}
+	}
+	var project ProjectIdentity
+	var err error
+	if input.Issue != "" && strings.TrimSpace(input.Project) == "" {
+		project, input.Issue, err = h.options.Scope.IssueTarget(ctx, h.options.Client, input.Issue, false)
+	} else {
+		project, err = h.createTarget(ctx, input.Project)
+	}
 	if err != nil {
 		return nil, AuditClosesOutput{}, err
 	}
@@ -680,6 +633,7 @@ func (h toolHandlers) auditCloses(ctx context.Context, _ *sdkmcp.CallToolRequest
 	response, err := h.options.Client.AuditCloses(ctx, &generated.AuditClosesRequestOptions{Query: &generated.AuditClosesQuery{
 		ProjectID: project.ID, Since: optionalString(input.Since), Until: optionalString(input.Until),
 		Actor: optionalString(input.Actor), Parent: optionalString(input.Parent), Reason: optionalString(input.Reason),
+		Issue: nonEmptyString(input.Issue), Session: nonEmptyString(input.Session),
 		NoEvidence: optionalTrue(input.NoEvidence),
 	}})
 	if err != nil {

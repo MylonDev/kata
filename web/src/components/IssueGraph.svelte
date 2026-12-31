@@ -2,7 +2,7 @@
   import type { Snippet } from 'svelte'
   import ELK, { type ElkNode } from 'elkjs/lib/elk.bundled.js'
   import ArrowLeftIcon from '@lucide/svelte/icons/arrow-left'
-  import { Card, FilterDropdown } from '@kenn-io/kit-ui'
+  import { Card, FilterDropdown, Setting } from '@kenn-io/kit-ui'
   import {
     Background,
     BackgroundVariant,
@@ -77,15 +77,15 @@
     layoutMode: 'compact',
     layoutDirection: null,
   }
-  const initialGraphPreferences = readGraphPreferences()
+  const graphPreference = graphSetting()
+  const {
+    contextDepth,
+    depthLimit,
+    layoutMode,
+    layoutDirection: graphDirectionOverride,
+  } = $derived(graphPreference.value)
 
   let hideDone = $state(false)
-  let contextDepth = $state<KataGraphContextDepth>(initialGraphPreferences.contextDepth)
-  let depthLimit = $state<KataGraphDepthLimit>(initialGraphPreferences.depthLimit)
-  let layoutMode = $state<KataGraphLayoutMode>(initialGraphPreferences.layoutMode)
-  let graphDirectionOverride = $state<KataGraphLayoutDirection | null>(
-    initialGraphPreferences.layoutDirection,
-  )
   let effectiveLayoutDirection = $derived(graphDirectionOverride ?? layoutDirection)
   let layoutedPositions = $state.raw<ReadonlyMap<string, LayoutPosition>>(new Map())
   let layoutedKey = $state('')
@@ -184,7 +184,7 @@
         id: `depth-${option.value}`,
         label: option.label,
         active: depthLimit === option.value,
-        onSelect: () => setDepthLimit(option.value),
+        onSelect: () => writeGraphPreferences({ depthLimit: option.value }),
       })),
     },
     {
@@ -193,7 +193,7 @@
         id: `context-${option.value}`,
         label: option.label,
         active: contextDepth === option.value,
-        onSelect: () => setContextDepth(option.value),
+        onSelect: () => writeGraphPreferences({ contextDepth: option.value }),
       })),
     },
     {
@@ -202,7 +202,7 @@
         id: `layout-${option.value}`,
         label: option.label,
         active: layoutMode === option.value,
-        onSelect: () => setLayoutMode(option.value),
+        onSelect: () => writeGraphPreferences({ layoutMode: option.value }),
       })),
     },
     {
@@ -214,7 +214,10 @@
           graphDirectionOverride === null
             ? option.value === 'follow'
             : graphDirectionOverride === option.value,
-        onSelect: () => setGraphDirection(option.value),
+        onSelect: () =>
+          writeGraphPreferences({
+            layoutDirection: option.value === 'follow' ? null : option.value,
+          }),
       })),
     },
     {
@@ -283,34 +286,21 @@
     }
   }
 
-  function graphPreferenceStorage(): Storage | null {
-    try {
-      return globalThis.localStorage ?? null
-    } catch {
-      return null
-    }
+  function graphSetting(): Setting<KataGraphPreferences> {
+    return new Setting(graphPreferencesStorageKey, defaultGraphPreferences, {
+      parse(raw) {
+        try {
+          return normalizeGraphPreferences(JSON.parse(raw))
+        } catch {
+          return undefined
+        }
+      },
+      format: JSON.stringify,
+    })
   }
 
-  function readGraphPreferences(): KataGraphPreferences {
-    try {
-      const storage = graphPreferenceStorage()
-      if (!storage) return defaultGraphPreferences
-      return normalizeGraphPreferences(
-        JSON.parse(storage.getItem(graphPreferencesStorageKey) ?? 'null'),
-      )
-    } catch {
-      return defaultGraphPreferences
-    }
-  }
-
-  function writeGraphPreferences(preferences: KataGraphPreferences): void {
-    try {
-      const storage = graphPreferenceStorage()
-      if (!storage) return
-      storage.setItem(graphPreferencesStorageKey, JSON.stringify(preferences))
-    } catch {
-      // localStorage may be unavailable in private or quota-restricted contexts.
-    }
+  function writeGraphPreferences(change: Partial<KataGraphPreferences>): void {
+    graphPreference.set({ ...graphPreference.value, ...change })
   }
 
   function optionLabel<T extends string>(
@@ -342,22 +332,6 @@
         onSelect: onSelectIssue,
       },
     }
-  }
-
-  function setDepthLimit(value: string): void {
-    depthLimit = value as KataGraphDepthLimit
-  }
-
-  function setContextDepth(value: string): void {
-    contextDepth = value as KataGraphContextDepth
-  }
-
-  function setLayoutMode(value: string): void {
-    layoutMode = value as KataGraphLayoutMode
-  }
-
-  function setGraphDirection(direction: KataGraphDirectionChoice): void {
-    graphDirectionOverride = direction === 'follow' ? null : direction
   }
 
   function graphLayoutSignature(
@@ -450,15 +424,6 @@
     if (data.isSource) return 'var(--accent-blue)'
     return 'var(--border-default)'
   }
-
-  $effect(() => {
-    writeGraphPreferences({
-      contextDepth,
-      depthLimit,
-      layoutMode,
-      layoutDirection: graphDirectionOverride,
-    })
-  })
 
   $effect(() => {
     const key = activeLayoutKey
@@ -749,7 +714,6 @@
 
   .graph-filter-menu :global(.kit-filter-dropdown__panel) {
     max-height: min(520px, calc(100vh - 24px));
-    overflow-y: auto;
   }
 
   .graph-filter-menu :global(.kit-filter-dropdown__item:not(.active, .excluded)) {

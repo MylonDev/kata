@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"encoding/pem"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -18,6 +19,30 @@ import (
 	"go.kenn.io/kata/internal/config"
 	"go.kenn.io/kata/internal/federationcoord"
 )
+
+func TestWatchAndHeldPollRespectProjectCertificates(t *testing.T) {
+	server := httptest.NewTLSServer(http.NotFoundHandler())
+	t.Cleanup(server.Close)
+	grant := config.FederationCredential{HubURL: server.URL, HubProjectID: 1, Token: "project-token"}
+	pinned := grant
+	pinned.Certificate = string(pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: server.Certificate().Raw}))
+	first, err := NewClient(t.Context(), server.URL, grant.Token, clientOptsForCredential(client.Opts{}, grant))
+	require.NoError(t, err)
+	second, err := NewClient(t.Context(), server.URL, pinned.Token, clientOptsForCredential(client.Opts{}, pinned))
+	require.NoError(t, err)
+
+	polls := newHubLongPolls(t.Context(), nil, nil, client.Opts{}, time.Minute, nil, nil, NewSyncRetries(), time.Now)
+	t.Cleanup(polls.stopAll)
+	polls.learnHub(server.URL, hubPollAdvertisement{wait: time.Minute, watchMax: 2})
+	group := polls.watchGroup(first, grant)
+	require.NotNil(t, group)
+	require.NotSame(t, group, polls.watchGroup(second, pinned))
+
+	held := heldPollFixture(1, 0, first.heldPollTarget(1))
+	ctx := withHubLongPolls(t.Context(), held)
+	require.Empty(t, hubHeldPullMiss(ctx, 1, 0, first.heldPollTarget(1)))
+	require.NotEmpty(t, hubHeldPullMiss(ctx, 1, 0, second.heldPollTarget(1)))
+}
 
 // awaitTurns waits for the runner to finish a pass for each project in ids, in
 // any order.
@@ -510,12 +535,11 @@ func TestWatchThrottleDelaysIntervalAndWatchRetries(t *testing.T) {
 	// Add a brand-new binding on the SAME hub after the 429; it was never in
 	// the throttled watch and has no per-project retry schedule.
 	freshSpoke, _ := h.addBinding(t, "throttle-fresh-project", frontURL)
-	_, hasPerProjectRetry := retries.FederationSyncRetry(freshSpoke.ID)
-	require.False(t, hasPerProjectRetry, "fresh binding must have no per-project retry schedule")
+	require.Empty(t, retries.waiting(freshSpoke.ID, false), "fresh binding must have no per-project retry schedule")
 
 	watchesAfter := watches.Load()
 	pollsAfter := intervalPolls.Load()
-	h.wake <- struct{}{}
+	h.wake.WakeAll()
 	//nolint:kennlint // sleeptest: observes several intervals and a wake while Retry-After is active.
 	time.Sleep(800 * time.Millisecond)
 	assert.Equal(t, pollsAfter, intervalPolls.Load(), "hub cooldown must stop polls even for a fresh binding on the same hub")
@@ -541,7 +565,7 @@ func TestWatchRecoveryProbeUsesZeroWaitAndResumesHeldWatch(t *testing.T) {
 
 	now := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
 	retries := newSyncRetries(noJitter)
-	retries.recordHubUnavailable(srv.URL, 0, time.Minute, 30*time.Second, now)
+	retries.recordHubUnavailable(srv.URL, 0, http.StatusTooManyRequests, time.Minute, 30*time.Second, now)
 	now = now.Add(time.Minute) // Cooldown has just expired.
 
 	polls := newHubLongPolls(t.Context(), nil, nil, client.Opts{AllowInsecure: true, Timeout: 30 * time.Second}, 30*time.Second, nil, nil, retries, func() time.Time { return now })
@@ -600,9 +624,10 @@ func TestWatchPacingWaitReturnsImmediatelyToCaller(t *testing.T) {
 
 	// A second member joining while nextPollAt is 30s away must get an immediate
 	// pace-sleep reply instead of parking inside the group holding its endpoint gate.
-	start := time.Now()
-	second := group.hold(t.Context(), member)
-	require.Less(t, time.Since(start), time.Second, "pacing join must not block caller inside watch group")
+	ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+	defer cancel()
+	second := group.hold(ctx, member)
+	require.NoError(t, ctx.Err(), "pacing join must not block caller inside watch group")
 	require.NoError(t, second.err)
 	require.True(t, second.again)
 	require.Equal(t, 30*time.Second, second.sleep)

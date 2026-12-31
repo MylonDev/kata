@@ -332,6 +332,37 @@ func (d *Store) ClaimStatusReadOnly(ctx context.Context, projectID int64, issueR
 	}, nil
 }
 
+// LiveClaimsByIssues returns the unreleased claims of the given issues without
+// expiring timed claims or writing audit events.
+func (d *Store) LiveClaimsByIssues(ctx context.Context, projectID int64, issueIDs []int64) (map[int64]db.IssueClaim, error) {
+	claims := make(map[int64]db.IssueClaim, len(issueIDs))
+	if len(issueIDs) == 0 {
+		return claims, nil
+	}
+	encoded, err := json.Marshal(issueIDs)
+	if err != nil {
+		return nil, err
+	}
+	rows, err := d.QueryContext(ctx, issueClaimSelect+`
+ WHERE project_id = ? AND released_at IS NULL
+   AND issue_id IN (SELECT value FROM json_each(?))`, projectID, string(encoded))
+	if err != nil {
+		return nil, fmt.Errorf("live claims by issues: %w", err)
+	}
+	defer func() { _ = rows.Close() }()
+	for rows.Next() {
+		claim, err := scanIssueClaim(rows)
+		if err != nil {
+			return nil, err
+		}
+		claims[claim.IssueID] = claim
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("live claims by issues: %w", err)
+	}
+	return claims, nil
+}
+
 // EnqueuePendingClaim stores or returns an unresolved offline claim request.
 func (d *Store) EnqueuePendingClaim(ctx context.Context, p db.PendingClaimParams) (db.PendingClaimRequest, error) {
 	now := claimNow(p.Now)
@@ -358,7 +389,14 @@ func (d *Store) EnqueuePendingClaim(ctx context.Context, p db.PendingClaimParams
 		}
 		out, err = activePendingClaimRequestForPrincipalTx(ctx, conn, issue.UID, p.Principal)
 		if err == nil {
-			return nil
+			if !db.PendingClaimExpired(out, now) {
+				return nil
+			}
+			stamp := now.UTC().Format(sqliteTimeFormat)
+			if _, err := conn.ExecContext(ctx, `UPDATE pending_claim_requests SET rejected_at = ?, last_attempt_at = ?, last_error = ? WHERE request_uid = ?`, stamp, stamp, "set aside: waited past limit", out.RequestUID); err != nil {
+				return err
+			}
+			err = db.ErrNotFound
 		}
 		if !errors.Is(err, db.ErrNotFound) {
 			return err
@@ -375,7 +413,7 @@ func (d *Store) EnqueuePendingClaim(ctx context.Context, p db.PendingClaimParams
 			VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 			requestUID, issue.ProjectID, issue.ID, issue.UID, p.Principal.Holder,
 			p.Principal.HolderInstanceUID, p.Principal.ClientKind, p.ClaimKind, ttlSeconds,
-			p.Purpose, now.UTC().Format(sqliteTimeFormat))
+			p.Purpose, now.Add(-p.QueuedAge).UTC().Format(sqliteTimeFormat))
 		if err != nil {
 			return fmt.Errorf("insert pending claim request: %w", err)
 		}
@@ -531,6 +569,15 @@ func (d *Store) ListPendingClaimRequestsForIssue(
 
 // MarkPendingClaimAttempt records a retry attempt and latest retry error.
 func (d *Store) MarkPendingClaimAttempt(ctx context.Context, requestUID, lastError string, now time.Time) error {
+	return d.markPendingClaimAttempt(ctx, requestUID, lastError, now, false)
+}
+
+// MarkPendingClaimAccepted records that the hub accepted a pending request.
+func (d *Store) MarkPendingClaimAccepted(ctx context.Context, requestUID, lastError string, now time.Time) error {
+	return d.markPendingClaimAttempt(ctx, requestUID, lastError, now, true)
+}
+
+func (d *Store) markPendingClaimAttempt(ctx context.Context, requestUID, lastError string, now time.Time, accepted bool) error {
 	requestUID = strings.TrimSpace(requestUID)
 	if requestUID == "" {
 		return db.ErrNotFound
@@ -539,9 +586,9 @@ func (d *Store) MarkPendingClaimAttempt(ctx context.Context, requestUID, lastErr
 	return d.withImmediateClaimTx(ctx, func(conn *sql.Conn) error {
 		res, err := conn.ExecContext(ctx, `
 			UPDATE pending_claim_requests
-			   SET last_attempt_at = ?, last_error = ?
+			   SET last_attempt_at = ?, last_error = ?, accepted_upstream = accepted_upstream OR ?
 			 WHERE request_uid = ? AND rejected_at IS NULL AND resolved_at IS NULL`,
-			stamp, lastError, requestUID)
+			stamp, lastError, accepted, requestUID)
 		if err != nil {
 			return fmt.Errorf("mark pending claim attempt: %w", err)
 		}
@@ -694,30 +741,34 @@ func (d *Store) CheckClaimGate(ctx context.Context, p db.ClaimGateParams) error 
 		return err
 	}
 	defer func() { _ = tx.Rollback() }()
-	finish := func() error {
-		if p.ApplyTransactionFence {
-			return tx.Commit()
-		}
-		return nil
-	}
 	issue, err := resolveClaimGateIssueTx(ctx, tx, p.ProjectID, p.IssueRef)
 	if err != nil {
 		return err
 	}
-	live, err := liveClaimForIssueTx(ctx, tx, issue.UID)
+	if err := checkClaimGateTx(ctx, tx, issue.UID, p.Principal, now); err != nil {
+		return err
+	}
+	if p.ApplyTransactionFence {
+		return tx.Commit()
+	}
+	return nil
+}
+
+func checkClaimGateTx(ctx context.Context, tx claimStore, issueUID string, principal db.ClaimPrincipal, now time.Time) error {
+	live, err := liveClaimForIssueTx(ctx, tx, issueUID)
 	if errors.Is(err, db.ErrNotFound) {
-		return finish()
+		return nil
 	}
 	if err != nil {
 		return err
 	}
 	if live.ClaimKind == "timed" && live.ExpiresAt != nil && !live.ExpiresAt.After(now) {
-		return finish()
+		return nil
 	}
-	if !sameClaimGateHolder(live, p.Principal) {
+	if !sameClaimGateHolder(live, principal) {
 		return db.ErrClaimDenied
 	}
-	return finish()
+	return nil
 }
 
 func resolveClaimGateIssueTx(ctx context.Context, tx claimStore, projectID int64, issueRef string) (db.Issue, error) {
@@ -1188,6 +1239,9 @@ func (d *Store) annotateFederationIngestClaimWorkTx(
 	ev db.RemoteEvent,
 	rootHolder db.ClaimPrincipal,
 ) ([]db.Event, error) {
+	// These audits describe federation ingest, so they must not inherit the
+	// sync request's display contribution.
+	ctx = db.WithoutEventTeammate(ctx)
 	issueUIDs, err := federationIngestClaimAuditIssueUIDs(ev)
 	if err != nil {
 		return nil, err
@@ -1497,6 +1551,11 @@ func (d *Store) insertClaimEventTx(ctx context.Context, tx claimStore, in claimE
 	if err != nil {
 		return db.Event{}, fmt.Errorf("marshal claim event payload: %w", err)
 	}
+	stamped, err := db.StampEventTeammate(ctx, in.Type, string(b))
+	if err != nil {
+		return db.Event{}, err
+	}
+	b = []byte(stamped)
 	eventUID, err := katauid.New()
 	if err != nil {
 		return db.Event{}, fmt.Errorf("generate event uid: %w", err)
@@ -1579,13 +1638,7 @@ func (d *Store) UnresolvedClaimViolationsForIssue(
 	if limit == 0 {
 		return []db.ClaimViolationSummary{}, count, nil
 	}
-	rows, err := d.QueryContext(ctx, claimViolationSelect+`
-		 WHERE e.project_id = ?
-		   AND e.issue_uid = ?
-		   AND e.type = 'claim.violated'
-		   AND e.id > ?
-		 ORDER BY e.id DESC
-		 LIMIT ?`, projectID, issueUID, cutoff, limit)
+	rows, err := d.QueryContext(ctx, issueClaimViolationsQuery, projectID, issueUID, cutoff, limit)
 	if err != nil {
 		return nil, 0, fmt.Errorf("list unresolved claim violations for issue: %w", err)
 	}
@@ -1614,23 +1667,7 @@ func (d *Store) UnresolvedClaimViolationsForProject(
 	if limit == 0 {
 		return []db.ClaimViolationSummary{}, count, nil
 	}
-	rows, err := d.QueryContext(ctx, claimViolationSelect+`
-		 WHERE e.project_id = ?
-		   AND e.type = 'claim.violated'
-		   AND e.id > COALESCE(
-				(SELECT MAX(r.id)
-				   FROM events r
-				  WHERE r.project_id = e.project_id
-				    AND r.issue_uid = e.issue_uid
-				    AND r.type IN ('claim.released', 'claim.expired', 'claim.force_released')),
-				(SELECT MIN(a.id)
-				   FROM events a
-				  WHERE a.project_id = e.project_id
-				    AND a.issue_uid = e.issue_uid
-				    AND a.type = 'claim.acquired'),
-				9223372036854775807)
-		 ORDER BY e.id DESC
-		 LIMIT ?`, projectID, limit)
+	rows, err := d.QueryContext(ctx, projectClaimViolationsQuery, projectID, limit)
 	if err != nil {
 		return nil, 0, fmt.Errorf("list unresolved claim violations for project: %w", err)
 	}
@@ -1641,6 +1678,25 @@ func (d *Store) UnresolvedClaimViolationsForProject(
 	}
 	return violations, count, nil
 }
+
+// The unary + on cutoff project IDs makes SQLite seek each issue even without statistics.
+const projectClaimViolationsQuery = claimViolationSelect + `
+		 WHERE e.project_id = ?
+		   AND e.type = 'claim.violated'
+		   AND e.id > COALESCE(
+				(SELECT MAX(r.id)
+				   FROM events r
+				  WHERE +r.project_id = e.project_id
+				    AND r.issue_uid = e.issue_uid
+				    AND r.type IN ('claim.released', 'claim.expired', 'claim.force_released')),
+				(SELECT MIN(a.id)
+				   FROM events a
+				  WHERE +a.project_id = e.project_id
+				    AND a.issue_uid = e.issue_uid
+				    AND a.type = 'claim.acquired'),
+				9223372036854775807)
+		 ORDER BY e.id DESC
+		 LIMIT ?`
 
 const claimViolationSelect = `
 	SELECT e.id, e.uid, COALESCE(e.issue_uid, ''),
@@ -1657,18 +1713,31 @@ const claimViolationSelect = `
 	  FROM events e
 	  LEFT JOIN issues i ON i.project_id = e.project_id AND i.uid = e.issue_uid`
 
+// issueClaimViolationsQuery lists one issue's violations after the cutoff.
+// Unary + keeps the planner on the issue's events rather than every project
+// event after the cutoff.
+const issueClaimViolationsQuery = claimViolationSelect + `
+	 WHERE +e.project_id = ?
+	   AND e.issue_uid = ?
+	   AND e.type = 'claim.violated'
+	   AND e.id > ?
+	 ORDER BY e.id DESC
+	 LIMIT ?`
+
 func claimViolationCutoffForIssue(ctx context.Context, q queryer, projectID int64, issueUID string) (int64, error) {
 	var cutoff int64
+	// Unary + keeps project_id out of index selection: without ANALYZE
+	// statistics SQLite otherwise walks every event in the project.
 	err := q.QueryRowContext(ctx, `
 		SELECT COALESCE(
 			(SELECT MAX(id)
 			   FROM events
-			  WHERE project_id = ?
+			  WHERE +project_id = ?
 			    AND issue_uid = ?
 			    AND type IN ('claim.released', 'claim.expired', 'claim.force_released')),
-				(SELECT MIN(id)
+			(SELECT MIN(id)
 			   FROM events
-			  WHERE project_id = ?
+			  WHERE +project_id = ?
 			    AND issue_uid = ?
 			    AND type = 'claim.acquired'),
 			9223372036854775807)`,
@@ -1687,10 +1756,11 @@ func countUnresolvedClaimViolationsForIssue(
 	cutoff int64,
 ) (int64, error) {
 	var count int64
+	// Unary + keeps the count on the issue's events after the cutoff.
 	err := q.QueryRowContext(ctx, `
 		SELECT COUNT(*)
 		  FROM events
-		 WHERE project_id = ?
+		 WHERE +project_id = ?
 		   AND issue_uid = ?
 		   AND type = 'claim.violated'
 		   AND id > ?`, projectID, issueUID, cutoff).Scan(&count)
@@ -1710,12 +1780,12 @@ func countUnresolvedClaimViolationsForProject(ctx context.Context, q queryer, pr
 		   AND e.id > COALESCE(
 				(SELECT MAX(r.id)
 				   FROM events r
-				  WHERE r.project_id = e.project_id
+				  WHERE +r.project_id = e.project_id
 				    AND r.issue_uid = e.issue_uid
 				    AND r.type IN ('claim.released', 'claim.expired', 'claim.force_released')),
 				(SELECT MIN(a.id)
 				   FROM events a
-				  WHERE a.project_id = e.project_id
+				  WHERE +a.project_id = e.project_id
 				    AND a.issue_uid = e.issue_uid
 				    AND a.type = 'claim.acquired'),
 				9223372036854775807)`, projectID).Scan(&count)
@@ -1793,7 +1863,7 @@ func claimByIDTx(ctx context.Context, tx claimStore, id int64) (db.IssueClaim, e
 
 const pendingClaimRequestSelect = `SELECT id, request_uid, project_id, issue_id, issue_uid,
        holder, holder_instance_uid, client_kind, claim_kind, ttl_seconds, purpose, requested_at,
-       last_attempt_at, last_error, rejected_at, resolved_at
+       last_attempt_at, last_error, rejected_at, resolved_at, accepted_upstream
   FROM pending_claim_requests`
 
 func pendingClaimRequestByIDTx(ctx context.Context, tx claimStore, id int64) (db.PendingClaimRequest, error) {
@@ -1981,7 +2051,7 @@ func scanPendingClaimRequest(r rowScanner) (db.PendingClaimRequest, error) {
 	)
 	err := r.Scan(&p.ID, &p.RequestUID, &p.ProjectID, &p.IssueID, &p.IssueUID,
 		&p.Holder, &p.HolderInstanceUID, &p.ClientKind, &p.ClaimKind, &ttlSeconds,
-		&p.Purpose, &p.RequestedAt, &lastAttemptAt, &lastError, &rejectedAt, &resolvedAt)
+		&p.Purpose, &p.RequestedAt, &lastAttemptAt, &lastError, &rejectedAt, &resolvedAt, &p.AcceptedUpstream)
 	if errors.Is(err, sql.ErrNoRows) {
 		return db.PendingClaimRequest{}, db.ErrNotFound
 	}
@@ -2075,4 +2145,14 @@ func (d *Store) CountPendingClaims(ctx context.Context, projectID int64) (int64,
 		return 0, fmt.Errorf("count pending claims: %w", err)
 	}
 	return count, nil
+}
+
+// ClaimCleanupRequests lists rejected claims whose issues need rebuilding.
+func (d *Store) ClaimCleanupRequests(ctx context.Context, projectID int64) ([]string, error) {
+	return db.ClaimCleanupRequests(ctx, d, projectID)
+}
+
+// FinishClaimCleanup acknowledges the requests included in a rebuild.
+func (d *Store) FinishClaimCleanup(ctx context.Context, requests []string) error {
+	return db.FinishClaimCleanup(ctx, d, requests)
 }

@@ -63,6 +63,7 @@ type ResolvedDaemon struct {
 	Scheme              string
 	UnixSocket          string
 	Token               string
+	Transport           config.CatalogTransport
 	AllowInsecure       bool
 	TrustPrivateNetwork bool
 	// Direct dials the daemon without environment proxies, for a daemon calling itself.
@@ -75,6 +76,20 @@ type ResolvedDaemon struct {
 	credentialError error
 	persistedAuth   bool
 	implicitToken   bool
+}
+
+// WithTargetAuth selects an independent credential policy without changing the
+// endpoint. Without a token or provider it is anonymous. Credential-source errors and
+// implicit owner-token discovery do not survive the replacement.
+func (d ResolvedDaemon) WithTargetAuth(auth TargetAuth) ResolvedDaemon {
+	d.Token = auth.Token
+	d.Transport = auth.Transport
+	d.AllowInsecure = auth.AllowInsecure
+	d.TrustPrivateNetwork = auth.TrustPrivateNetwork
+	d.credentialError = nil
+	d.persistedAuth = false
+	d.implicitToken = false
+	return d
 }
 
 // ConfiguredRemote reports whether resolution selected configured remote
@@ -90,6 +105,27 @@ func (d ResolvedDaemon) ConfiguredRemote() bool {
 		return d.namedRemote
 	default:
 		return false
+	}
+}
+
+// Labels `kata daemon locate` reports as its source, and Discover as its
+// DiscoveredDaemon.Source.
+const (
+	DiscoveryLabelDaemonFlag   = "daemon_flag"
+	DiscoveryLabelConfigured   = "configured"
+	DiscoveryLabelLocalDefault = "local_default"
+)
+
+// DiscoveryLabel names the selection input class: an explicit catalog name,
+// configured endpoint or pinned profile, or the default local daemon.
+func (d ResolvedDaemon) DiscoveryLabel() string {
+	switch {
+	case d.Source == DaemonSourceNamedCatalog:
+		return DiscoveryLabelDaemonFlag
+	case d.ConfiguredRemote() || d.LocalProfile != nil:
+		return DiscoveryLabelConfigured
+	default:
+		return DiscoveryLabelLocalDefault
 	}
 }
 
@@ -112,6 +148,7 @@ func (d ResolvedDaemon) Running() RunningDaemon {
 func (d ResolvedDaemon) WithRunning(running RunningDaemon) ResolvedDaemon {
 	refreshed := resolvedForRunning(d.Source, d.Name, running)
 	refreshed.Token = d.Token
+	refreshed.Transport = d.Transport
 	refreshed.AllowInsecure = d.AllowInsecure
 	refreshed.TrustPrivateNetwork = d.TrustPrivateNetwork
 	refreshed.namedRemote = d.namedRemote
@@ -312,7 +349,9 @@ func discoverResolved(ctx context.Context, dataDir string, scan liveDaemonScanne
 	return ResolvedDaemon{}, false, unreachable
 }
 
-func ensureLocalResolved(ctx context.Context) (ResolvedDaemon, error) {
+// EnsureResolvedDefaultLocal reaches the current home's default daemon, starting
+// it when needed, whatever KATA_SERVER, workspace config, or active_daemon say.
+func EnsureResolvedDefaultLocal(ctx context.Context) (ResolvedDaemon, error) {
 	running, err := ensureLocalRunningTarget(ctx)
 	if err != nil {
 		return ResolvedDaemon{}, err

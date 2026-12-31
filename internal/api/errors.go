@@ -2,9 +2,12 @@
 package api
 
 import (
+	"bytes"
 	"context"
 	"encoding/json/v2"
+	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"reflect"
 	"strings"
@@ -26,6 +29,70 @@ type ErrorEnvelope struct {
 	Error  ErrorBody `json:"error"`
 }
 
+// ParsePrefixedErrorEnvelope decodes a hub error following an optional prefix.
+func ParsePrefixedErrorEnvelope(raw string) (string, ErrorBody, bool) {
+	start := strings.IndexByte(raw, '{')
+	if start < 0 {
+		return "", ErrorBody{}, false
+	}
+	var envelope ErrorEnvelope
+	if err := json.Unmarshal([]byte(raw[start:]), &envelope); err != nil {
+		return "", ErrorBody{}, false
+	}
+	return raw[:start], envelope.Error, true
+}
+
+const (
+	// StatusClientClosedRequest is the non-standard 4xx status used when a
+	// client closes or cancels an HTTP request before the server responds.
+	StatusClientClosedRequest = 499
+
+	CodeClientClosed = "client_closed"
+	CodeShuttingDown = "shutting_down"
+	CodeServerBusy   = "server_busy"
+	CodeClaimPending = "claim_pending"
+
+	// RequestTimeoutHeader carries a non-streaming client's remaining request
+	// budget in milliseconds so daemon handlers that forward to upstream peers
+	// can return a diagnostic answer before the client gives up.
+	RequestTimeoutHeader = "X-Kata-Request-Timeout-Ms"
+
+	// ClaimAttemptHeader carries an opaque spoke-generated attempt identifier on
+	// forwarded --if-unowned --ttl claims so the hub can distinguish a retry of
+	// an ambiguous earlier attempt from a competing session sharing an actor.
+	ClaimAttemptHeader = "X-Kata-Claim-Attempt"
+)
+
+// BusyRefusal classifies a 429 body and returns its busy message and code.
+func BusyRefusal(body []byte, host string) (string, string, bool) {
+	var envelope ErrorEnvelope
+	_ = json.Unmarshal(body, &envelope)
+	switch strings.TrimSpace(envelope.Error.Code) {
+	case CodeServerBusy:
+		return envelope.Error.Message, envelope.Error.Code, true
+	case "", "admission_limited":
+		return host + " is busy; try again in a minute", envelope.Error.Code, true
+	default:
+		return "", envelope.Error.Code, false
+	}
+}
+
+// InspectBusyResponse reads a bounded error prefix and restores it for the caller.
+func InspectBusyResponse(resp *http.Response, host string) (string, string, bool) {
+	if resp == nil || resp.StatusCode != http.StatusTooManyRequests || resp.Body == nil {
+		return "", "", false
+	}
+	body, err := io.ReadAll(io.LimitReader(resp.Body, 4096))
+	resp.Body = struct {
+		io.Reader
+		io.Closer
+	}{io.MultiReader(bytes.NewReader(body), resp.Body), resp.Body}
+	if err != nil {
+		return "", "", false
+	}
+	return BusyRefusal(body, host)
+}
+
 // APIError is the Go representation that handlers return; satisfies Huma's
 // StatusError interface so the framework serializes the envelope verbatim.
 // Plan 1 §4.6 fixes the public name as APIError; renaming would break the
@@ -33,16 +100,88 @@ type ErrorEnvelope struct {
 //
 //nolint:revive // see comment above re: fixed Plan 1 §4.6 public name.
 type APIError struct {
-	Status  int
-	Code    string
-	Message string
-	Hint    string
-	Data    map[string]any
+	Status       int
+	Code         string
+	Message      string
+	Hint         string
+	Data         map[string]any
+	pureCanceled bool
 }
 
 // NewError constructs an APIError. Hint and data are optional.
 func NewError(status int, code, message, hint string, data map[string]any) *APIError {
 	return &APIError{Status: status, Code: code, Message: message, Hint: hint, Data: data}
+}
+
+// ErrShuttingDown is the cancel cause for requests ended by server shutdown.
+// It wraps context.Canceled because net/http returns the cause from outbound
+// calls, and callers must still recognize those errors as cancellation.
+var ErrShuttingDown = fmt.Errorf("server is shutting down: %w", context.Canceled)
+
+// NewRequestCanceledError constructs the response for a canceled request: 503
+// shutting_down when the server ended it, otherwise 499 client_closed. The
+// client of a request ended by shutdown is still connected and must not read
+// the response as a rejection, because a write may already have committed.
+func NewRequestCanceledError(ctx context.Context) *APIError {
+	if context.Cause(ctx) == ErrShuttingDown {
+		return NewError(http.StatusServiceUnavailable, CodeShuttingDown,
+			"stopping; check any change was saved", "", nil)
+	}
+	return NewError(StatusClientClosedRequest, CodeClientClosed, "client closed request", "", nil)
+}
+
+// NewInternalError constructs a 500 internal APIError, remembering whether
+// every branch of err is context.Canceled so Huma or middleware with request
+// context can classify pure cancellation with NewRequestCanceledError.
+func NewInternalError(err error) *APIError {
+	return &APIError{
+		Status:       http.StatusInternalServerError,
+		Code:         "internal",
+		Message:      err.Error(),
+		pureCanceled: isPureCanceledError(err),
+	}
+}
+
+// IsRequestCanceledContext reports whether ctx ended due to plain cancellation
+// or server shutdown rather than a deadline or another cancel cause.
+func IsRequestCanceledContext(ctx context.Context) bool {
+	if ctx == nil {
+		return false
+	}
+	cause := context.Cause(ctx)
+	return cause == context.Canceled || cause == ErrShuttingDown
+}
+
+// IsRequestCanceled reports whether ctx ended due to plain cancellation or
+// server shutdown and every branch of err is context.Canceled. Mixed joined
+// errors, deadlines, and other cancel causes return false so real failures are
+// never masked.
+func IsRequestCanceled(ctx context.Context, err error) bool {
+	return IsRequestCanceledContext(ctx) && isPureCanceledError(err)
+}
+
+func isPureCanceledError(err error) bool {
+	switch e := err.(type) {
+	case nil:
+		return false
+	case *APIError:
+		return e.pureCanceled
+	case interface{ Unwrap() []error }:
+		hasCanceled := false
+		for _, child := range e.Unwrap() {
+			if child != nil {
+				if !isPureCanceledError(child) {
+					return false
+				}
+				hasCanceled = true
+			}
+		}
+		return hasCanceled
+	}
+	if wrapped := errors.Unwrap(err); wrapped != nil {
+		return isPureCanceledError(wrapped)
+	}
+	return err == context.Canceled
 }
 
 // Error implements the standard error interface.
@@ -105,21 +244,33 @@ type embeddedContext = huma.Context
 
 type errorContext struct {
 	embeddedContext
+	statusWritten bool
 }
 
 // Unwrap preserves adapter access through Kata's status-normalizing context.
 func (c *errorContext) Unwrap() huma.Context { return c.embeddedContext }
 
 func (c *errorContext) SetStatus(status int) {
+	if c.statusWritten {
+		return
+	}
+	c.statusWritten = true
 	c.embeddedContext.SetStatus(normalizeHumaStatus(status))
 }
 
 // TransformHumaError converts framework-generated errors to Kata's stable
-// envelope. Explicit APIError values pass through unchanged. Setting the
+// envelope. Explicit APIError values pass through unchanged unless they wrap a
+// pure context.Canceled error on a canceled request. Setting the
 // content type here also prevents Huma's default ErrorModel from leaving an
 // application/problem+json header behind after transformation.
 func TransformHumaError(ctx huma.Context, _ string, value any) (any, error) {
-	if _, ok := value.(*APIError); ok {
+	if apiErr, ok := value.(*APIError); ok {
+		if IsRequestCanceled(ctx.Context(), apiErr) {
+			canceled := NewRequestCanceledError(ctx.Context())
+			ctx.SetHeader("Content-Type", "application/json")
+			ctx.SetStatus(canceled.Status)
+			return canceled, nil
+		}
 		return value, nil
 	}
 
@@ -233,13 +384,10 @@ func WriteEnvelope(w http.ResponseWriter, status int, code, message string) {
 	_, _ = w.Write(body)
 }
 
-// EnsureCancelled is a small helper so handlers can early-return when ctx is
-// cancelled without producing a 500 envelope.
-func EnsureCancelled(ctx context.Context) error {
-	if err := ctx.Err(); err != nil {
-		return NewError(499, "client_closed", err.Error(), "", nil)
-	}
-	return nil
+// WriteRequestCanceled writes the NewRequestCanceledError envelope.
+func WriteRequestCanceled(ctx context.Context, w http.ResponseWriter) {
+	canceled := NewRequestCanceledError(ctx)
+	WriteEnvelope(w, canceled.Status, canceled.Code, canceled.Message)
 }
 
 // NewRelayCrossProjectLinksError identifies the side whose links block relay setup or reset.

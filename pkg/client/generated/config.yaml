@@ -18,3 +18,11 @@ overlay:
   sources:
     - native_uuid_overlay.yaml
     - agent_overlay.yaml
+    - summary_overlay.yaml
+    - cron_execution_overlay.yaml
+    - cron_stats_overlay.yaml
+    - cron_validate_overlay.yaml
+    - cron_staleness_overlay.yaml
+    - cron_usage_overlay.yaml
+    - cron_runtime_overlay.yaml
+    - claim_next_overlay.yaml

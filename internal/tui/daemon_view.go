@@ -4,6 +4,7 @@ import (
 	"context"
 
 	tea "charm.land/bubbletea/v2"
+	"go.kenn.io/kata/internal/tui/tuiclient"
 )
 
 type daemonRow struct {
@@ -136,10 +137,9 @@ func (m Model) handleDaemonSwitchResult(msg daemonSwitchResultMsg) (Model, tea.C
 }
 
 func (m Model) installDaemonConnection(conn daemonConnection) (Model, tea.Cmd) {
-	actor := m.list.actor
 	previousView := m.view
 	m.connGen++
-	conn.api.telemetry = m.telemetry
+	conn.api.Telemetry = m.telemetry
 	m.api = newUndoClient(conn.api)
 	m.undoHistory.clear("connected to a different daemon")
 	m.undoInFlight = false
@@ -159,15 +159,14 @@ func (m Model) installDaemonConnection(conn daemonConnection) (Model, tea.Cmd) {
 		m.prevView = viewList
 	}
 	m.focus = focusList
-	m.list = newListModel()
-	m.list.actor = actor
+	m.list = m.resetListModel()
 	m.detail = newDetailModel()
 	m.cache = newIssueCache()
 	m.projectLabels = newLabelCache()
 	m.projectsByID = map[int64]string{}
 	m.projectUIDByID = map[int64]string{}
 	m.projectIdentByID = map[int64]string{}
-	m.projectStats = map[int64]ProjectStatsSummary{}
+	m.projectStats = map[int64]tuiclient.ProjectStatsSummary{}
 	m.projectsCursor = 0
 	m.projectsGen = 0
 	m.federation = federationState{}
@@ -176,14 +175,20 @@ func (m Model) installDaemonConnection(conn daemonConnection) (Model, tea.Cmd) {
 	m.pendingRefetch = false
 	m.projectsStale = false
 	m.projectsRefetchPending = false
+	if m.transfer != nil {
+		m.transfer.cancel()
+		m.transfer = nil
+	}
 	m.input = inputState{}
 	m.modal = modalNone
+	m.unlinkPrompt = nil
 	m.move = moveState{}
 	m.closeRequiresEvidence = false
 	m.issueScoped = false
 	m.scopedWritable = false
 	m.authCapabilitiesReady = false
-	m.activeAuth = AuthInfo{}
+	m.attachmentsEnabled = false
+	m.activeAuth = tuiclient.AuthInfo{}
 	m.activeAuthError = ""
 	m.activeAuthRejected = false
 	m.authCapabilitiesRequired = true
@@ -195,7 +200,7 @@ func (m Model) installDaemonConnection(conn daemonConnection) (Model, tea.Cmd) {
 		m.projectsByID = make(map[int64]string, len(conn.init.projects))
 		m.projectUIDByID = make(map[int64]string, len(conn.init.projects))
 		m.projectIdentByID = make(map[int64]string, len(conn.init.projects))
-		m.projectStats = make(map[int64]ProjectStatsSummary, len(conn.init.projects))
+		m.projectStats = make(map[int64]tuiclient.ProjectStatsSummary, len(conn.init.projects))
 		for _, r := range conn.init.projects {
 			m.projectsByID[r.ID] = r.Name
 			m.projectUIDByID[r.ID] = r.UID

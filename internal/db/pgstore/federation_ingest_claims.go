@@ -25,6 +25,9 @@ func (s *Store) annotateFederationIngestClaimWorkTx(
 	event db.RemoteEvent,
 	rootHolder db.ClaimPrincipal,
 ) ([]db.Event, error) {
+	// These audits describe federation ingest, so they must not inherit the
+	// sync request's display contribution.
+	ctx = db.WithoutEventTeammate(ctx)
 	issueUIDs, err := federationIngestClaimAuditIssueUIDs(event)
 	if err != nil || len(issueUIDs) == 0 {
 		return nil, err

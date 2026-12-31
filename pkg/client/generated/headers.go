@@ -31,8 +31,28 @@ type ReplaceCronJobHeaders struct {
 	Authorization *string `json:"Authorization,omitempty"`
 }
 
+type PauseCronJobHeaders struct {
+	Authorization *string `json:"Authorization,omitempty"`
+}
+
 type RestoreCronJobHeaders struct {
 	Authorization *string `json:"Authorization,omitempty"`
+}
+
+type ResumeCronJobHeaders struct {
+	Authorization *string `json:"Authorization,omitempty"`
+}
+
+type ResumeCronProjectHeaders struct {
+	IfMatch *string `json:"If-Match,omitempty"`
+}
+
+type PauseCronProjectHeaders struct {
+	IfMatch *string `json:"If-Match,omitempty"`
+}
+
+type PruneCronRunsHeaders struct {
+	XKataConfirm *string `json:"X-Kata-Confirm,omitempty"`
 }
 
 type FederatedDocbankCapabilitiesHeaders struct {
@@ -89,6 +109,10 @@ type GetRelayResetHeaders struct {
 	Authorization      *string `json:"Authorization,omitempty"`
 }
 
+type RelayRootKeyTransitionsHeaders struct {
+	Authorization *string `json:"Authorization,omitempty"`
+}
+
 type AcceptRelayDeliveriesHeaders struct {
 	Authorization *string `json:"Authorization,omitempty"`
 }
@@ -123,6 +147,11 @@ type EditIssueHeaders struct {
 
 	// XKataProjectAliasKind Workspace alias kind; required with X-Kata-Project-Alias
 	XKataProjectAliasKind *string `json:"X-Kata-Project-Alias-Kind,omitempty"`
+	IfMatch               *string `json:"If-Match,omitempty"`
+}
+
+type AssignIssueHeaders struct {
+	IfMatch *string `json:"If-Match,omitempty"`
 }
 
 type ClaimIssueHeaders struct {
@@ -144,8 +173,20 @@ type MoveIssueHeaders struct {
 	IfMatch *string `json:"If-Match,omitempty"`
 }
 
+type SetIssuePriorityHeaders struct {
+	IfMatch *string `json:"If-Match,omitempty"`
+}
+
 type PurgeIssueHeaders struct {
 	XKataConfirm *string `json:"X-Kata-Confirm,omitempty"`
+}
+
+type ReopenIssueHeaders struct {
+	IfMatch *string `json:"If-Match,omitempty"`
+}
+
+type UnassignIssueHeaders struct {
+	IfMatch *string `json:"If-Match,omitempty"`
 }
 
 type CreateCommentHeaders struct {
@@ -163,6 +204,7 @@ type UpdateLabelsHeaders struct {
 
 	// XKataProjectAliasKind Workspace alias kind; required with X-Kata-Project-Alias
 	XKataProjectAliasKind *string `json:"X-Kata-Project-Alias-Kind,omitempty"`
+	IfMatch               *string `json:"If-Match,omitempty"`
 }
 
 type AddLabelHeaders struct {
@@ -171,6 +213,11 @@ type AddLabelHeaders struct {
 
 	// XKataProjectAliasKind Workspace alias kind; required with X-Kata-Project-Alias
 	XKataProjectAliasKind *string `json:"X-Kata-Project-Alias-Kind,omitempty"`
+	IfMatch               *string `json:"If-Match,omitempty"`
+}
+
+type RemoveLabelHeaders struct {
+	IfMatch *string `json:"If-Match,omitempty"`
 }
 
 type GetIssueLeaseStatusHeaders struct {
@@ -193,6 +240,14 @@ type RenewIssueLeaseHeaders struct {
 	Authorization *string `json:"Authorization,omitempty"`
 }
 
+type CreateLinkHeaders struct {
+	IfMatch *string `json:"If-Match,omitempty"`
+}
+
+type DeleteLinkHeaders struct {
+	IfMatch *string `json:"If-Match,omitempty"`
+}
+
 type PatchIssueMetadataHeaders struct {
 	IfMatch *string `json:"If-Match,omitempty"`
 }
@@ -207,6 +262,15 @@ type NotifyIssueHeaders struct {
 
 type PatchProjectMetadataHeaders struct {
 	IfMatch *string `json:"If-Match,omitempty"`
+}
+
+type ClaimNextReadyIssueHeaders struct {
+	Authorization  *string `json:"Authorization,omitempty"`
+	IdempotencyKey *string `json:"Idempotency-Key,omitempty" validate:"omitempty,max=256"`
+}
+
+func (c ClaimNextReadyIssueHeaders) Validate() error {
+	return runtime.ConvertValidatorError(typesValidator.Struct(c))
 }
 
 type CreateRecurrenceHeaders struct {

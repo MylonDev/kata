@@ -6,6 +6,7 @@ import (
 
 	"charm.land/lipgloss/v2"
 	"github.com/mattn/go-runewidth"
+	"go.kenn.io/kata/internal/tui/tuiclient"
 	"go.kenn.io/kit/tui/helplayout"
 )
 
@@ -36,6 +37,7 @@ func helpSections(km keymap) []helpSection {
 			r(km.AddBlocker), r(km.AddLink), r(km.AddLabel),
 			r(km.RemoveLabel), r(km.AssignOwner), r(km.ClearOwner), r(km.TimedAssignment),
 			r(km.SetPriority), r(km.SetRecurrence),
+			r(km.UploadAttachment), r(km.SaveAttachment), r(km.UnlinkAttachment),
 		}},
 		{"Children", []helplayout.HelpItem{
 			r(km.NewChild),
@@ -51,7 +53,7 @@ func helpSections(km keymap) []helpSection {
 			{Key: "ctrl+u", Description: "clear prompt"},
 		}},
 		{"Filters", []helplayout.HelpItem{
-			r(km.Search), r(km.FilterStatus), r(km.FilterForm), r(km.ClearFilters),
+			r(km.Search), r(km.DaemonSearch), r(km.FilterStatus), r(km.FilterForm), r(km.ClearFilters),
 			{Key: "ctrl+r", Description: "reset filter form"},
 		}},
 	}
@@ -80,7 +82,7 @@ func keyDisplay(k key) string {
 }
 
 // renderHelp builds the help overlay. width picks column count.
-func renderHelp(km keymap, width int, filter ListFilter) string {
+func renderHelp(km keymap, width int, filter tuiclient.ListFilter) string {
 	cols := chunkSections(helpSections(km), helpColumnCount(width))
 	rendered := make([]string, len(cols))
 	for i, g := range cols {

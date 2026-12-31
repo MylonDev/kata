@@ -13,6 +13,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"testing/synctest"
@@ -23,6 +24,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"go.kenn.io/kata/internal/config"
+	"go.kenn.io/kit/atomicfile"
 )
 
 // appTestTransport fakes GitHub's token endpoint and API. It counts mints,
@@ -55,17 +57,25 @@ func (rt *appTestTransport) RoundTrip(req *http.Request) (*http.Response, error)
 	return &http.Response{StatusCode: status, Header: make(http.Header), Body: io.NopCloser(strings.NewReader(body)), Request: req}, nil
 }
 
+// privateTempDir is a temp dir that passes the key file folder checks under any umask.
+func privateTempDir(t *testing.T) string {
+	t.Helper()
+	dir := t.TempDir()
+	require.NoError(t, os.Chmod(dir, 0o700)) //nolint:gosec // G302: a directory needs its execute bit
+	return dir
+}
+
 func writeAppTestKey(t *testing.T, path string) *rsa.PrivateKey {
 	t.Helper()
 	key, err := rsa.GenerateKey(rand.Reader, 2048)
 	require.NoError(t, err)
-	require.NoError(t, os.WriteFile(path, pem.EncodeToMemory(&pem.Block{Type: "RSA PRIVATE KEY", Bytes: x509.MarshalPKCS1PrivateKey(key)}), 0600))
+	require.NoError(t, atomicfile.WriteFile(path, pem.EncodeToMemory(&pem.Block{Type: "RSA PRIVATE KEY", Bytes: x509.MarshalPKCS1PrivateKey(key)}), atomicfile.WithPrivate()))
 	return key
 }
 
 func appTestResolver(t *testing.T) (*CredentialResolver, string) {
 	t.Helper()
-	path := filepath.Join(t.TempDir(), "app.pem")
+	path := filepath.Join(privateTempDir(t), "app.pem")
 	writeAppTestKey(t, path)
 	return NewCredentialResolver(config.GitHubSyncConfig{Apps: []config.GitHubAppConfig{{Owner: "example-owner", AppID: 123, InstallationID: 456, PrivateKeyPath: path}}}, nil), path
 }
@@ -141,13 +151,24 @@ func TestCredentialResolverAppRejectsBadKeyOnSetup(t *testing.T) {
 		want    string
 	}{
 		{"missing", func(t *testing.T, path string) { require.NoError(t, os.Remove(path)) }, "read GitHub App private key"},
-		{"invalid", func(t *testing.T, path string) { require.NoError(t, os.WriteFile(path, []byte("invalid"), 0600)) }, "parse GitHub App private key"},
+		{"invalid", func(t *testing.T, path string) {
+			require.NoError(t, atomicfile.WriteFile(path, []byte("invalid"), atomicfile.WithPrivate()))
+		}, "parse GitHub App private key"},
+		{"readable by others", func(t *testing.T, path string) {
+			require.NoError(t, os.Chmod(path, 0o644)) //nolint:gosec // G302: intentionally readable to prove rejection
+		}, "read GitHub App private key"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
+			if tc.name == "readable by others" && runtime.GOOS == "windows" {
+				t.Skip("Unix file permission contract")
+			}
 			resolver, path := appTestResolver(t)
 			tc.prepare(t, path)
 			_, err := resolver.Transport(t.Context(), Binding{Host: "github.com", Owner: "example-owner", Repo: "first"}, &appTestTransport{expiry: time.Hour})
 			require.ErrorContains(t, err, tc.want)
+			if tc.name == "readable by others" {
+				assert.NotContains(t, err.Error(), path)
+			}
 		})
 	}
 }
@@ -579,7 +600,7 @@ func (rt *recordingRoundTripper) RoundTrip(req *http.Request) (*http.Response, e
 }
 
 func TestGraphQLIncrementalParentQueryGuardAcceptsOnlyGeneratedShape(t *testing.T) {
-	query := `query($owner: String!, $repo: String!) { repository(owner: $owner, name: $repo) { i0: issue(number: 3) { number fullDatabaseId parent { number fullDatabaseId } } } }`
+	query := `query($owner: String!, $repo: String!) { repository(owner: $owner, name: $repo) { databaseId i0: issue(number: 3) { number fullDatabaseId repository { databaseId } parent { number fullDatabaseId } } } }`
 	assert.True(t, graphQLQueryMatchesParentQuery(query))
 	statusQuery := `query($owner: String!, $repo: String!) { repository(owner: $owner, name: $repo) { i0: issue(number: 3) { fullDatabaseId number state stateReason closedAt updatedAt repository { databaseId } } } }`
 	assert.True(t, graphQLQueryMatchesParentQuery(statusQuery))
@@ -587,7 +608,7 @@ func TestGraphQLIncrementalParentQueryGuardAcceptsOnlyGeneratedShape(t *testing.
 	for _, bad := range []string{
 		strings.Replace(query, "number: 3", "number: -3", 1),
 		strings.Replace(query, "i0:", "i1:", 1),
-		strings.Replace(query, "fullDatabaseId parent", "title fullDatabaseId parent", 1),
+		strings.Replace(query, "fullDatabaseId repository", "title fullDatabaseId repository", 1),
 		strings.Replace(query, "query(", "mutation(", 1),
 		strings.Replace(query, "name: $repo", "name: \"foreign-repo\"", 1),
 	} {

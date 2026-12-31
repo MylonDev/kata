@@ -113,7 +113,7 @@ func invalidJSONErr(entity string, id int64, field string) error {
 // ExportMeta streams every meta row ordered by key.
 func (d *Store) ExportMeta(ctx context.Context) iter.Seq2[db.MetaKV, error] {
 	return streamRows(ctx, d.readQ, "meta",
-		`SELECT key, value FROM meta ORDER BY key ASC`, nil,
+		`SELECT key, value FROM meta WHERE substr(key,1,length($1))<>$1 ORDER BY key ASC`, []any{db.IssuePublicationMetaPrefix},
 		func(rows *sql.Rows) (db.MetaKV, error) {
 			var rec db.MetaKV
 			if err := rows.Scan(&rec.Key, &rec.Value); err != nil {
@@ -345,7 +345,7 @@ func (d *Store) ExportIssueLabels(ctx context.Context, f db.ExportFilter) iter.S
 // drop unless IncludeDeleted is true.
 func (d *Store) ExportImportMappings(ctx context.Context, f db.ExportFilter) iter.Seq2[db.ImportMappingExport, error] {
 	query := `SELECT id, source, external_id, object_type, project_id, issue_id, comment_id, link_id, label,
-	                 CAST(source_updated_at AS TEXT), CAST(imported_at AS TEXT), observed_status, CAST(observed_status_at AS TEXT), pending_event_uid, remote_locator
+	                 CAST(source_updated_at AS TEXT), CAST(imported_at AS TEXT), observed_status, CAST(observed_status_at AS TEXT), pending_event_uid, remote_locator, source_snapshot
 	          FROM import_mappings`
 	var clauses []string
 	var args []any
@@ -372,7 +372,7 @@ func (d *Store) ExportImportMappings(ctx context.Context, f db.ExportFilter) ite
 		func(rows *sql.Rows) (db.ImportMappingExport, error) {
 			var rec db.ImportMappingExport
 			if err := rows.Scan(&rec.ID, &rec.Source, &rec.ExternalID, &rec.ObjectType, &rec.ProjectID,
-				&rec.IssueID, &rec.CommentID, &rec.LinkID, &rec.Label, &rec.SourceUpdatedAt, &rec.ImportedAt, &rec.ObservedStatus, &rec.ObservedStatusAt, &rec.PendingEventUID, &rec.RemoteLocator); err != nil {
+				&rec.IssueID, &rec.CommentID, &rec.LinkID, &rec.Label, &rec.SourceUpdatedAt, &rec.ImportedAt, &rec.ObservedStatus, &rec.ObservedStatusAt, &rec.PendingEventUID, &rec.RemoteLocator, &rec.SourceSnapshot); err != nil {
 				return db.ImportMappingExport{}, scanError("import_mapping", err)
 			}
 			return db.NormalizeIssueStatusExport(rec)
@@ -680,7 +680,7 @@ func (d *Store) ExportPendingClaimRequests(ctx context.Context, f db.ExportFilte
 	                 CAST(pending_claim_requests.last_attempt_at AS TEXT),
 	                 pending_claim_requests.last_error,
 	                 CAST(pending_claim_requests.rejected_at AS TEXT),
-	                 CAST(pending_claim_requests.resolved_at AS TEXT)
+	                 CAST(pending_claim_requests.resolved_at AS TEXT), pending_claim_requests.accepted_upstream
 	          FROM pending_claim_requests
 	          JOIN issues ON issues.id = pending_claim_requests.issue_id` +
 		exportWhere("issues", f) + ` ORDER BY pending_claim_requests.id ASC`
@@ -690,7 +690,7 @@ func (d *Store) ExportPendingClaimRequests(ctx context.Context, f db.ExportFilte
 			if err := rows.Scan(&rec.ID, &rec.RequestUID, &rec.ProjectID, &rec.IssueID,
 				&rec.IssueUID, &rec.Holder, &rec.HolderInstanceUID, &rec.ClientKind,
 				&rec.ClaimKind, &rec.TTLSeconds, &rec.Purpose, &rec.RequestedAt, &rec.LastAttemptAt, &rec.LastError,
-				&rec.RejectedAt, &rec.ResolvedAt); err != nil {
+				&rec.RejectedAt, &rec.ResolvedAt, &rec.AcceptedUpstream); err != nil {
 				return db.PendingClaimRequestExport{}, scanError("pending_claim_request", err)
 			}
 			return rec, nil

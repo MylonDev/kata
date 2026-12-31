@@ -24,6 +24,7 @@ import (
 	"go.kenn.io/kata/internal/config"
 	"go.kenn.io/kata/internal/daemonruntime"
 	"go.kenn.io/kata/internal/federationsigning/signingpolicy"
+	"go.kenn.io/kata/internal/httpurl"
 	"go.kenn.io/kata/internal/shellquote"
 	kitdaemon "go.kenn.io/kit/daemon"
 )
@@ -128,15 +129,19 @@ func (e *LocalDaemonUnreachableError) RecoveryAdvice() string {
 	}
 	switch {
 	case e.Profile != "" && e.ProfileAutostart:
-		if goruntime.GOOS == "windows" {
-			return message + "Then run in PowerShell kata --daemon '" + strings.ReplaceAll(e.Profile, "'", "''") + "' daemon recover"
-		}
-		return message + "Then run kata --daemon " + shellquote.Quote(e.Profile) + " daemon recover"
+		return message + "Then " + profileCommandAdvice(e.Profile, "recover")
 	case e.autoStarted:
 		return message + "Then rerun the original command or any command that autostarts the daemon. daemon status, daemon diagnose, and health only inspect"
 	default:
 		return message + "Then start it again the way you originally started it (same options and environment)"
 	}
+}
+
+func profileCommandAdvice(profile, command string) string {
+	if goruntime.GOOS == "windows" {
+		return "run in PowerShell kata --daemon '" + strings.ReplaceAll(profile, "'", "''") + "' daemon " + command
+	}
+	return "run kata --daemon " + shellquote.Quote(profile) + " daemon " + command
 }
 
 func (e *LocalDaemonUnreachableError) profilingAdvice() string {
@@ -170,15 +175,17 @@ type runtimeRecordReader func(string) ([]kitdaemon.RuntimeRecord, error)
 
 type liveDaemonScanner func(context.Context, string) iter.Seq2[liveDaemon, error]
 
+func listRuntimeRecords(dir string) ([]kitdaemon.RuntimeRecord, error) {
+	return (kitdaemon.RuntimeStore{Dir: dir}).List()
+}
+
 // liveDaemons scans the namespace's runtime records lazily. A successful
 // result contains a live daemon; an error result preserves store, context, or
 // unreachable-endpoint failures for callers that must distinguish them from
 // an empty store. Laziness is load bearing: Discover runs on every CLI
 // invocation and must stop after the first live record.
 func liveDaemons(ctx context.Context, dataDir string) iter.Seq2[liveDaemon, error] {
-	return liveDaemonsUsing(ctx, dataDir, func(dir string) ([]kitdaemon.RuntimeRecord, error) {
-		return (kitdaemon.RuntimeStore{Dir: dir}).List()
-	}, probeAddressWithError)
+	return liveDaemonsUsing(ctx, dataDir, listRuntimeRecords, probeAddressWithError)
 }
 
 // liveDaemonsReadOnly scans runtime records without creating or repairing
@@ -196,7 +203,7 @@ func liveDaemonsUsing(ctx context.Context, dataDir string, readRecords runtimeRe
 			return
 		}
 		for _, r := range recs {
-			if !daemonruntime.RuntimeRecordWorthProbing(r) {
+			if daemonruntime.IsTypedPathCopy(r) || !daemonruntime.RuntimeRecordWorthProbing(r) {
 				continue
 			}
 			ep := r.Endpoint()
@@ -258,8 +265,12 @@ func NewLocalDaemonUnreachable(dataDir string, r kitdaemon.RuntimeRecord, cause 
 // returns ErrLocalDaemonUnreachable so callers do not mistake a permission or
 // transport failure for an absent daemon.
 func Discover(ctx context.Context, dataDir string) (string, bool, error) {
+	return discoverUsing(ctx, dataDir, liveDaemons)
+}
+
+func discoverUsing(ctx context.Context, dataDir string, scan liveDaemonScanner) (string, bool, error) {
 	var unreachable error
-	for candidate, err := range liveDaemons(ctx, dataDir) {
+	for candidate, err := range scan(ctx, dataDir) {
 		if err == nil {
 			return candidate.BaseURL, true, nil
 		}
@@ -361,6 +372,7 @@ const SSEHandshakeTimeout = 10 * time.Second
 // is non-zero only for SSE clients.
 type Opts struct {
 	FederationSigning     *signingpolicy.Source
+	FederationCertificate string
 	Timeout               time.Duration
 	ResponseHeaderTimeout time.Duration
 	AllowInsecure         bool
@@ -380,6 +392,7 @@ type Opts struct {
 // process and therefore cannot rely on the package-global auth resolution
 // path.
 type TargetAuth struct {
+	Transport           config.CatalogTransport
 	Token               string
 	AllowInsecure       bool
 	TrustPrivateNetwork bool
@@ -401,21 +414,15 @@ func NewHTTPClient(ctx context.Context, baseURL string, opts Opts) (*http.Client
 				target.Name, target.BaseURL, strings.TrimRight(baseURL, "/"))
 		}
 		if !target.Local {
-			auth := resolveAuthConfig()
 			if token := authTokenEnvOverride(); token != "" {
-				return NewHTTPClientForTarget(ctx, baseURL,
-					TargetAuth{
-						Token:               token,
-						AllowInsecure:       target.AllowInsecure,
-						TrustPrivateNetwork: auth.TrustPrivateNetwork,
-					}, opts)
+				target.Token = token
 			}
-			return NewHTTPClientForTarget(ctx, baseURL,
-				TargetAuth{
-					Token:               target.Token,
-					AllowInsecure:       target.AllowInsecure,
-					TrustPrivateNetwork: auth.TrustPrivateNetwork,
-				}, opts)
+			return NewHTTPClientForTarget(ctx, baseURL, TargetAuth{
+				Transport:           target.Transport,
+				Token:               target.Token,
+				AllowInsecure:       target.AllowInsecure,
+				TrustPrivateNetwork: resolveAuthConfig().TrustPrivateNetwork,
+			}, opts)
 		}
 		if target.Token != "" {
 			return NewHTTPClientWithBearer(ctx, baseURL, target.Token, opts)
@@ -454,12 +461,18 @@ func NewHTTPClientForTarget(ctx context.Context, baseURL string, auth TargetAuth
 	if err != nil {
 		return nil, err
 	}
-	rt, err := authBearerTransport(c.Transport, auth.Token, baseURL,
-		auth.TrustPrivateNetwork, auth.AllowInsecure)
-	if err != nil {
+	return configureTarget(c, baseURL, auth)
+}
+
+func configureTarget(c *http.Client, baseURL string, auth TargetAuth) (*http.Client, error) {
+	policy := bearerPolicyFor(auth.TrustPrivateNetwork, auth.AllowInsecure)
+	policy.CatalogTransport = auth.Transport
+	if err := policy.ConfigureClient(c, baseURL, auth.Token); err != nil {
 		return nil, err
 	}
-	c.Transport = rt
+	if err := ConfigureOriginPinnedRedirects(c, baseURL); err != nil {
+		return nil, err
+	}
 	return c, nil
 }
 
@@ -474,8 +487,9 @@ func NewHTTPClientForResolved(ctx context.Context, d ResolvedDaemon, opts Opts) 
 	if d.BaseURL == "" {
 		return nil, errors.New("resolved daemon has no base URL")
 	}
+	auth := TargetAuth{Transport: d.Transport, Token: d.Token, AllowInsecure: d.AllowInsecure, TrustPrivateNetwork: d.TrustPrivateNetwork}
 	if d.UnixSocket != "" {
-		c, err := newUnixHTTPClient(d.UnixSocket, d.Token, d.BaseURL, d.TrustPrivateNetwork, d.AllowInsecure, opts)
+		c, err := configureTarget(unixClient(d.UnixSocket, opts), d.BaseURL, auth)
 		if err == nil && d.LocalProfile != nil {
 			c.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
 		}
@@ -495,11 +509,7 @@ func NewHTTPClientForResolved(ctx context.Context, d ResolvedDaemon, opts Opts) 
 		}
 		return &http.Client{Transport: rt, Timeout: opts.Timeout, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}, nil
 	}
-	return NewHTTPClientForTarget(ctx, d.BaseURL, TargetAuth{
-		Token:               d.Token,
-		AllowInsecure:       d.AllowInsecure,
-		TrustPrivateNetwork: d.TrustPrivateNetwork,
-	}, opts)
+	return NewHTTPClientForTarget(ctx, d.BaseURL, auth, opts)
 }
 
 func newHTTPClientWithAuth(ctx context.Context, baseURL string, auth config.AuthConfig, opts Opts) (*http.Client, error) {
@@ -522,7 +532,7 @@ func newHTTPClientWithAuth(ctx context.Context, baseURL string, auth config.Auth
 
 func newHTTPClientWithoutAuth(ctx context.Context, baseURL string, opts Opts) (*http.Client, error) {
 	if !strings.HasPrefix(baseURL, UnixBase) {
-		return tcpClient(opts)
+		return tcpClient(baseURL, opts)
 	}
 	ns, err := daemonruntime.NewNamespace()
 	if err != nil {
@@ -543,19 +553,19 @@ func newHTTPClientWithoutAuth(ctx context.Context, baseURL string, opts Opts) (*
 	return nil, errors.New("no unix-socket daemon found")
 }
 
-func tcpClient(opts Opts) (*http.Client, error) {
-	c := &http.Client{Timeout: opts.Timeout}
+func tcpClient(baseURL string, opts Opts) (*http.Client, error) {
+	c := &http.Client{Transport: httpurl.TransportFor(baseURL), Timeout: httpurl.TimeoutFor(baseURL, opts.Timeout)}
 	if opts.ResponseHeaderTimeout == 0 {
 		return c, nil
 	}
-	// Clone http.DefaultTransport instead of building a bare *http.Transport
+	// Clone the selected transport instead of building a bare *http.Transport
 	// so we keep ProxyFromEnvironment, dial timeouts, TLS handshake timeout,
 	// and HTTP/2 negotiation. Streaming clients have no overall Client.Timeout,
 	// so a missing default could let DNS/TCP/TLS phases hang indefinitely
 	// before ResponseHeaderTimeout could fire.
-	t, ok := http.DefaultTransport.(*http.Transport)
+	t, ok := c.Transport.(*http.Transport)
 	if !ok {
-		return nil, errors.New("http.DefaultTransport is not *http.Transport")
+		return nil, errors.New("HTTP transport is not *http.Transport")
 	}
 	clone := t.Clone()
 	clone.ResponseHeaderTimeout = opts.ResponseHeaderTimeout

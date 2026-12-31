@@ -8,6 +8,11 @@ import (
 	sdkmcp "github.com/modelcontextprotocol/go-sdk/mcp"
 )
 
+// ServeStartupSections returns the sections published by kata mcp serve.
+func ServeStartupSections() []string {
+	return []string{"issue_discovery", "issue_mutation"}
+}
+
 // LoadedSections retains section selections across servers with the same
 // principal and options. Its zero value is ready to use; it holds no servers.
 type LoadedSections struct {
@@ -70,7 +75,7 @@ func registerSectionLoaders(server *sdkmcp.Server, options Options) error {
 	if options.Events {
 		for i := range sections {
 			if sections[i].section == "coordination" {
-				sections[i].tools = []string{"kata.assign", "kata.event_subscriptions", "kata.inbox", "kata.status", "kata.unassign"}
+				sections[i].tools = []string{"kata.assign", "kata.event_subscriptions", "kata.inbox", "kata.notify", "kata.status", "kata.unassign"}
 				sections[i].description += " Native Events can signal exact-recipient inbox changes. Includes the principal's webhook delivery health from the daemon."
 				sections[i].register = func(server *sdkmcp.Server, h toolHandlers) {
 					registerCoordinationTools(server, h)
@@ -101,9 +106,13 @@ func registerSectionLoaders(server *sdkmcp.Server, options Options) error {
 				if loaded[definition.section] {
 					options.LoadedSections.selectSection(definition.section)
 				}
+				tools := make([]string, len(definition.tools))
+				for i, name := range definition.tools {
+					tools[i] = publicToolName(name)
+				}
 				return successResult(), ToolSectionOutput{
 					Section: definition.section, Available: definition.available,
-					Loaded: loaded[definition.section], Tools: append([]string(nil), definition.tools...),
+					Loaded: loaded[definition.section], Tools: tools,
 				}, nil
 			})
 	}
@@ -125,6 +134,13 @@ func registerSectionLoaders(server *sdkmcp.Server, options Options) error {
 			load(definition)
 		}
 	}
+	if options.ServeStartup {
+		registerCloseTool(server, handlers)
+		registerProjectsTool(server, handlers)
+		if options.Scope.Mode() == ScopeAll {
+			registerProjectCreateTool(server, handlers)
+		}
+	}
 	return nil
 }
 
@@ -137,13 +153,13 @@ func toolSections(storageAvailable, tokenAdminAvailable bool) []toolSection {
 		},
 		{
 			loader: "kata.load_coordination", section: "coordination", title: "Load coordination tools",
-			description: "Load inbox, assign, unassign, and issue-status tools. Inbox reads are paginated. Refresh the MCP tool list.",
-			tools:       []string{"kata.assign", "kata.inbox", "kata.status", "kata.unassign"}, available: true, register: registerCoordinationTools,
+			description: "Load assign, unassign, notify, paginated inbox, and issue-status tools, then refresh the MCP tool list.",
+			tools:       []string{"kata.assign", "kata.inbox", "kata.notify", "kata.status", "kata.unassign"}, available: true, register: registerCoordinationTools,
 		},
 		{
 			loader: "kata.load_cron", section: "cron", title: "Load cron tools",
-			description: "Load native recurring notification jobs and external-adapter execution definitions. Run evidence does not launch work. Distinct from RRULE recurrence tools; refresh the MCP tool list.",
-			tools:       []string{"kata.cron_capabilities", "kata.cron_new_uid", "kata.cron_jobs", "kata.cron_job", "kata.cron_job_create", "kata.cron_job_update", "kata.cron_job_delete", "kata.cron_job_restore", "kata.cron_workflows", "kata.cron_workflow", "kata.cron_workflow_create", "kata.cron_workflow_update", "kata.cron_workflow_delete", "kata.cron_workflow_restore", "kata.cron_runs", "kata.cron_run", "kata.cron_run_observe"},
+			description: "Load native recurring notification jobs and external-adapter execution definitions. Run evidence does not launch work. Distinct from RRULE recurrence tools; refresh the MCP tool list. Read kata_skills {\"name\":\"cron\"} first.",
+			tools:       []string{"kata.cron_export", "kata.cron_import", "kata.cron_job_request_run", "kata.cron_run_request_cancel", "kata.cron_request_list", "kata.cron_capabilities", "kata.cron_runtimes", "kata.cron_project_pause", "kata.cron_project_resume", "kata.cron_new_uid", "kata.cron_jobs", "kata.cron_job", "kata.cron_job_dispatch", "kata.cron_job_history", "kata.cron_job_inputs", "kata.cron_job_create", "kata.cron_job_update", "kata.cron_job_delete", "kata.cron_job_restore", "kata.cron_job_validate", "kata.cron_job_pause", "kata.cron_job_resume", "kata.cron_workflows", "kata.cron_workflow", "kata.cron_workflow_create", "kata.cron_workflow_update", "kata.cron_workflow_delete", "kata.cron_workflow_restore", "kata.cron_workflow_validate", "kata.cron_runs", "kata.cron_run_stats", "kata.cron_run", "kata.cron_run_observe", "kata.cron_run_usage"},
 			available:   true, register: registerCronTools,
 		},
 		{
@@ -175,20 +191,20 @@ func toolSections(storageAvailable, tokenAdminAvailable bool) []toolSection {
 		},
 		{
 			loader: "kata.load_issue_discovery", section: "issue_discovery", title: "Load issue discovery tools",
-			description: "Load typed issue search, list, show, ready, next, label, and graph tools, then refresh the MCP tool list.",
-			tools:       []string{"kata.graph", "kata.labels", "kata.list", "kata.next", "kata.ready", "kata.search", "kata.show"},
+			description: "Load typed issue search, list, show, brief, ready, next, label, and graph tools, then refresh the MCP tool list.",
+			tools:       []string{"kata.brief", "kata.graph", "kata.labels", "kata.list", "kata.next", "kata.ready", "kata.search", "kata.show"},
 			available:   true, register: registerIssueDiscoveryTools,
 		},
 		{
 			loader: "kata.load_issue_lifecycle", section: "issue_lifecycle", title: "Load issue lifecycle tools",
-			description: "Load typed close, reopen, delete, restore, purge, wait, and close-audit tools, then refresh the MCP tool list.",
-			tools:       []string{"kata.audit_closes", "kata.close", "kata.delete", "kata.purge", "kata.reopen", "kata.restore", "kata.wait"},
+			description: "Load typed close, file-evidence, reopen, delete, restore, purge, wait, and close-audit tools, then refresh the MCP tool list.",
+			tools:       []string{"kata.audit_closes", "kata.close", "kata.delete", "kata.file_evidence", "kata.purge", "kata.reopen", "kata.restore", "kata.wait"},
 			available:   true, register: registerIssueLifecycleTools,
 		},
 		{
 			loader: "kata.load_issue_mutation", section: "issue_mutation", title: "Load issue mutation tools",
-			description: "Load typed issue creation, edit, comment, claim, label, metadata, planning-date, and move tools, then refresh the MCP tool list.",
-			tools:       []string{"kata.claim", "kata.comment", "kata.create", "kata.edit", "kata.edit_comment", "kata.move", "kata.set_deadline", "kata.set_label", "kata.set_metadata", "kata.set_schedule"},
+			description: "Load typed issue creation, edit, comment, claim, label, checklist, metadata, planning-date, and move tools, then refresh the MCP tool list.",
+			tools:       []string{"kata.checklist", "kata.claim", "kata.comment", "kata.create", "kata.edit", "kata.edit_comment", "kata.move", "kata.set_deadline", "kata.set_label", "kata.set_metadata", "kata.set_schedule"},
 			available:   true, register: registerIssueMutationTools,
 		},
 		{

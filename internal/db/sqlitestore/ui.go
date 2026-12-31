@@ -4,6 +4,7 @@ import (
 	"cmp"
 	"context"
 	"database/sql"
+	"database/sql/driver"
 	"encoding/json/v2"
 	"errors"
 	"fmt"
@@ -13,13 +14,33 @@ import (
 
 	"go.kenn.io/kata/internal/db"
 	"go.kenn.io/kata/internal/metadata"
+	"go.kenn.io/kit/search/textmatch"
+	"modernc.org/sqlite"
 )
 
 var _ db.UIStore = (*Store)(nil)
 
+func init() {
+	// The full-text triggers in schema.sql call kata_fold, so every connection
+	// that writes issues, comments, or events needs it.
+	sqlite.MustRegisterDeterministicScalarFunction("kata_fold", 1, func(_ *sqlite.FunctionContext, args []driver.Value) (driver.Value, error) {
+		text, ok := args[0].(string)
+		if !ok {
+			return nil, nil
+		}
+		return textmatch.Fold(text), nil
+	})
+	// kata_contains folds the stored text. The caller passes a folded word.
+	sqlite.MustRegisterDeterministicScalarFunction("kata_contains", 2, func(_ *sqlite.FunctionContext, args []driver.Value) (driver.Value, error) {
+		text, textOK := args[0].(string)
+		word, wordOK := args[1].(string)
+		return textOK && wordOK && strings.Contains(textmatch.Fold(text), word), nil
+	})
+}
+
 // UIEventCursor returns the cheap durable high-water mark used for validators.
 func (d *Store) UIEventCursor(ctx context.Context) (int64, error) {
-	return maxUIEventID(ctx, d.DB)
+	return maxUIEventID(ctx, d)
 }
 
 // ReadUISnapshot captures browser projection rows and their cursor in one
@@ -71,7 +92,7 @@ func (d *Store) ReadUISnapshot(ctx context.Context, query db.UISnapshotQuery) (d
 		data.AuthorityReused = true
 	} else {
 		data.Projects = projects
-		data.Issues, err = readUIIssues(ctx, tx, query, projectNames)
+		data.Issues, data.ClosedTotal, err = readUIIssues(ctx, tx, query, projectNames)
 		if err != nil {
 			return db.UISnapshotData{}, err
 		}
@@ -79,9 +100,15 @@ func (d *Store) ReadUISnapshot(ctx context.Context, query db.UISnapshotQuery) (d
 		if err != nil {
 			return db.UISnapshotData{}, err
 		}
+		if query.IncludeDescendants {
+			data.DescendantIssues, data.DescendantLinks, err = readUIDescendants(ctx, tx, query, projectNames, data.Issues)
+			if err != nil {
+				return db.UISnapshotData{}, err
+			}
+		}
 	}
 	if query.SelectedIssueUID != "" {
-		selected, err := readUIIssueByUID(ctx, tx, query.SelectedIssueUID, projectNames, query.AllowedIssueIDs)
+		selected, recurrenceTimezone, err := readUIIssueByUID(ctx, tx, query.SelectedIssueUID, projectNames, query.AllowedIssueIDs)
 		if err != nil {
 			if !errors.Is(err, db.ErrNotFound) {
 				return db.UISnapshotData{}, err
@@ -95,7 +122,7 @@ func (d *Store) ReadUISnapshot(ctx context.Context, query db.UISnapshotQuery) (d
 				}
 			}
 		} else {
-			if err := db.ProjectUIPlanningDates(&selected, query); err != nil {
+			if err := db.ProjectUIPlanningDates(&selected, query, scheduleDefaultTimezone(recurrenceTimezone, query.DefaultTimezone)); err != nil {
 				return db.UISnapshotData{}, fmt.Errorf(
 					"read UI selected issue %s dates: %w", selected.UID, err,
 				)
@@ -106,8 +133,9 @@ func (d *Store) ReadUISnapshot(ctx context.Context, query db.UISnapshotQuery) (d
 				db.CommentGraphQuery{ProjectID: selected.ProjectID, AllowedIssueIDs: query.AllowedIssueIDs, SelectedIssueID: selected.ID},
 				func(int) string { return "?" },
 				func(value string) (time.Time, error) { return time.Parse(time.RFC3339Nano, value) },
-				db.SQLiteCommentReplyTargetUIDExpr,
+				db.SQLiteCommentReplyTargetUIDExpr, db.SQLiteCommentUIDExpr,
 				strings.ReplaceAll(commentAttributionColumn, "comments.", "c."),
+				commentGraphAllowedIssueIDs,
 			)
 			if err != nil {
 				return db.UISnapshotData{}, err
@@ -227,6 +255,97 @@ func readUIGraphIssues(
 		return nil, err
 	}
 	return issues, nil
+}
+
+// readUIDescendants walks parent links down from the collection issues through
+// readable issues only, so an unreadable issue also hides its subtree.
+func readUIDescendants(
+	ctx context.Context, tx *sql.Tx, query db.UISnapshotQuery,
+	projectNames map[int64]string, collection []db.UIIssue,
+) ([]db.UIIssue, []db.UILink, error) {
+	if len(collection) == 0 {
+		return []db.UIIssue{}, []db.UILink{}, nil
+	}
+	seedIDs := make([]int64, 0, len(collection))
+	for _, issue := range collection {
+		seedIDs = append(seedIDs, issue.ID)
+	}
+	seed, _ := json.Marshal(seedIDs)
+	args := []any{string(seed), db.SystemProjectName}
+	predicate := `i.deleted_at IS NULL AND p.deleted_at IS NULL AND p.name <> ?`
+	predicate += " AND " + authorizedProjectPredicate(ctx, "p.uid", &args)
+	allowPredicate, allowArgs := uiSQLiteIssueAllowlist(`i.id`, query.AllowedIssueIDs)
+	if allowPredicate != "" {
+		predicate += " AND " + allowPredicate
+		args = append(args, allowArgs...)
+	}
+	args = append(args, string(seed))
+	// #nosec G202 -- predicate holds fixed SQL fragments and placeholders; all values stay bound.
+	statement := `WITH RECURSIVE descendants(id) AS (
+		SELECT value FROM json_each(?)
+		UNION
+		SELECT i.id FROM descendants d
+		JOIN links l ON l.to_issue_id = d.id AND l.type = 'parent'
+		JOIN issues i ON i.id = l.from_issue_id
+		JOIN projects p ON p.id = i.project_id
+		WHERE ` + predicate + `
+	) ` + scheduledIssueSelect + ` WHERE i.id IN (SELECT id FROM descendants)
+		AND i.id NOT IN (SELECT value FROM json_each(?)) ORDER BY i.uid`
+	rows, err := tx.QueryContext(ctx, statement, args...)
+	if err != nil {
+		return nil, nil, fmt.Errorf("read UI descendant issues: %w", err)
+	}
+	defer func() { _ = rows.Close() }()
+	issues := []db.UIIssue{}
+	for rows.Next() {
+		issue, recurrenceTimezone, err := scanScheduledIssue(ctx, rows)
+		if err != nil {
+			return nil, nil, err
+		}
+		uiIssue := makeUIIssue(issue, projectNames[issue.ProjectID], nil)
+		// The view's dates without its match: descendants ignore the filters.
+		uiIssue.ScheduledOnDate, uiIssue.DeadlineOnDate, _, err = db.MatchUICalendarView(
+			string(issue.Metadata), query,
+			scheduleDefaultTimezone(recurrenceTimezone, query.DefaultTimezone),
+		)
+		if err != nil {
+			return nil, nil, fmt.Errorf("read UI descendant %s calendar schedule: %w", issue.UID, err)
+		}
+		issues = append(issues, uiIssue)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, nil, fmt.Errorf("iterate UI descendant issues: %w", err)
+	}
+	if err := rows.Close(); err != nil {
+		return nil, nil, fmt.Errorf("close UI descendant issues: %w", err)
+	}
+	if len(issues) == 0 {
+		return issues, []db.UILink{}, nil
+	}
+	if err := readUILabelsForIssues(ctx, tx, issues); err != nil {
+		return nil, nil, err
+	}
+	if err := readUICommentCounts(ctx, tx, issues); err != nil {
+		return nil, nil, err
+	}
+	childIDs := make([]int64, 0, len(issues))
+	for _, issue := range issues {
+		childIDs = append(childIDs, issue.ID)
+	}
+	childSet, childArgs := uiSQLiteIssueAllowlist("l.from_issue_id", childIDs)
+	parentSet, parentArgs := uiSQLiteIssueAllowlist("l.to_issue_id", slices.Concat(childIDs, seedIDs))
+	linkRows, err := tx.QueryContext(ctx,
+		uiLinkSelect+` WHERE l.type = 'parent' AND `+childSet+` AND `+parentSet+` ORDER BY l.id`,
+		append(childArgs, parentArgs...)...)
+	if err != nil {
+		return nil, nil, fmt.Errorf("read UI descendant links: %w", err)
+	}
+	links, err := collectUIDetailedLinks(linkRows)
+	if err != nil {
+		return nil, nil, err
+	}
+	db.RecordExposedUILinks(ctx, links)
+	return issues, links, nil
 }
 
 // ReadUIReferenceHydration captures bounded issue summaries, their owning
@@ -421,16 +540,7 @@ type uiQueryer interface {
 
 func maxUIEventID(ctx context.Context, queryer uiQueryer) (int64, error) {
 	var cursor int64
-	if err := queryer.QueryRowContext(ctx, `
-		SELECT MAX(cursor) FROM (
-			SELECT COALESCE(MAX(id), 0) AS cursor FROM events
-			UNION ALL
-			SELECT COALESCE(MAX(purge_reset_after_event_id), 0) FROM purge_log
-			UNION ALL
-			SELECT COALESCE(MAX(purge_reset_after_event_id), 0) FROM project_purge_log
-			UNION ALL
-			SELECT COALESCE(MAX(CAST(value AS BIGINT)), 0) FROM meta WHERE substr(key,1,length('attribution_ui_reset.'))='attribution_ui_reset.'
-		)`).Scan(&cursor); err != nil {
+	if err := queryer.QueryRowContext(ctx, db.UIEventCursorSQL).Scan(&cursor); err != nil {
 		return 0, fmt.Errorf("read UI event cursor: %w", err)
 	}
 	return cursor, nil
@@ -549,7 +659,7 @@ func readUIIssues(
 	tx *sql.Tx,
 	query db.UISnapshotQuery,
 	projectNames map[int64]string,
-) ([]db.UIIssue, error) {
+) ([]db.UIIssue, *int, error) {
 	statement := scheduledIssueSelect + ` WHERE i.deleted_at IS NULL AND p.deleted_at IS NULL AND p.name <> ?`
 	args := []any{db.SystemProjectName}
 	statement += " AND " + authorizedProjectPredicate(ctx, "p.uid", &args)
@@ -612,7 +722,7 @@ func readUIIssues(
 		var err error
 		readyAt, err = time.Parse(time.RFC3339Nano, query.ReadyAt)
 		if err != nil {
-			return nil, fmt.Errorf("parse UI ready_at: %w", err)
+			return nil, nil, fmt.Errorf("parse UI ready_at: %w", err)
 		}
 	}
 	switch query.View {
@@ -645,13 +755,32 @@ func readUIIssues(
 		statement += ` AND EXISTS (SELECT 1 FROM issue_labels il WHERE il.issue_id = i.id AND il.label IN (` +
 			uiSQLitePlaceholders(len(labels)) + `))`
 		for _, label := range labels {
-			args = append(args, label)
+			args = append(args, strings.ToLower(label))
 		}
 	}
-	if query.Text != "" {
-		statement += ` AND (LOWER(i.title) LIKE ? OR LOWER(i.body) LIKE ? OR LOWER(i.short_id) LIKE ?)`
-		needle := "%" + strings.ToLower(query.Text) + "%"
-		args = append(args, needle, needle, needle)
+	if words := db.FoldSearchWords(query.Text); len(words) > 0 {
+		encoded, _ := json.Marshal(words)
+		args = append(args, string(encoded), textmatch.Fold(query.Text))
+		predicate := `NOT EXISTS (
+			SELECT 1 FROM json_each(?) AS word
+			WHERE NOT kata_contains(i.title, word.value)
+				AND NOT kata_contains(i.body, word.value)
+				AND NOT kata_contains(i.short_id, word.value)
+				AND NOT (instr(word.value, '#' || i.short_id) > 0
+					AND kata_contains(p.name || '#' || i.short_id, word.value))
+				AND NOT (instr(?, kata_fold(p.name) || '#' || i.short_id) > 0
+					AND instr(' ' || kata_fold(p.name) || ' ', ' ' || word.value || ' ') > 0)
+				AND NOT EXISTS (
+					SELECT 1 FROM comments c
+					WHERE c.issue_id = i.id AND kata_contains(c.body, word.value)
+				)
+		)`
+		if len(query.TextMatchIDs) > 0 {
+			matchPredicate, matchArgs := uiSQLiteIssueAllowlist(`i.id`, query.TextMatchIDs)
+			predicate += ` OR ` + matchPredicate
+			args = append(args, matchArgs...)
+		}
+		statement += ` AND (` + predicate + `)`
 	}
 	if len(query.Relationships) > 0 {
 		predicates := uiSQLiteRelationshipPredicates(ctx, query.Relationships, &args)
@@ -659,71 +788,130 @@ func readUIIssues(
 		statement += ` AND (` + strings.Join(predicates, " OR ") + `)`
 	}
 	limit := min(query.Limit, 1000)
-	statement += ` ORDER BY i.updated_at DESC, i.id DESC`
-	if limit > 0 && !filterReadySchedules && !filterCalendarSchedules && !filterDelegated {
-		statement += ` LIMIT ?`
-		args = append(args, limit)
-	}
-	rows, err := tx.QueryContext(ctx, statement, args...)
-	if err != nil {
-		return nil, fmt.Errorf("read UI issues: %w", err)
-	}
-	defer func() { _ = rows.Close() }()
-	issues := []db.UIIssue{}
-	for rows.Next() {
-		issue, recurrenceTimezone, err := scanScheduledIssue(ctx, rows)
+	postFiltered := filterReadySchedules || filterCalendarSchedules || filterDelegated
+	scan := func(statement string, args []any, limit int) ([]db.UIIssue, error) {
+		rows, err := tx.QueryContext(ctx, statement, args...)
 		if err != nil {
-			return nil, err
+			return nil, fmt.Errorf("read UI issues: %w", err)
 		}
-		if readyRequested && issue.AssignmentExpiresOn != nil && !issue.AssignmentExpiresOn.After(readyAt) {
-			issue.Owner = nil
-			issue.AssignmentExpiresOn = nil
-		}
-		if filterReadySchedules && issue.Status == "open" {
-			due, err := metadata.ScheduledOnDue(
-				string(issue.Metadata), readyAt,
+		defer func() { _ = rows.Close() }()
+		issues := []db.UIIssue{}
+		for rows.Next() {
+			issue, recurrenceTimezone, err := scanScheduledIssue(ctx, rows)
+			if err != nil {
+				return nil, err
+			}
+			if readyRequested && issue.AssignmentExpiresOn != nil && !issue.AssignmentExpiresOn.After(readyAt) {
+				issue.Owner = nil
+				issue.AssignmentExpiresOn = nil
+			}
+			if filterReadySchedules && issue.Status == "open" {
+				due, err := metadata.ScheduledOnDue(
+					string(issue.Metadata), readyAt,
+					scheduleDefaultTimezone(recurrenceTimezone, query.DefaultTimezone),
+				)
+				if err != nil {
+					return nil, fmt.Errorf("read UI issue %s schedule: %w", issue.UID, err)
+				}
+				if !due {
+					continue
+				}
+			}
+			if filterDelegated {
+				if _, ok := db.IssueTeammate(issue.Metadata); !ok {
+					continue
+				}
+			}
+			scheduledOnDate, deadlineOnDate, matches, err := db.MatchUICalendarView(
+				string(issue.Metadata), query,
 				scheduleDefaultTimezone(recurrenceTimezone, query.DefaultTimezone),
 			)
 			if err != nil {
-				return nil, fmt.Errorf("read UI issue %s schedule: %w", issue.UID, err)
+				return nil, fmt.Errorf("read UI issue %s calendar schedule: %w", issue.UID, err)
 			}
-			if !due {
+			if !matches {
 				continue
 			}
-		}
-		if filterDelegated {
-			if _, ok := db.IssueTeammate(issue.Metadata); !ok {
-				continue
+			uiIssue := makeUIIssue(issue, projectNames[issue.ProjectID], nil)
+			uiIssue.ScheduledOnDate = scheduledOnDate
+			uiIssue.DeadlineOnDate = deadlineOnDate
+			issues = append(issues, uiIssue)
+			if limit > 0 && len(issues) == limit {
+				break
 			}
 		}
-		scheduledOnDate, deadlineOnDate, matches, err := db.MatchUICalendarView(
-			string(issue.Metadata), query,
-			scheduleDefaultTimezone(recurrenceTimezone, query.DefaultTimezone),
+		if err := rows.Err(); err != nil {
+			return nil, fmt.Errorf("iterate UI issues: %w", err)
+		}
+		if err := rows.Close(); err != nil {
+			return nil, fmt.Errorf("close UI issues: %w", err)
+		}
+		return issues, nil
+	}
+	var issues []db.UIIssue
+	var closedTotal *int
+	if query.ClosedLimit > 0 && !postFiltered {
+		// Open issues stay unbounded; closed issues come back one page at a
+		// time, newest close first, with a count of every matching closed
+		// issue from the same read transaction.
+		openStatement := statement + ` AND i.status <> 'closed' ORDER BY i.updated_at DESC, i.id DESC`
+		openArgs := slices.Clone(args)
+		if limit > 0 {
+			openStatement += ` LIMIT ?`
+			openArgs = append(openArgs, limit)
+		}
+		var err error
+		issues, err = scan(openStatement, openArgs, limit)
+		if err != nil {
+			return nil, nil, err
+		}
+		closedStatement := statement + ` AND i.status = 'closed'`
+		closedPage, err := scan(
+			// Imports keep Go's time text form, so order by instant, not text.
+			closedStatement+` ORDER BY `+instantKeySQL("i", "closed_at")+` DESC, i.id DESC LIMIT ?`,
+			append(slices.Clone(args), query.ClosedLimit), query.ClosedLimit,
 		)
 		if err != nil {
-			return nil, fmt.Errorf("read UI issue %s calendar schedule: %w", issue.UID, err)
+			return nil, nil, err
 		}
-		if !matches {
-			continue
+		issues = append(issues, closedPage...)
+		var total int
+		// #nosec G202 -- closedStatement holds only fixed SQL fragments and ? placeholders; values stay bound.
+		if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM (`+closedStatement+`)`, args...).Scan(&total); err != nil {
+			return nil, nil, fmt.Errorf("count UI closed issues: %w", err)
 		}
-		uiIssue := makeUIIssue(issue, projectNames[issue.ProjectID], nil)
-		uiIssue.ScheduledOnDate = scheduledOnDate
-		uiIssue.DeadlineOnDate = deadlineOnDate
-		issues = append(issues, uiIssue)
-		if limit > 0 && len(issues) == limit {
-			break
+		closedTotal = &total
+	} else {
+		statement += ` ORDER BY i.updated_at DESC, i.id DESC`
+		if limit > 0 && !postFiltered {
+			statement += ` LIMIT ?`
+			args = append(args, limit)
 		}
-	}
-	if err := rows.Err(); err != nil {
-		return nil, fmt.Errorf("iterate UI issues: %w", err)
-	}
-	if err := rows.Close(); err != nil {
-		return nil, fmt.Errorf("close UI issues: %w", err)
+		// Rows filtered in Go skip the SQL page. With a closed limit, read every
+		// match so the open limit cannot stop the scan before closed issues are
+		// paged and counted, then page both here.
+		scanLimit := limit
+		if query.ClosedLimit > 0 {
+			scanLimit = 0
+		}
+		var err error
+		issues, err = scan(statement, args, scanLimit)
+		if err != nil {
+			return nil, nil, err
+		}
+		if query.ClosedLimit > 0 {
+			var total int
+			issues, total = db.PageClosedUIIssues(issues, limit, query.ClosedLimit)
+			closedTotal = &total
+		}
 	}
 	if err := readUILabelsForIssues(ctx, tx, issues); err != nil {
-		return nil, err
+		return nil, nil, err
 	}
-	return issues, nil
+	if err := readUICommentCounts(ctx, tx, issues); err != nil {
+		return nil, nil, err
+	}
+	return issues, closedTotal, nil
 }
 
 const uiLabelBatchSize = 500
@@ -765,6 +953,46 @@ func readUILabelsForIssues(ctx context.Context, tx *sql.Tx, issues []db.UIIssue)
 		}
 		if err := rows.Close(); err != nil {
 			return fmt.Errorf("close UI label batch: %w", err)
+		}
+	}
+	return nil
+}
+
+// readUICommentCounts fills each collection issue's comment count in batches.
+func readUICommentCounts(ctx context.Context, tx *sql.Tx, issues []db.UIIssue) error {
+	indexByID := make(map[int64]int, len(issues))
+	for idx := range issues {
+		indexByID[issues[idx].ID] = idx
+	}
+	for start := 0; start < len(issues); start += uiLabelBatchSize {
+		end := min(start+uiLabelBatchSize, len(issues))
+		args := make([]any, 0, end-start)
+		for idx := start; idx < end; idx++ {
+			args = append(args, issues[idx].ID)
+		}
+		// #nosec G202 -- the dynamic fragment contains only count-derived ? placeholders; values stay bound.
+		statement := `SELECT issue_id, COUNT(*) FROM comments WHERE issue_id IN (` +
+			uiSQLitePlaceholders(end-start) + `) GROUP BY issue_id`
+		rows, err := tx.QueryContext(ctx, statement, args...)
+		if err != nil {
+			return fmt.Errorf("read UI comment counts: %w", err)
+		}
+		for rows.Next() {
+			var issueID, count int64
+			if err := rows.Scan(&issueID, &count); err != nil {
+				_ = rows.Close()
+				return fmt.Errorf("scan UI comment counts: %w", err)
+			}
+			if idx, ok := indexByID[issueID]; ok {
+				issues[idx].CommentCount = count
+			}
+		}
+		if err := rows.Err(); err != nil {
+			_ = rows.Close()
+			return fmt.Errorf("iterate UI comment counts: %w", err)
+		}
+		if err := rows.Close(); err != nil {
+			return fmt.Errorf("close UI comment counts: %w", err)
 		}
 	}
 	return nil
@@ -827,19 +1055,19 @@ func uiSQLiteRelationshipPredicates(ctx context.Context, relationships []string,
 
 func readUIIssueByUID(
 	ctx context.Context, tx *sql.Tx, issueUID string, projectNames map[int64]string, allowedIssueIDs []int64,
-) (db.UIIssue, error) {
-	statement := issueSelect + ` WHERE i.uid = ? AND i.deleted_at IS NULL AND p.deleted_at IS NULL AND p.name <> ?`
+) (db.UIIssue, string, error) {
+	statement := scheduledIssueSelect + ` WHERE i.uid = ? AND i.deleted_at IS NULL AND p.deleted_at IS NULL AND p.name <> ?`
 	statement, args := appendUIReferenceIssueScopeSQLite(statement, []any{issueUID, db.SystemProjectName}, allowedIssueIDs)
 	statement += " AND " + authorizedProjectPredicate(ctx, "p.uid", &args)
-	issue, err := scanIssue(ctx, tx.QueryRowContext(ctx, statement, args...))
+	issue, recurrenceTimezone, err := scanScheduledIssue(ctx, tx.QueryRowContext(ctx, statement, args...))
 	if err != nil {
-		return db.UIIssue{}, err
+		return db.UIIssue{}, "", err
 	}
 	labels, err := readUILabelStrings(ctx, tx, issue.ID)
 	if err != nil {
-		return db.UIIssue{}, err
+		return db.UIIssue{}, "", err
 	}
-	return makeUIIssue(issue, projectNames[issue.ProjectID], labels), nil
+	return makeUIIssue(issue, projectNames[issue.ProjectID], labels), recurrenceTimezone, nil
 }
 
 func readUISelectedState(ctx context.Context, tx *sql.Tx, issueUID string) (string, error) {
@@ -936,12 +1164,43 @@ func readUILinksForIssue(ctx context.Context, tx *sql.Tx, issueID int64, allowed
 	if err != nil {
 		return nil, err
 	}
+	if err := addUILinkTitles(ctx, tx, links); err != nil {
+		return nil, err
+	}
 	db.RecordExposedUILinks(ctx, links)
 	return links, nil
 }
 
+// addUILinkTitles names both ends of links the caller is already authorized to
+// read.
+func addUILinkTitles(ctx context.Context, tx *sql.Tx, links []db.UILink) error {
+	if len(links) == 0 {
+		return nil
+	}
+	predicate, args := uiSQLiteIssueAllowlist("id", db.UILinkEndpointIDs(links))
+	rows, err := tx.QueryContext(ctx, `SELECT id, title FROM issues WHERE `+predicate, args...) // #nosec G202 -- the predicate uses a fixed column name and one bound value.
+	if err != nil {
+		return fmt.Errorf("read UI link titles: %w", err)
+	}
+	defer func() { _ = rows.Close() }()
+	titles := map[int64]string{}
+	for rows.Next() {
+		var id int64
+		var title string
+		if err := rows.Scan(&id, &title); err != nil {
+			return fmt.Errorf("scan UI link title: %w", err)
+		}
+		titles[id] = title
+	}
+	if err := rows.Err(); err != nil {
+		return fmt.Errorf("read UI link titles: %w", err)
+	}
+	db.SetUILinkTitles(links, titles)
+	return nil
+}
+
 func readUIRecurrences(ctx context.Context, tx *sql.Tx, projectUID string) ([]db.Recurrence, error) {
-	statement := "SELECT " + recurrenceSelectFieldsAliased +
+	statement := "SELECT " + recurrenceListFields +
 		` FROM recurrences r JOIN projects p ON p.id = r.project_id
 		 WHERE r.deleted_at IS NULL AND p.deleted_at IS NULL AND p.name <> ?`
 	args := []any{db.SystemProjectName}
@@ -1064,6 +1323,18 @@ func readUIGraphUnresolved(
 	if err != nil {
 		return nil, nil, err
 	}
+	outside := []int64{}
+	for _, link := range links {
+		for _, id := range []int64{link.FromIssueID, link.ToIssueID} {
+			if _, ok := visible[id]; !ok {
+				outside = append(outside, id)
+			}
+		}
+	}
+	existing, err := readUIExistingIssueIDs(ctx, tx, outside)
+	if err != nil {
+		return nil, nil, err
+	}
 	edges := []db.UIGraphEdge{}
 	refs := []db.UIGraphUnresolvedRef{}
 	for _, link := range links {
@@ -1082,11 +1353,8 @@ func readUIGraphUnresolved(
 		if fromVisible {
 			missingID, missingUID, side, otherUID = toID, toUID, "to", fromUID
 		}
-		var exists int
-		if err := tx.QueryRowContext(ctx, `SELECT 1 FROM issues WHERE id = ?`, missingID).Scan(&exists); err == nil {
+		if _, ok := existing[missingID]; ok {
 			continue
-		} else if !errors.Is(err, sql.ErrNoRows) {
-			return nil, nil, fmt.Errorf("check unresolved UI graph endpoint: %w", err)
 		}
 		edges = append(edges, db.UIGraphEdge{
 			FromUID: fromUID, ToUID: toUID, Kind: link.Type, Layout: true,
@@ -1096,6 +1364,29 @@ func readUIGraphUnresolved(
 		})
 	}
 	return edges, refs, nil
+}
+
+// readUIExistingIssueIDs returns which of issueIDs still have an issue row,
+// deleted or not.
+func readUIExistingIssueIDs(ctx context.Context, tx *sql.Tx, issueIDs []int64) (map[int64]struct{}, error) {
+	existing := make(map[int64]struct{}, len(issueIDs))
+	if len(issueIDs) == 0 {
+		return existing, nil
+	}
+	set, args := uiSQLiteIssueAllowlist("id", issueIDs)
+	rows, err := tx.QueryContext(ctx, `SELECT id FROM issues WHERE `+set, args...) // #nosec G202 -- the predicate contains only a fixed column name and a generated placeholder; values stay bound.
+	if err != nil {
+		return nil, fmt.Errorf("check unresolved UI graph endpoints: %w", err)
+	}
+	defer func() { _ = rows.Close() }()
+	for rows.Next() {
+		var id int64
+		if err := rows.Scan(&id); err != nil {
+			return nil, fmt.Errorf("scan unresolved UI graph endpoint: %w", err)
+		}
+		existing[id] = struct{}{}
+	}
+	return existing, rows.Err()
 }
 
 func readUICollectionLinks(
@@ -1251,6 +1542,10 @@ func readUIReferenceIssues(
 		statement += ` AND p.uid = ?`
 		args = append(args, query.ProjectUID)
 	}
+	if query.Status != "" {
+		statement += ` AND i.status = ?`
+		args = append(args, query.Status)
+	}
 	statement, args = appendUIReferenceIssueScopeSQLite(statement, args, query.AllowedIssueIDs)
 	if len(query.IssueUIDs) > 0 {
 		placeholders := strings.TrimSuffix(strings.Repeat("?,", len(query.IssueUIDs)), ",")
@@ -1259,12 +1554,29 @@ func readUIReferenceIssues(
 			args = append(args, issueUID)
 		}
 	}
-	if query.Query != "" {
-		needle := "%" + strings.ToLower(query.Query) + "%"
-		statement += ` AND (LOWER(i.title) LIKE ? OR LOWER(i.short_id) LIKE ? OR LOWER(p.name) LIKE ? OR LOWER(p.name || '#' || i.short_id) LIKE ?)`
-		args = append(args, needle, needle, needle, needle)
+	words, phrase := db.FoldSearchWords(query.Query), textmatch.Fold(query.Query)
+	const titleMatch = "kata_contains(i.title, ?)"
+	const idMatch = `kata_contains(p.name || '#' || i.short_id, ?)`
+	// Keep long pasted queries below SQLite's expression depth limit.
+	if len(words) > 32 {
+		encoded, _ := json.Marshal(words)
+		statement += ` AND (NOT EXISTS (
+			SELECT 1 FROM json_each(?) AS word WHERE NOT kata_contains(i.title, word.value)
+		) OR ` + idMatch + `)`
+		args = append(args, string(encoded), phrase)
+	} else if len(words) > 0 {
+		statement += " AND (" + titleMatch + strings.Repeat(" AND "+titleMatch, len(words)-1) + " OR " + idMatch + ")" // #nosec G202 -- only constant SQL and placeholders are concatenated.
+		for _, word := range words {
+			args = append(args, word)
+		}
+		args = append(args, phrase)
 	}
-	statement += ` ORDER BY p.name, i.short_id LIMIT ?`
+	statement += " ORDER BY "
+	if len(words) > 0 && phrase != words[0] {
+		statement += "(" + titleMatch + " OR " + titleMatch + " OR " + idMatch + ") DESC, "
+		args = append(args, phrase, strings.Join(strings.Fields(phrase), " "), phrase)
+	}
+	statement += `p.name, i.short_id LIMIT ?`
 	args = append(args, limit)
 	rows, err := tx.QueryContext(ctx, statement, args...)
 	if err != nil {

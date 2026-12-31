@@ -1,11 +1,13 @@
 import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/svelte'
 import { afterEach, describe, expect, it, vi } from 'vitest'
+import { formatTimestamp } from '@kenn-io/kit-ui/utils/time'
 import { setGeneratedFetch } from '../lib/api/client'
 import ProjectSyncStatus from './ProjectSyncStatus.svelte'
+import { requestURL } from '../test/fetch'
 
 const projectUID = '01J00000000000000000000002'
-function response(projectID = 7, uid = projectUID, pending = 2, failed = true): Response {
-  return Response.json({
+function statusBody(projectID = 7, uid = projectUID, pending = 2, failed = true) {
+  return {
     statuses: [
       {
         project_id: projectID,
@@ -30,7 +32,27 @@ function response(projectID = 7, uid = projectUID, pending = 2, failed = true): 
         },
       },
     ],
+  }
+}
+
+function response(projectID = 7, uid = projectUID, pending = 2, failed = true): Response {
+  return Response.json(statusBody(projectID, uid, pending, failed))
+}
+
+const nextAttempt = new Date(Date.now() + 10 * 60_000).toISOString()
+function heldBody(
+  pending: number,
+  failed: boolean,
+  reason = 'refused',
+  httpStatus = 401,
+  at = nextAttempt,
+  failures = 2,
+) {
+  const body = statusBody(7, projectUID, pending, failed)
+  Object.assign(body.statuses[0]!, {
+    sync_retry: { reason, http_status: httpStatus, failures, next_attempt_at: at },
   })
+  return body
 }
 
 async function openSync(name: RegExp = /Sync failed/) {
@@ -64,11 +86,84 @@ describe('ProjectSyncStatus', () => {
         'Project readers need daemon API 0.49.0 or later; owners can use older daemons.',
       ),
     ).not.toBeNull()
-    await fireEvent.click(screen.getByRole('button', { name: 'Copy PowerShell command' }))
+    expect(screen.getByRole('button', { name: /^Copy Bash\/Zsh command:/ })).not.toBeNull()
+    await fireEvent.click(screen.getByRole('radio', { name: 'PowerShell' }))
+    await fireEvent.click(screen.getByRole('button', { name: /^Copy PowerShell command:/ }))
     expect(writeText).toHaveBeenCalledWith("kata federation status --project 'spoke project’’s'''")
     expect(screen.getByText('1 generated · 1 reused · 1 without index')).not.toBeNull()
     expect(screen.getByText('3 of 32 embeddings, limited')).not.toBeNull()
     expect(screen.getByText('example-model, 2 dimensions')).not.toBeNull()
+  })
+
+  it.each([
+    ['refused', 401, 'Hub refused the credential, next attempt'],
+    ['unavailable', 429, 'Hub busy or unavailable, next attempt'],
+    ['unavailable', 0, 'No answer from hub, next attempt'],
+    ['relay_cross_project_links', 409, 'Relay hub refused cross-project links, next attempt'],
+  ])('says why a %s sync (HTTP %i) is held and when it tries again', async (reason, code, text) => {
+    setGeneratedFetch(vi.fn().mockResolvedValueOnce(Response.json(heldBody(2, true, reason, code))))
+    render(ProjectSyncStatus, { props: { projectID: 7, projectUID } })
+    await openSync()
+    expect(screen.getByText(`${text} ${formatTimestamp(nextAttempt)}`)).not.toBeNull()
+  })
+
+  it('shows a held sync with nothing waiting as a delayed warning and keeps its attempt date unbroken', async () => {
+    setGeneratedFetch(
+      vi.fn().mockResolvedValueOnce(Response.json(heldBody(0, false, 'unavailable', 0))),
+    )
+    render(ProjectSyncStatus, { props: { projectID: 7, projectUID } })
+    const button = await screen.findByRole('button', { name: 'Sync delayed' })
+    expect(button.querySelector('svg.lucide-triangle-alert')).not.toBeNull()
+    await openSync(/^Sync delayed$/)
+    // A narrow screen wraps before the date, never between the date and time.
+    const date = screen.getByText(/next attempt/).textContent.split('next attempt ')[1]!
+    expect(date).toContain('\u00a0')
+    expect(date).not.toContain(' ')
+  })
+
+  it('says a sync held only by its hub cooldown retries downloads', async () => {
+    setGeneratedFetch(
+      vi
+        .fn()
+        .mockResolvedValueOnce(
+          Response.json(heldBody(2, false, 'unavailable', 429, nextAttempt, 0)),
+        ),
+    )
+    render(ProjectSyncStatus, { props: { projectID: 7, projectUID } })
+    await openSync(/^2 to sync$/)
+    expect(
+      screen.getByText(
+        `Hub busy or unavailable, next download attempt ${formatTimestamp(nextAttempt)}`,
+      ),
+    ).not.toBeNull()
+  })
+
+  it('marks a held sync whose attempt time has passed as retry due', async () => {
+    const past = new Date(Date.now() - 60_000).toISOString()
+    setGeneratedFetch(
+      vi.fn().mockResolvedValueOnce(Response.json(heldBody(2, true, 'unavailable', 429, past))),
+    )
+    render(ProjectSyncStatus, { props: { projectID: 7, projectUID } })
+    await openSync()
+    expect(screen.getByText('Hub busy or unavailable, retry due')).not.toBeNull()
+  })
+
+  it('says a held sync with changes waiting is delayed', async () => {
+    setGeneratedFetch(
+      vi.fn().mockResolvedValueOnce(Response.json(heldBody(2, false, 'unavailable', 0))),
+    )
+    render(ProjectSyncStatus, { props: { projectID: 7, projectUID } })
+    await openSync(/^2 to sync$/)
+    expect(screen.getByText('Sync delayed · 2 changes waiting')).not.toBeNull()
+  })
+
+  it('promises no next attempt while sync is disabled', async () => {
+    const body = heldBody(3, false, 'unavailable', 0)
+    body.statuses[0]!.enabled = false
+    setGeneratedFetch(vi.fn().mockResolvedValueOnce(Response.json(body)))
+    render(ProjectSyncStatus, { props: { projectID: 7, projectUID } })
+    await openSync(/^Sync disabled$/)
+    expect(screen.queryByText(/attempt/)).toBeNull()
   })
 
   it('says there are no changes to send when nothing is waiting', async () => {
@@ -81,8 +176,8 @@ describe('ProjectSyncStatus', () => {
   })
 
   it('says how long ago the last sync finished', async () => {
-    const result = await response().json()
-    result.statuses[0].last_successful_sync_at = new Date(Date.now() - 12 * 60_000).toISOString()
+    const result = statusBody()
+    result.statuses[0]!.last_successful_sync_at = new Date(Date.now() - 12 * 60_000).toISOString()
     setGeneratedFetch(vi.fn().mockResolvedValueOnce(Response.json(result)))
     render(ProjectSyncStatus, { props: { projectID: 7, projectUID } })
     await openSync()
@@ -90,8 +185,8 @@ describe('ProjectSyncStatus', () => {
   })
 
   it('shows an unavailable status for an unknown role and recovers on refresh', async () => {
-    const result = await response().json()
-    result.statuses[0].role = 'unknown'
+    const result = statusBody()
+    result.statuses[0]!.role = 'unknown'
     setGeneratedFetch(
       vi.fn().mockResolvedValueOnce(Response.json(result)).mockResolvedValueOnce(response()),
     )
@@ -103,11 +198,11 @@ describe('ProjectSyncStatus', () => {
   })
 
   it.each(['empty', 'standalone'])('closes an open panel when refresh finds %s', async (kind) => {
-    const result = await response().json()
-    result.statuses[0].role = 'standalone'
-    result.statuses[0].enabled = false
+    const result = statusBody()
+    result.statuses[0]!.role = 'standalone'
+    result.statuses[0]!.enabled = false
     const fetcher = vi
-      .fn()
+      .fn<typeof fetch>()
       .mockResolvedValueOnce(response())
       .mockResolvedValueOnce(Response.json(kind === 'empty' ? { statuses: [] } : result))
       .mockResolvedValueOnce(response())
@@ -125,8 +220,8 @@ describe('ProjectSyncStatus', () => {
   })
 
   it('keeps waiting changes visible when an open panel refreshes to disabled', async () => {
-    const result = await response(7, projectUID, 3, false).json()
-    result.statuses[0].enabled = false
+    const result = statusBody(7, projectUID, 3, false)
+    result.statuses[0]!.enabled = false
     setGeneratedFetch(
       vi.fn().mockResolvedValueOnce(response()).mockResolvedValueOnce(Response.json(result)),
     )
@@ -140,8 +235,8 @@ describe('ProjectSyncStatus', () => {
   })
 
   it('shows a warning tone for waiting changes', async () => {
-    const result = await response().json()
-    result.statuses[0].has_sync_error = false
+    const result = statusBody()
+    result.statuses[0]!.has_sync_error = false
     setGeneratedFetch(vi.fn().mockResolvedValueOnce(Response.json(result)))
     render(ProjectSyncStatus, { props: { projectID: 7, projectUID } })
     const button = await screen.findByRole('button', { name: '2 to sync' })
@@ -149,13 +244,13 @@ describe('ProjectSyncStatus', () => {
   })
 
   it('shows one command when both shells match', async () => {
-    const result = await response().json()
-    result.statuses[0].project_name = 'spoke-project'
+    const result = statusBody()
+    result.statuses[0]!.project_name = 'spoke-project'
     setGeneratedFetch(vi.fn().mockResolvedValueOnce(Response.json(result)))
     render(ProjectSyncStatus, { props: { projectID: 7, projectUID } })
     await openSync()
-    expect(screen.getByRole('button', { name: 'Copy command' })).not.toBeNull()
-    expect(screen.queryByText('PowerShell')).toBeNull()
+    expect(screen.getByRole('button', { name: /^Copy command:/ })).not.toBeNull()
+    expect(screen.queryByRole('radiogroup', { name: 'Shell' })).toBeNull()
   })
 
   it.each(['network', 'body', '503', 'mismatch'])(
@@ -221,7 +316,7 @@ describe('ProjectSyncStatus', () => {
 
   it('keeps the unavailable message during a background retry', async () => {
     const fetcher = vi
-      .fn()
+      .fn<typeof fetch>()
       .mockResolvedValueOnce(new Response('', { status: 503 }))
       .mockImplementationOnce(() => new Promise(() => {}))
     setGeneratedFetch(fetcher)
@@ -237,10 +332,10 @@ describe('ProjectSyncStatus', () => {
     let resolveOld!: (value: Response) => void
     let oldSignal: AbortSignal | undefined
     const fetcher = vi
-      .fn()
+      .fn<typeof fetch>()
       .mockResolvedValueOnce(response())
       .mockImplementationOnce((_url, init) => {
-        oldSignal = init.signal
+        oldSignal = init?.signal ?? undefined
         return new Promise<Response>((resolve) => {
           resolveOld = resolve
         })
@@ -268,7 +363,7 @@ describe('ProjectSyncStatus', () => {
       },
     })
     const fetcher = vi
-      .fn()
+      .fn<typeof fetch>()
       .mockResolvedValueOnce(response())
       .mockResolvedValueOnce(new Response(body, { status: 403 }))
       .mockResolvedValueOnce(response())
@@ -280,9 +375,7 @@ describe('ProjectSyncStatus', () => {
     await view.rerender({ projectID: 7, projectUID, refreshGeneration: 1 })
     await screen.findByText('Loading sync status…')
     expect(screen.queryByText('1 generated · 1 reused · 1 without index')).toBeNull()
-    expect((screen.getByRole('button', { name: 'Refresh' }) as HTMLButtonElement).disabled).toBe(
-      true,
-    )
+    expect(screen.getByRole<HTMLButtonElement>('button', { name: 'Refresh' }).disabled).toBe(true)
     closeBody()
     await screen.findByText('Sync status unavailable. Refresh to try again.')
     await fireEvent.click(screen.getByRole('button', { name: 'Refresh' }))
@@ -306,9 +399,9 @@ describe('ProjectSyncStatus', () => {
   it('retries after a stalled read reaches its timeout', async () => {
     let signal: AbortSignal | undefined
     const fetcher = vi
-      .fn()
+      .fn<typeof fetch>()
       .mockImplementationOnce((_url, init) => {
-        signal = init.signal
+        signal = init?.signal ?? undefined
         return new Promise<Response>(() => {})
       })
       .mockResolvedValueOnce(response())
@@ -330,10 +423,10 @@ describe('ProjectSyncStatus', () => {
     let signal: AbortSignal | undefined
     const hidden = vi.spyOn(document, 'hidden', 'get').mockReturnValue(false)
     const fetcher = vi
-      .fn()
+      .fn<typeof fetch>()
       .mockResolvedValueOnce(response())
       .mockImplementationOnce((_url, init) => {
-        signal = init.signal
+        signal = init?.signal ?? undefined
         return new Promise<Response>((resolve) => {
           finish = resolve
         })
@@ -361,7 +454,7 @@ describe('ProjectSyncStatus', () => {
     setGeneratedFetch(fetcher)
     render(ProjectSyncStatus, { props: { projectID: 7, projectUID } })
     await openSync()
-    const url = new URL(String(fetcher.mock.calls[0]?.[0]), 'https://daemon.example')
+    const url = new URL(requestURL(fetcher.mock.calls[0]![0]), 'https://daemon.example')
     expect(url.pathname).toBe('/api/v1/projects/7/federation/status')
     expect(url.searchParams.get('compact')).toBe('true')
     expect(url.searchParams.get('omit_errors')).toBe('true')
@@ -415,7 +508,7 @@ describe('ProjectSyncStatus', () => {
   it('aborts an active read when authority removes the view', async () => {
     let signal: AbortSignal | undefined
     setGeneratedFetch(
-      vi.fn((_url, init) => {
+      vi.fn<typeof fetch>((_url, init) => {
         signal = init?.signal ?? undefined
         return new Promise<Response>(() => {})
       }),

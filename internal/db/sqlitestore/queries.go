@@ -14,6 +14,8 @@ import (
 	"time"
 
 	"go.kenn.io/kata/internal/db"
+	"go.kenn.io/kata/internal/db/crondb"
+	"go.kenn.io/kata/internal/db/feddb"
 	"go.kenn.io/kata/internal/metadata"
 	"go.kenn.io/kata/internal/teammate"
 	"go.kenn.io/kata/internal/transcript"
@@ -196,7 +198,16 @@ func (d *Store) HardDeleteProject(ctx context.Context, id int64) (int64, error) 
 
 // IsFederationRetainedProject reports whether a project is a retained placeholder.
 func (d *Store) IsFederationRetainedProject(ctx context.Context, uid string) (bool, error) {
-	return db.IsFederationRetainedProject(ctx, d, uid)
+	return feddb.IsFederationRetainedProject(ctx, d, uid)
+}
+
+// projectNameError names a taken project name in place of the raw constraint
+// error. projects.name is the only UNIQUE column a rename writes.
+func projectNameError(err error) error {
+	if isUniqueConstraint(err) {
+		return db.ErrProjectNameExists
+	}
+	return err
 }
 
 // RenameProject updates a project's canonical name without changing aliases or
@@ -235,7 +246,7 @@ func (d *Store) renameProject(ctx context.Context, id int64, name, actor string)
 	}
 	res, err := tx.ExecContext(ctx, `UPDATE projects SET name = ? WHERE id = ?`, name, id)
 	if err != nil {
-		return db.Project{}, nil, false, fmt.Errorf("rename project: %w", err)
+		return db.Project{}, nil, false, fmt.Errorf("rename project: %w", projectNameError(err))
 	}
 	n, err := res.RowsAffected()
 	if err != nil {
@@ -349,6 +360,35 @@ func (d *Store) BatchProjectStats(ctx context.Context) (map[int64]db.ProjectStat
 			s.LastEventAt = &t
 		}
 		out[id] = s
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("rows: %w", err)
+	}
+	return out, nil
+}
+
+// BatchProjectAliases returns aliases for every active, authorized project,
+// grouped by project ID in creation order.
+func (d *Store) BatchProjectAliases(ctx context.Context) (map[int64][]db.ProjectAlias, error) {
+	q := `SELECT a.id, a.project_id, a.alias_identity, a.alias_kind, a.created_at ` +
+		`FROM project_aliases a ` +
+		`JOIN projects p ON p.id = a.project_id ` +
+		`WHERE p.deleted_at IS NULL AND p.name <> ?`
+	args := []any{db.SystemProjectName}
+	q += " AND " + authorizedProjectPredicate(ctx, "p.uid", &args)
+	q += ` ORDER BY a.project_id ASC, a.id ASC`
+	rows, err := d.QueryContext(ctx, q, args...)
+	if err != nil {
+		return nil, fmt.Errorf("batch project aliases: %w", err)
+	}
+	defer func() { _ = rows.Close() }()
+	out := map[int64][]db.ProjectAlias{}
+	for rows.Next() {
+		a, err := scanAlias(rows)
+		if err != nil {
+			return nil, err
+		}
+		out[a.ProjectID] = append(out[a.ProjectID], a)
 	}
 	if err := rows.Err(); err != nil {
 		return nil, fmt.Errorf("rows: %w", err)
@@ -543,7 +583,7 @@ func (d *Store) createIssue(ctx context.Context, p db.CreateIssueParams) (db.Iss
 }
 
 func (d *Store) createIssueTx(ctx context.Context, tx *sql.Tx, p db.CreateIssueParams) (int64, db.Event, error) {
-	if err := db.CheckRecurringMetadataWrite(ctx, p.Metadata); err != nil {
+	if err := crondb.CheckRecurringMetadataWrite(ctx, p.Metadata); err != nil {
 		return 0, db.Event{}, err
 	}
 	// Normalize: a non-nil pointer to "" is treated as no owner. The payload
@@ -660,6 +700,7 @@ func (d *Store) createIssueTx(ctx context.Context, tx *sql.Tx, p db.CreateIssueP
 	// issue.created event payload: UID is canonical, short_id is the
 	// rendered display value (spec §11).
 	resolvedTargets := make([]createdLinkTarget, 0, len(links))
+	linkedTargetIDs := make([]int64, 0, len(links))
 	for _, l := range links {
 		var (
 			toIssueID       int64
@@ -710,6 +751,10 @@ func (d *Store) createIssueTx(ctx context.Context, tx *sql.Tx, p db.CreateIssueP
 			fromID, toID, fromID, toID, l.Type, p.Author); err != nil {
 			return 0, db.Event{}, classifyLinkInsertError(err)
 		}
+		linkedTargetIDs = append(linkedTargetIDs, toIssueID)
+	}
+	if err := bumpIssueRevisionsTx(ctx, tx, linkedTargetIDs); err != nil {
+		return 0, db.Event{}, err
 	}
 
 	payload, err := buildIssueCreatedPayload(db.IssueDocumentPayload{
@@ -911,20 +956,26 @@ func (d *Store) IssuesByUIDs(ctx context.Context, issueUIDs []string, include db
 	const chunk = 500
 	for start := 0; start < len(issueUIDs); start += chunk {
 		slice := issueUIDs[start:min(start+chunk, len(issueUIDs))]
-		args := make([]any, 0, len(slice))
-		for _, uid := range slice {
-			args = append(args, uid)
-		}
-		q := issueSelect + ` WHERE i.uid IN (` + strings.TrimSuffix(strings.Repeat("?,", len(slice)), ",") + `)`
-		if include == db.IncludeDeletedNo {
-			q += ` AND i.deleted_at IS NULL`
-		}
-		q += " AND " + authorizedIssuePredicate(ctx, "i.project_id", &args)
+		q, args := issuesByUIDsQuery(ctx, slice, include)
 		if err := d.scanIssuesByUID(ctx, out, q, args); err != nil {
 			return nil, err
 		}
 	}
 	return out, nil
+}
+
+func issuesByUIDsQuery(ctx context.Context, issueUIDs []string, include db.IncludeDeleted) (string, []any) {
+	args := make([]any, 0, len(issueUIDs))
+	for _, uid := range issueUIDs {
+		args = append(args, uid)
+	}
+	q := issueSelect + ` WHERE i.uid IN (` + strings.TrimSuffix(strings.Repeat("?,", len(issueUIDs)), ",") + `)`
+	if include == db.IncludeDeletedNo {
+		q += ` AND i.deleted_at IS NULL`
+	}
+	// Keep SQLite on the UID index instead of scanning the authorized project for each batch.
+	q += " AND " + authorizedIssuePredicate(ctx, "+i.project_id", &args)
+	return q, args
 }
 
 func (d *Store) scanIssuesByUID(ctx context.Context, out map[string]db.Issue, q string, args []any) error {
@@ -1279,7 +1330,7 @@ func (d *Store) CountAllIssues(ctx context.Context, p db.ListAllIssuesParams) (i
 	return total, err
 }
 
-func commentByUIDForIssueTx(ctx context.Context, tx *sql.Tx, issueID int64, commentUID string) (db.Comment, error) {
+func commentRowByUIDForIssueTx(ctx context.Context, tx *sql.Tx, issueID int64, commentUID string) (db.Comment, error) {
 	c, err := scanComment(tx.QueryRowContext(ctx,
 		`SELECT `+commentColumns+` FROM comments WHERE issue_id = ? AND uid = ?`,
 		issueID, commentUID))
@@ -1292,6 +1343,19 @@ func commentByUIDForIssueTx(ctx context.Context, tx *sql.Tx, issueID int64, comm
 	return c, nil
 }
 
+func commentByUIDForIssueTx(ctx context.Context, tx *sql.Tx, issueID int64, commentUID string) (db.Comment, error) {
+	c, err := commentRowByUIDForIssueTx(ctx, tx, issueID, commentUID)
+	if err != nil {
+		return c, err
+	}
+	return hydrateCommentTx(ctx, tx, c)
+}
+
+func hydrateCommentTx(ctx context.Context, tx *sql.Tx, c db.Comment) (db.Comment, error) {
+	err := db.HydrateCommentDisplays(ctx, tx.QueryContext, []*db.Comment{&c}, func(int) string { return "?" }, db.SQLiteCommentUIDExpr)
+	return c, err
+}
+
 func commentByIDTx(ctx context.Context, tx *sql.Tx, commentID int64) (db.Comment, error) {
 	c, err := scanComment(tx.QueryRowContext(ctx,
 		`SELECT `+commentColumns+` FROM comments WHERE id = ?`,
@@ -1302,7 +1366,7 @@ func commentByIDTx(ctx context.Context, tx *sql.Tx, commentID int64) (db.Comment
 	if err != nil {
 		return db.Comment{}, fmt.Errorf("read comment: %w", err)
 	}
-	return c, nil
+	return hydrateCommentTx(ctx, tx, c)
 }
 
 // CreateComment appends a comment + issue.commented event in one tx, bumping
@@ -1486,11 +1550,15 @@ func (d *Store) editComment(ctx context.Context, p db.EditCommentParams) (db.Com
 	if err != nil {
 		return db.Comment{}, nil, false, err
 	}
-	comment, err := commentByUIDForIssueTx(ctx, tx, p.IssueID, p.CommentUID)
+	comment, err := commentRowByUIDForIssueTx(ctx, tx, p.IssueID, p.CommentUID)
 	if err != nil {
 		return db.Comment{}, nil, false, err
 	}
 	if comment.Body == p.Body {
+		comment, err = hydrateCommentTx(ctx, tx, comment)
+		if err != nil {
+			return db.Comment{}, nil, false, err
+		}
 		if err := tx.Commit(); err != nil {
 			return db.Comment{}, nil, false, err
 		}
@@ -1559,7 +1627,12 @@ func (d *Store) editComment(ctx context.Context, p db.EditCommentParams) (db.Com
 // CommentsByIssue returns every comment on issueID in chronological order
 // (created_at, then id as a stable tiebreaker).
 func (d *Store) CommentsByIssue(ctx context.Context, issueID int64) ([]db.Comment, error) {
-	rows, err := d.QueryContext(ctx,
+	tx, err := d.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = tx.Rollback() }()
+	rows, err := tx.QueryContext(ctx,
 		`SELECT `+commentColumns+` FROM comments WHERE issue_id = ?`, issueID)
 	if err != nil {
 		return nil, err
@@ -1574,6 +1647,21 @@ func (d *Store) CommentsByIssue(ctx context.Context, issueID int64) ([]db.Commen
 		out = append(out, c)
 	}
 	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	if err := rows.Close(); err != nil {
+		return nil, err
+	}
+	if len(out) > 0 {
+		comments := make([]*db.Comment, len(out))
+		for i := range out {
+			comments[i] = &out[i]
+		}
+		if err := db.HydrateIssueCommentDisplays(ctx, tx.QueryContext, issueID, comments, func(int) string { return "?" }); err != nil {
+			return nil, err
+		}
+	}
+	if err := tx.Commit(); err != nil {
 		return nil, err
 	}
 	slices.SortFunc(out, func(a, b db.Comment) int {
@@ -1723,11 +1811,21 @@ func (d *Store) closeIssueGuarded(
 	} else if hasOpen {
 		return db.Issue{}, nil, false, db.ErrOpenChildren
 	}
-	if err := db.CheckEvidenceTargetsTx(ctx, tx, p.Evidence); err != nil {
+	if err := db.CheckEvidenceTargetsTx(ctx, tx, p.Evidence, p.EvidenceChain); err != nil {
 		return db.Issue{}, nil, false, err
 	}
 	evidence, err := db.ResolveAttachmentEvidence(issue, p.Evidence)
 	if err != nil {
+		return db.Issue{}, nil, false, err
+	}
+	if err := db.ValidateFileEvidence(evidence); err != nil {
+		return db.Issue{}, nil, false, err
+	}
+	if err := db.CheckCloseVerificationTx(
+		ctx, tx, issue, p.Reason, evidence, p.VerificationFenceEventID,
+		`json_extract(payload, '$.from_project_uid')`,
+		func(int) string { return "?" },
+	); err != nil {
 		return db.Issue{}, nil, false, err
 	}
 	closedAt := time.Now().UTC().Format(sqliteTimeFormat)
@@ -1764,6 +1862,7 @@ func (d *Store) closeIssueGuarded(
 	payloadBytes, err := json.Marshal(struct {
 		Reason                 string                 `json:"reason"`
 		ClosedAt               string                 `json:"closed_at"`
+		ActorSubject           string                 `json:"actor_subject,omitempty"`
 		Message                string                 `json:"message,omitempty"`
 		Evidence               []db.Evidence          `json:"evidence,omitempty"`
 		Transcript             *transcript.Transcript `json:"transcript,omitempty"`
@@ -1774,6 +1873,7 @@ func (d *Store) closeIssueGuarded(
 	}{
 		Reason:                 p.Reason,
 		ClosedAt:               closedAt,
+		ActorSubject:           db.CloseActorSubject(p.ActorSubject),
 		Message:                p.Message,
 		Evidence:               evidence,
 		Transcript:             p.Transcript,
@@ -1819,14 +1919,10 @@ func (d *Store) closeIssueGuarded(
 		events = append(events, auditEvents...)
 		lastEventID = auditEvents[len(auditEvents)-1].ID
 	}
-	if p.Reason == "done" && issue.RecurrenceID != nil && issue.OccurrenceKey != nil {
-		if _, err := d.materializeNextTx(ctx, tx, *issue.RecurrenceID,
-			*issue.OccurrenceKey, p.Actor); err != nil {
-			return db.Issue{}, nil, false, fmt.Errorf("materialize next recurrence: %w", err)
-		}
-		generated, err := eventsAfterTx(ctx, tx, lastEventID)
+	if p.Reason == "done" {
+		generated, err := d.advanceRecurrenceTx(ctx, tx, issue, p.Actor, lastEventID)
 		if err != nil {
-			return db.Issue{}, nil, false, fmt.Errorf("load recurrence materialization events: %w", err)
+			return db.Issue{}, nil, false, err
 		}
 		events = append(events, generated...)
 	}
@@ -1912,13 +2008,20 @@ func (d *Store) insertCloseThrottledEvent(
 func (d *Store) ReopenIssue(
 	ctx context.Context, issueID int64, actor string,
 ) (db.Issue, *db.Event, bool, error) {
+	return d.ReopenIssueGuarded(ctx, db.ReopenIssueParams{IssueID: issueID, Actor: actor})
+}
+
+// ReopenIssueGuarded clears status=closed with an optional revision guard.
+func (d *Store) ReopenIssueGuarded(
+	ctx context.Context, p db.ReopenIssueParams,
+) (db.Issue, *db.Event, bool, error) {
 	return retryWrite3(ctx, d, func() (db.Issue, *db.Event, bool, error) {
-		return d.reopenIssue(ctx, issueID, actor)
+		return d.reopenIssue(ctx, p)
 	})
 }
 
 func (d *Store) reopenIssue(
-	ctx context.Context, issueID int64, actor string,
+	ctx context.Context, p db.ReopenIssueParams,
 ) (db.Issue, *db.Event, bool, error) {
 	tx, err := d.BeginTx(ctx, nil)
 	if err != nil {
@@ -1926,9 +2029,12 @@ func (d *Store) reopenIssue(
 	}
 	defer func() { _ = tx.Rollback() }()
 
-	issue, projectName, err := lookupIssueForEvent(ctx, tx, issueID)
+	issue, projectName, err := lookupIssueForEvent(ctx, tx, p.IssueID)
 	if err != nil {
 		return db.Issue{}, nil, false, err
+	}
+	if p.IfMatchRev != nil && *p.IfMatchRev != issue.Revision {
+		return db.Issue{}, nil, false, &db.RevisionConflictError{CurrentRevision: issue.Revision}
 	}
 	if issue.Status == "open" {
 		if err := tx.Commit(); err != nil {
@@ -1947,7 +2053,7 @@ func (d *Store) reopenIssue(
 		     closed_reason = NULL,
 		     closed_at     = NULL,
 		     updated_at    = ?
-		 WHERE id = ?`, reopenedAt, issueID); err != nil {
+		 WHERE id = ?`, reopenedAt, p.IssueID); err != nil {
 		return db.Issue{}, nil, false, fmt.Errorf("reopen: %w", err)
 	}
 	payloadBytes, err := json.Marshal(struct {
@@ -1962,7 +2068,7 @@ func (d *Store) reopenIssue(
 		ProjectName: projectName,
 		IssueID:     &issue.ID,
 		Type:        "issue.reopened",
-		Actor:       actor,
+		Actor:       p.Actor,
 		Payload:     string(payloadBytes),
 	})
 	if err != nil {
@@ -1972,7 +2078,7 @@ func (d *Store) reopenIssue(
 		return db.Issue{}, nil, false, err
 	}
 
-	updated, err := issueByIDTx(ctx, tx, issueID)
+	updated, err := issueByIDTx(ctx, tx, p.IssueID)
 	if err != nil {
 		return db.Issue{}, nil, false, err
 	}
@@ -2203,35 +2309,46 @@ type eventInsert struct {
 // assigned/unassigned event. newOwner == nil means unassign. No-op when the
 // new value matches the current value (returns nil event, changed=false).
 func (d *Store) UpdateOwner(ctx context.Context, issueID int64, newOwner *string, actor string) (db.Issue, *db.Event, bool, error) {
-	return retryWrite3(ctx, d, func() (db.Issue, *db.Event, bool, error) {
-		return d.updateOwner(ctx, issueID, newOwner, actor, nil)
+	return d.UpdateOwnerGuarded(ctx, db.UpdateOwnerParams{
+		IssueID: issueID, Owner: newOwner, Actor: actor,
 	})
 }
 
 // UnassignOwner clears ownership only when expectedOwner is nil or matches the
 // current owner. A mismatch returns the current issue without an event.
 func (d *Store) UnassignOwner(ctx context.Context, issueID int64, actor string, expectedOwner *string) (db.Issue, *db.Event, bool, error) {
-	return retryWrite3(ctx, d, func() (db.Issue, *db.Event, bool, error) {
-		return d.updateOwner(ctx, issueID, nil, actor, expectedOwner)
+	return d.UpdateOwnerGuarded(ctx, db.UpdateOwnerParams{
+		IssueID: issueID, Actor: actor, ExpectedOwner: expectedOwner,
 	})
 }
 
-func (d *Store) updateOwner(ctx context.Context, issueID int64, newOwner *string, actor string, expectedOwner *string) (db.Issue, *db.Event, bool, error) {
+// UpdateOwnerGuarded changes or clears ownership with optional revision and
+// expected-owner guards.
+func (d *Store) UpdateOwnerGuarded(ctx context.Context, p db.UpdateOwnerParams) (db.Issue, *db.Event, bool, error) {
+	return retryWrite3(ctx, d, func() (db.Issue, *db.Event, bool, error) {
+		return d.updateOwner(ctx, p)
+	})
+}
+
+func (d *Store) updateOwner(ctx context.Context, p db.UpdateOwnerParams) (db.Issue, *db.Event, bool, error) {
 	tx, err := d.BeginTx(ctx, nil)
 	if err != nil {
 		return db.Issue{}, nil, false, err
 	}
 	defer func() { _ = tx.Rollback() }()
 
-	issue, projectName, err := lookupIssueForEvent(ctx, tx, issueID)
+	issue, projectName, err := lookupIssueForEvent(ctx, tx, p.IssueID)
 	if err != nil {
 		return db.Issue{}, nil, false, err
 	}
-	if expectedOwner != nil && !ownerEqual(issue.Owner, expectedOwner) {
+	if p.IfMatchRev != nil && *p.IfMatchRev != issue.Revision {
+		return db.Issue{}, nil, false, &db.RevisionConflictError{CurrentRevision: issue.Revision}
+	}
+	if p.ExpectedOwner != nil && !ownerEqual(issue.Owner, p.ExpectedOwner) {
 		return issue, nil, false, db.ErrOwnerMismatch
 	}
 	// No-op: same owner.
-	if ownerEqual(issue.Owner, newOwner) && issue.AssignmentExpiresOn == nil {
+	if ownerEqual(issue.Owner, p.Owner) && issue.AssignmentExpiresOn == nil {
 		if err := tx.Commit(); err != nil {
 			return db.Issue{}, nil, false, err
 		}
@@ -2245,15 +2362,15 @@ func (d *Store) updateOwner(ctx context.Context, issueID int64, newOwner *string
 		     revision   = revision + 1,
 		     assignment_expires_on = NULL,
 		     updated_at = ?
-		 WHERE id = ?`, newOwner, ts, issueID); err != nil {
+		 WHERE id = ?`, p.Owner, ts, p.IssueID); err != nil {
 		return db.Issue{}, nil, false, fmt.Errorf("update owner: %w", err)
 	}
 
 	eventType := "issue.unassigned"
 	ownerPayload := map[string]any{"owner": nil, "updated_at": ts}
-	if newOwner != nil {
+	if p.Owner != nil {
 		eventType = "issue.assigned"
-		ownerPayload["owner"] = *newOwner
+		ownerPayload["owner"] = *p.Owner
 	}
 	bs, marshalErr := json.Marshal(ownerPayload)
 	if marshalErr != nil {
@@ -2265,13 +2382,13 @@ func (d *Store) updateOwner(ctx context.Context, issueID int64, newOwner *string
 		ProjectName: projectName,
 		IssueID:     &issue.ID,
 		Type:        eventType,
-		Actor:       actor,
+		Actor:       p.Actor,
 		Payload:     payload,
 	})
 	if err != nil {
 		return db.Issue{}, nil, false, err
 	}
-	updated, err := issueByIDTx(ctx, tx, issueID)
+	updated, err := issueByIDTx(ctx, tx, p.IssueID)
 	if err != nil {
 		return db.Issue{}, nil, false, err
 	}
@@ -2293,6 +2410,31 @@ func ownerEqual(a, b *string) bool {
 	return *a == *b
 }
 
+// ownerHandedOffTx reports whether p.HandoffActor handed the issue to someone
+// else, going by the newest event that wrote the issue's owner.
+func ownerHandedOffTx(ctx context.Context, tx *sql.Tx, issue db.Issue, p db.ClaimOwnerParams) (bool, error) {
+	if issue.Owner == nil || p.HandoffActor == "" {
+		return false, nil
+	}
+	var eventType, actor, assignedOwner string
+	err := tx.QueryRowContext(ctx, `SELECT type, actor,
+		    COALESCE(json_extract(payload, '$.owner'), '')
+		FROM events
+		WHERE issue_id = ?
+		  AND (type IN ('issue.assigned', 'issue.assignment_renewed', 'issue.unassigned')
+		    OR (type = 'issue.updated' AND json_type(payload, '$.owner') IS NOT NULL))
+		ORDER BY id DESC LIMIT 1`, issue.ID).Scan(&eventType, &actor, &assignedOwner)
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, nil
+	}
+	if err != nil {
+		return false, fmt.Errorf("read last owner event: %w", err)
+	}
+	// The current owner can differ from the recorded one after an author rewrite.
+	return assignedOwner != "" && assignedOwner != p.HandoffActor &&
+		eventType == "issue.assigned" && actor == p.HandoffActor, nil
+}
+
 // ClaimOwner atomically acquires or renews an assignment. Expired assignments
 // are cleared and recorded before the new assignment is written.
 func (d *Store) ClaimOwner(ctx context.Context, p db.ClaimOwnerParams) (db.ClaimResult, error) {
@@ -2302,24 +2444,10 @@ func (d *Store) ClaimOwner(ctx context.Context, p db.ClaimOwnerParams) (db.Claim
 }
 
 func (d *Store) claimOwner(ctx context.Context, p db.ClaimOwnerParams) (db.ClaimResult, error) {
-	p.Actor = strings.TrimSpace(p.Actor)
 	if p.TTL < 0 {
 		return db.ClaimResult{}, fmt.Errorf("assignment timeout must not be negative")
 	}
-	now := p.Now
-	if now.IsZero() {
-		now = time.Now()
-	}
-	now = now.UTC()
-	nowText := now.Format(sqliteTimeFormat)
-	var newExpiry *time.Time
-	var newExpiryText any
-	if p.TTL > 0 {
-		expiresOn := now.Add(p.TTL).UTC()
-		newExpiry = &expiresOn
-		newExpiryText = expiresOn.Format(sqliteTimeFormat)
-	}
-
+	p.Now = db.ClaimNow(p.Now)
 	tx, err := d.BeginTx(ctx, nil)
 	if err != nil {
 		return db.ClaimResult{}, err
@@ -2330,6 +2458,33 @@ func (d *Store) claimOwner(ctx context.Context, p db.ClaimOwnerParams) (db.Claim
 	issue, projectName, err := lookupIssueForEvent(ctx, tx, p.IssueID)
 	if err != nil {
 		return db.ClaimResult{}, err
+	}
+
+	result, err := d.claimOwnerTx(ctx, tx, p, issue, projectName)
+	if err != nil {
+		return result, err
+	}
+	if err := tx.Commit(); err != nil {
+		return db.ClaimResult{}, err
+	}
+	return result, nil
+}
+
+// claimOwnerTx writes ownership and its event batch from the stored row.
+// The caller commits only after the entire batch succeeds.
+func (d *Store) claimOwnerTx(
+	ctx context.Context, tx *sql.Tx, p db.ClaimOwnerParams,
+	issue db.Issue, projectName string,
+) (db.ClaimResult, error) {
+	p.Actor = strings.TrimSpace(p.Actor)
+	now := p.Now
+	nowText := now.Format(sqliteTimeFormat)
+	var newExpiry *time.Time
+	var newExpiryText any
+	if p.TTL > 0 {
+		expiresOn := now.Add(p.TTL).UTC()
+		newExpiry = &expiresOn
+		newExpiryText = expiresOn.Format(sqliteTimeFormat)
 	}
 
 	var previousOwner *string
@@ -2381,21 +2536,28 @@ func (d *Store) claimOwner(ctx context.Context, p db.ClaimOwnerParams) (db.Claim
 		issue.AssignmentExpiresOn = nil
 	}
 
-	if p.IfUnowned && issue.Owner != nil {
+	handedOff, err := ownerHandedOffTx(ctx, tx, issue, p)
+	if err != nil {
+		return db.ClaimResult{}, err
+	}
+	// A handed-off owner is open to any claimant, so none of the checks against
+	// the current owner apply.
+	if p.IfUnowned && issue.Owner != nil && !handedOff {
 		return db.ClaimResult{Issue: issue, CurrentOwner: issue.Owner}, db.ErrAlreadyAssigned
 	}
-	if issue.Owner != nil && *issue.Owner == p.Actor && p.TTL == 0 {
-		if err := tx.Commit(); err != nil {
-			return db.ClaimResult{}, err
-		}
+	if issue.Owner != nil && *issue.Owner == p.Actor && p.TTL == 0 && !handedOff {
 		return db.ClaimResult{Issue: issue}, nil
 	}
-	if issue.Owner != nil && *issue.Owner != p.Actor && !p.Force {
+	if issue.Owner != nil && *issue.Owner != p.Actor && !p.Force && !handedOff {
 		return db.ClaimResult{Issue: issue, CurrentOwner: issue.Owner}, db.ErrAlreadyAssigned
 	}
 
 	eventType := "issue.assigned"
 	payload := map[string]any{"owner": p.Actor, "updated_at": nowText}
+	if p.IdempotencyKey != "" {
+		payload["idempotency_key"] = p.IdempotencyKey
+		payload["idempotency_fingerprint"] = p.IdempotencyFingerprint
+	}
 	if newExpiry != nil {
 		payload["assignment_expires_on"] = newExpiry.UTC().Format(sqliteTimeFormat)
 	}
@@ -2431,10 +2593,6 @@ func (d *Store) claimOwner(ctx context.Context, p db.ClaimOwnerParams) (db.Claim
 	}
 	issue, _, err = lookupIssueForEvent(ctx, tx, p.IssueID)
 	if err != nil {
-		return db.ClaimResult{}, err
-	}
-
-	if err := tx.Commit(); err != nil {
 		return db.ClaimResult{}, err
 	}
 
@@ -2507,12 +2665,16 @@ func buildReadyIssuesQuery(ctx context.Context, projectID int64, filter db.Ready
 // archived-project exclusion, so an active issue is not stranded behind hidden
 // archived work.
 func (d *Store) ReadyIssues(ctx context.Context, projectID int64, limit int, filter db.ReadyIssuesFilter) ([]db.Issue, error) {
+	return readyIssues(ctx, d, projectID, limit, filter)
+}
+
+func readyIssues(ctx context.Context, q readQuerier, projectID int64, limit int, filter db.ReadyIssuesFilter) ([]db.Issue, error) {
 	at := filter.At
 	if at.IsZero() {
 		at = time.Now()
 	}
 	query, args := buildReadyIssuesQuery(ctx, projectID, filter, at)
-	rows, err := d.QueryContext(ctx, query, args...)
+	rows, err := q.QueryContext(ctx, query, args...)
 	if err != nil {
 		return nil, fmt.Errorf("ready issues: %w", err)
 	}
@@ -2691,6 +2853,17 @@ func (d *Store) insertEventTx(ctx context.Context, tx *sql.Tx, in eventInsert) (
 	projectUID, projectName, err := eventProjectIdentityTx(ctx, tx, in.ProjectID, in.ProjectUID, in.ProjectName)
 	if err != nil {
 		return db.Event{}, err
+	}
+	// Explicit event identity belongs to replay/ingest; never rewrite its bytes.
+	if in.UID == "" && in.OriginInstanceUID == "" && in.ContentHash == "" {
+		in.Payload, err = db.StampEventTeammate(ctx, in.Type, in.Payload)
+		if err != nil {
+			return db.Event{}, err
+		}
+		in.Payload, err = db.StampEventTranscript(ctx, in.Type, projectName, in.Payload)
+		if err != nil {
+			return db.Event{}, err
+		}
 	}
 	issueUID, err := eventIssueUIDTx(ctx, tx, in.IssueID, in.IssueUID)
 	if err != nil {

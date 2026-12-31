@@ -1,43 +1,51 @@
 // Package agentguide holds canonical agent guidance shared by the CLI and MCP server.
 package agentguide
 
-import "strings"
+import (
+	"strings"
+	"sync"
+)
 
 // Contract is the marker-free agent workflow contract: the short core every
 // coding agent sees. Coordination detail lives in the quickstart fragments.
-const Contract = `Use kata for requested changes, not questions, explanations, or reviews that
-change nothing.
+const Contract = `Use kata for changes, not questions, explanations, or no-change reviews.
 
-Before a change, search for an issue:
+Search before a change; every word must match:
 
     kata search "<one or two distinctive words>" --agent
 
-Search matches every word. Reuse an open issue, or create one:
+Reuse an open issue or create one:
 
     kata create "<title>" --body "<what and why>" --idempotency-key <key> --agent
 
-Labels p0 through p4 and labels starting with priority: are rejected; use --priority.
+Use --priority, not p0-p4 or priority: labels.
 
-If create reports a look-alike, reuse it unless the work differs (--force-new).
-Link related work with --related <ref>, or its parent with --parent <ref>.
+Reuse look-alikes unless the work differs (--force-new).
+Link related work with --related <ref> or its parent with --parent <ref>.
 
-` + ClaimRules + `When asked only to record something, create the issue and stop.
+` + ClaimRules + `Asked only to record something? Create the issue and stop.
 
 ` + CommentRules + `
-Close verified work with a message of 40+ characters and evidence.
+` + CloseRules + `
+Run kata delete or purge only if the user asks for that exact action.
+
+For subagents, inboxes, attention, scheduling and links, run kata quickstart.
+`
+
+// CloseRules describes the evidence needed to close verified work.
+const CloseRules = `Close verified work with a message of 40+ characters and evidence.
 For work without a PR:
 
     kata close <ref> --done --message "<what changed and how you verified it>" --test "<command>" --agent
-
-Never run kata delete or kata purge unless the user asks for that exact action.
-
-For subagents, inboxes, attention signals, scheduling, and relationship rules,
-run kata quickstart.
 `
 
-// ClaimRules says how to claim and renew. A timed claim lets Kata flag the
-// issue for a human when an agent stops without handing it off.
-const ClaimRules = `Claim before you work:
+// ClaimRules says what to read before claiming, and how to claim and renew. A
+// timed claim lets Kata flag the issue for a human when an agent stops without
+// handing it off.
+const ClaimRules = `Picking up an issue without its conversation history or brief? First run
+kata brief <ref> --agent.
+
+Claim before you work:
 
     kata claim <ref> --if-unowned --ttl 2h --agent
 
@@ -47,9 +55,8 @@ Renew before expiry by claiming again with --ttl, without --if-unowned.
 // CommentRules says what a comment is for and how to pass its text. Its
 // heredoc uses <<- so the tab-indented body and terminator stay copyable at
 // the indentation of the surrounding command blocks.
-const CommentRules = `Comment only with findings a later reader needs. Pass the text through a
-quoted heredoc so the shell leaves backticks and $ alone; replies such as
---reply c:<id> take --body-stdin too:
+const CommentRules = `Comment only with findings a later reader needs. Use a quoted heredoc;
+replies such as --reply c:<id> take --body-stdin too:
 
     kata comment <ref> --body-stdin --agent <<-'EOF'
 	<finding>
@@ -61,16 +68,25 @@ live status in work.attention_msg and an open PR's URL in work.pr_url:
     kata meta set <ref> work.attention_msg "<what remains>"
     kata meta set <ref> work.pr_url <url>
 
-A PR that is open and not merged is unfinished. If you stop before the work is
-done, leave the issue open, update work.attention and work.attention_msg, and
-run kata label add <ref> needs-review.
+Before replacing the URL, clear work.pr_state. The tool with forge access
+records open (including draft and queued PRs), merged, or closed.
 
-Close a done issue that has a PR with --pr <url>; otherwise --commit <sha> or
---test "<command>" is valid evidence.
+` + HandoffRules
+
+// HandoffRules keeps incomplete work visible to the next agent.
+const HandoffRules = `A PR that is open and not merged is unfinished. If you stop before finishing,
+leave the issue open, update work.attention and work.attention_msg, and run
+kata label add <ref> needs-review.
+
+Close done work: --pr <url> if it has a PR, else --commit <sha> or --test "<command>".
 `
 
-// Quickstart is the full CLI agent briefing: every fragment, in order.
-var Quickstart = joinFragments()
+var quickstartOnce = sync.OnceValue(joinFragments)
+
+// Quickstart returns the full CLI agent briefing: every fragment, in order.
+func Quickstart() string {
+	return quickstartOnce()
+}
 
 func joinFragments() string {
 	var b strings.Builder
@@ -163,7 +179,9 @@ const fragOutputFlags = `   Default to --agent for ordinary kata reads and mutat
 
 `
 
-const fragRealWork = `   Use kata for real repository work only.
+const fragRealWork = `   Track real work only, in a repository or not.
+   In a folder that is not a repository, use the project Kata resolves for it.
+   If none resolves, ask which project to use.
    Do not create practice, tutorial, example, or scratchpad issues unless the user explicitly asks for them.
    If the work belongs to another repository or project, use that project.
 
@@ -203,6 +221,13 @@ const fragSearchCreateUpdate = `3. Search before creating:
    kata label add abc4 safari --agent
    kata edit abc4 --blocks d4ex --agent
 
+   Use kata checklist for small steps in one issue. For an owner, claim or
+   close evidence, use a child issue.
+
+   kata checklist add abc4 "Review logs"
+   kata show abc4 --agent
+   kata checklist done abc4 <item-id>
+
    Answer a specific comment with a typed reply, using the handle shown
    by kata show. --confirm and --refute take evidence in the body. Use
    --reply, --confirm, --refute, or --supersede the same way:
@@ -221,9 +246,17 @@ const fragClaiming = `6. Find and claim available work (multi-agent environments
    # Inspect the filtered queue
    kata ready --unowned --label bug --no-label blocked --agent
 
+   # Picking up an issue without its conversation history or brief? Read this first.
+   kata brief <ref> --agent
+
    # Claim it with a time limit (fails if already assigned to another actor).
    # Renew before it expires by claiming again with --ttl, without --if-unowned.
    kata claim <ref> --if-unowned --ttl 2h
+
+   # Or choose and claim in one step, so no other agent can take it first.
+   # Use a new key for each issue you want. If the reply is lost, run the same
+   # command again. Start work only if the output says held=true.
+   kata next --claim --ttl 2h --idempotency-key <key> --agent
 
    # Release ownership only if you still own it
    kata unassign <ref> --expect-owner <your-actor>
@@ -245,9 +278,31 @@ const fragScheduling = `7. Use native planning dates deliberately:
    kata deadline <ref> <date-or-time>
    kata deadline <ref> -
 
-   # Park with no date. Remove the marker to return; do not store false.
+   # Park a new follow-up with no date as you create it.
+   kata create <title> --someday
+
+   # Park an existing issue with no date. Remove the marker to return; do not store false.
    kata meta set <ref> someday true --json-value
    kata meta unset <ref> someday
+
+   # Waiting on a person: keep yourself as owner, label, ask, and schedule together.
+   kata label add <ref> waiting
+   kata notify <ref> --to alex --message "Please decide" --follow-up <date-or-time>
+   kata list --all --label waiting
+   kata inbox --for alex --all
+   kata ready --no-label waiting
+   # Delivered: clear the request, label, and shared date separately. If another
+   # ask is still outstanding, clear only this request; move the shared date to
+   # the next wait with --follow-up instead of removing the label and date.
+   kata notify <ref> --to alex --clear
+   kata label rm <ref> waiting
+   kata schedule <ref> -
+
+   Outside handles are supported Kata inbox addresses, not email delivery.
+   Follow-up replaces the issue's shared schedule; clearing an ask keeps the date.
+   The current owner (author when unowned) gets the due reminder, after any
+   occupied inbox request is cleared. Do not park waits behind a permanent blocker.
+   Full recipe: https://katatracker.com/docs/workflows/agents/#waiting-on-a-person
 
    Date and time values accept YYYY-MM-DD, local YYYY-MM-DDTHH:MM[:SS],
    optionally followed by [IANA/Zone], or an RFC 3339 UTC instant ending in Z.
@@ -297,6 +352,13 @@ const fragTeammates = `9. Attribute swarm contributions and request attention wi
    kata inbox --for coordinator/teammate-1
    kata notify abc4 --to coordinator/teammate-1 --clear
 
+   For CLI writes from Claude Code or Codex, issue history can show
+   alice / claude or alice / codex. If one runs inside the other, it shows
+   alice alone; set KATA_TEAMMATE to name the inner agent.
+   Set KATA_TEAMMATE= to opt out. Inference
+   never changes the accountable actor, reply routing or inbox address.
+   That name is not an inbox: send requests to alice, not alice/codex.
+
    Comment creation stores the teammate in its dedicated field. New issue
    creation stores metadata.teammate. The author remains the accountable
    actor. --teammate overrides KATA_TEAMMATE, including an explicit empty
@@ -322,7 +384,7 @@ const fragTeammates = `9. Attribute swarm contributions and request attention wi
    can race. A parent harness watches the actor address and each exact child
    address it allocated; inbox --for coordinator does not aggregate
    coordinator/*. Shared MCP processes use the per-call teammate on
-   kata.comment and kata.create when siblings cannot have separate environments.
+   kata_comment and kata_create when siblings cannot have separate environments.
 
    If a comment-sized task needs ownership or tracked completion, make it a
    child issue and claim it:
@@ -344,6 +406,14 @@ const fragCoordination = `   Coordinate tracked work through work.* metadata whe
    kata meta set <ref> work.attention_msg "<why>"
    kata meta set <ref> work.branch <branch>        # once, for branch work
    kata meta set <ref> work.pr_url <url>           # the open PR
+   kata meta set <ref> work.pr_state open         # including draft and queued PRs
+   kata meta set <ref> work.pr_state merged       # after verifying the merge
+
+   The designated tool with forge access records the PR state. Change work.pr_url
+   and work.pr_state in one patch or clear the state before replacing the URL.
+   On closed issues, ignore work.* except
+   work.pr_url and work.pr_state. Only the designated tool with forge access
+   should refresh the state after close. Kata never infers issue closure.
 
    Before stopping on watched work, close it or update both
    work.attention and work.attention_msg for the hand-off.
@@ -372,7 +442,8 @@ const fragMutationComments = `10. To leave context alongside a mutation, pass --
 `
 
 const fragDestructive = `11. Do not run delete or purge unless the user explicitly asks for that exact
-   destructive action and issue ref.
+   destructive action and issue ref. Never run kata cron run prune --force
+   without explicit user authorization for the project.
 
 `
 
@@ -380,8 +451,9 @@ const fragEvents = `For long-running agents, poll events:
 
    kata events --after 0 --limit 100 --agent
 
-Remember the returned cursor and resume from it. If a response says
-reset_required, discard cached kata state and resume from the reset cursor.
+Remember the returned cursor and resume from it. When --after predates a
+purge or scope reset, the response sets reset_required with no events;
+reload current state and resume with --after <reset_after_id>.
 
 For live streams:
 
@@ -397,8 +469,9 @@ const fragDaemonRecovery = `# Selected daemon recovery
 Never remove a workspace override to repair a stopped daemon. Start
 with kata daemon diagnose --json. A registered local profile uses
 [server].daemon in .kata.local.toml and pins an existing home/instance_uid.
-For stopped_local_profile, run kata daemon recover; optionally add
---expect-project-uid <uid>. Recovery never initializes storage or projects.
+For stopped_local_profile, follow next_action. If it names
+kata daemon recover, optionally add --expect-project-uid <uid>.
+Recovery never initializes storage or projects.
 Explicit server URLs stay pinned; restore their server or tunnel.
 Daemon start/stop/restart/reload/logs administer the current KATA_HOME and
 reject --daemon. Set KATA_HOME explicitly for those operations.

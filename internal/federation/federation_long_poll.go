@@ -32,10 +32,9 @@ const (
 	federationWatchMaxHeader    = "X-Kata-Federation-Watch-Max"
 )
 
-// heldPollTarget names the hub address, bearer and hub project a held poll
-// was sent with.
+// heldPollTarget identifies the hub, project, bearer and TLS trust used by a poll.
 func (c *Client) heldPollTarget(hubProjectID int64) string {
-	return c.baseURL + " " + hex.EncodeToString(c.tokenDigest[:]) + " " + strconv.FormatInt(hubProjectID, 10)
+	return c.baseURL + " " + hex.EncodeToString(c.credentialDigest[:]) + " " + strconv.FormatInt(hubProjectID, 10)
 }
 
 // hubLongPolls keeps one held poll open per direct spoke binding whose hub
@@ -68,7 +67,7 @@ type hubLongPolls struct {
 	// hubs records what each hub address advertised about held polls and
 	// watches; groups holds one watch per hub address and transport.
 	hubs     map[string]*hubWatchSupport
-	groups   map[string]*hubWatchGroup
+	groups   map[hubWatchTarget]*hubWatchGroup
 	woken    map[int64]bool
 	reported map[int64]bool
 	// watchers joins every watcher goroutine, including those retired by stop
@@ -138,37 +137,48 @@ func withHubLongPolls(ctx context.Context, polls *hubLongPolls) context.Context 
 	return context.WithValue(ctx, hubLongPollsContextKey{}, polls)
 }
 
-// hubHoldsPull reports whether the hub is holding this binding's poll at
-// cursor for the same hub address, bearer and hub project, so an ordinary poll
-// now would return an empty page. A poll held for another target, such as the
-// address before an endpoint change, no longer stands for the binding; it is
-// ended so the watcher polls the current target.
-func hubHoldsPull(ctx context.Context, projectID, cursor int64, target string) bool {
+// hubHeldPullMiss returns why no held poll covers the binding, in a short
+// fixed phrase, or "" when the hub is holding this binding's poll at cursor,
+// or at an older one, for the same hub address, bearer and hub project, so an
+// ordinary poll now would return an empty page. A poll held for another
+// target, such as the address before an endpoint change, no longer stands for
+// the binding; it is ended so the watcher polls the current target.
+func hubHeldPullMiss(ctx context.Context, projectID, cursor int64, target string) string {
 	polls, _ := ctx.Value(hubLongPollsContextKey{}).(*hubLongPolls)
 	if polls == nil {
-		return false
+		return "held polls off"
 	}
 	polls.mu.Lock()
 	defer polls.mu.Unlock()
 	poll := polls.polls[projectID]
 	if poll == nil {
-		return false
+		return "no watcher"
 	}
 	if poll.held >= 0 {
 		if poll.heldTarget != target {
 			poll.cancelHeld()
-			return false
+			return "held poll for another target"
 		}
-		return poll.held == cursor
+		// A pass can move the binding past the cursor the watcher read just
+		// before it marked the poll held. The hub answers that poll as soon as
+		// anything after the older cursor is visible, which covers everything
+		// after the binding's cursor too.
+		if poll.held > cursor {
+			return "held poll past the cursor"
+		}
+		return ""
 	}
 	if poll.quietCursor >= 0 && polls.now().Before(poll.quietUntil) {
 		if poll.quietTarget != target {
 			poll.quietCursor, poll.quietTarget, poll.quietUntil = -1, "", time.Time{}
-			return false
+			return "quiet answer for another target"
 		}
-		return poll.quietCursor == cursor
+		if poll.quietCursor != cursor {
+			return "quiet answer at another cursor"
+		}
+		return ""
 	}
-	return false
+	return "no poll held"
 }
 
 // passCompleted releases polls that are waiting for the runner to apply what
@@ -494,8 +504,8 @@ func (p *hubLongPolls) watch(ctx context.Context, projectID int64, poll *hubLong
 					held.again = true
 				}
 			} else if hubCapacityUnavailable(held.err) && !errors.Is(requestCtx.Err(), context.Canceled) {
-				_, _, retryAfter := classifySyncRetry(held.err)
-				hubWait := p.retries.recordHubUnavailable(credential.HubURL, probe.version, retryAfter, p.interval, p.now())
+				_, status, retryAfter := classifySyncRetry(held.err)
+				hubWait := p.retries.recordHubUnavailable(credential.HubURL, probe.version, status, retryAfter, p.interval, p.now())
 				held.sleep = max(p.jitteredDelay(backoff), hubWait)
 			}
 			releaseProbe()
@@ -516,17 +526,22 @@ func (p *hubLongPolls) watch(ctx context.Context, projectID int64, poll *hubLong
 			continue
 		case err != nil:
 			p.clearHeld(poll)
+			if hubErr, ok := errors.AsType[*HubStatusError](err); ok && federationHubErrorCode(hubErr.Body) == "federation_cursor_ahead" {
+				p.signal(projectID)
+			}
 			var sleep time.Duration
-			if hubAskedToWait(err) {
+			reason, status, retryAfter := classifySyncRetry(err)
+			if reason == syncRetryRefused {
+				p.signal(projectID)
+			}
+			if reason == syncRetryUnavailable {
 				p.retries.recordSchedule(projectID, identity, identity, true, err, p.interval, p.now(), &version, binding.UpdatedAt)
 				if held.sleep > 0 {
 					sleep = held.sleep
 				} else if hubCapacityUnavailable(err) {
-					_, _, retryAfter := classifySyncRetry(err)
-					hubWait := p.retries.recordHubUnavailable(credential.HubURL, 0, retryAfter, p.interval, p.now())
+					hubWait := p.retries.recordHubUnavailable(credential.HubURL, 0, status, retryAfter, p.interval, p.now())
 					sleep = max(p.jitteredDelay(backoff), hubWait)
 				} else {
-					_, _, retryAfter := classifySyncRetry(err)
 					sleep = max(p.jitteredDelay(backoff), min(retryAfter, maxHonoredRetryAfter))
 				}
 			} else {
@@ -694,7 +709,7 @@ func (p *hubLongPolls) pollTarget(ctx context.Context, projectID int64) (db.Fede
 		return binding, config.FederationCredential{}, false
 	}
 	credential, _, err := p.credentials.FederationCredential(ctx, project.UID)
-	if err != nil || credential.RelayEnrollmentPending || credential.LeavePending {
+	if err != nil || credential.RelayEnrollmentPending || credential.LeavePending || credential.ProviderAuthorizationPending() {
 		return binding, config.FederationCredential{}, false
 	}
 	if binding.HubURL == "" || binding.HubProjectID == 0 {
@@ -706,7 +721,7 @@ func (p *hubLongPolls) pollTarget(ctx context.Context, projectID int64) (db.Fede
 func sameLongPollCredential(a, b config.FederationCredential) bool {
 	sameSigning := a.Signing == nil && b.Signing == nil ||
 		a.Signing != nil && b.Signing != nil && *a.Signing == *b.Signing
-	return sameSigning && a.HubURL == b.HubURL && a.Token == b.Token && a.AllowInsecure == b.AllowInsecure
+	return sameSigning && a.HubURL == b.HubURL && a.Token == b.Token && a.AllowInsecure == b.AllowInsecure && a.Certificate == b.Certificate
 }
 
 func sleepContext(ctx context.Context, delay time.Duration) bool {
