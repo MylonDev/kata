@@ -1,0 +1,24 @@
+ kata カタ [jobs] runs workflows                 Project: example-project · dev
+Project cron paused · operator · Maintenance
+ / search                                                                 1 job
+
+  Job            State   Trigger           Action             Last loaded run
+▶ Daily summary  enabled Daily 07:00       workflow Summary … succeeded 1h ago
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+ j/k move ▕ ↵/l open  ▕ / filter            ▕ n/e new/edit▕ p pause/resume
+ x archive▕ a archived▕ h/esc kata          ▕ r refresh   ▕ 1-4 tabs
+ ? help   ▕ q quit    ▕ Tab/S-Tab cycle tabs

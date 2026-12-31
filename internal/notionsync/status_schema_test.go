@@ -2,11 +2,9 @@ package notionsync
 
 import (
 	"slices"
-	"strconv"
 	"testing"
 
 	"github.com/stretchr/testify/require"
-	"pgregory.net/rapid"
 )
 
 func groupSchema() DataSource {
@@ -146,7 +144,7 @@ func TestGroupModeReenablePreservesIdentityAndAllowsExplicitLegacyOptIn(t *testi
 	require.Error(t, err)
 }
 
-func TestGroupModeAllowsInitialTodoSelectionAtTwoWayOptIn(t *testing.T) {
+func TestGroupModeAllowsInitialTodoSelectionAtReenable(t *testing.T) {
 	ds := groupSchema()
 	ds.Properties[1].Groups[2].Name = "Waiting"
 	previous, err := ResolveConfig(ds, Selectors{}, "")
@@ -154,6 +152,13 @@ func TestGroupModeAllowsInitialTodoSelectionAtTwoWayOptIn(t *testing.T) {
 	require.Empty(t, previous.TodoGroupID)
 	next, err := ResolveConfig(ds, Selectors{StatusSync: "two-way", TodoGroup: "g-todo"}, "")
 	require.NoError(t, err)
+	require.NoError(t, ValidateReenable(previous, next))
+	previous, err = ResolveConfig(ds, Selectors{StatusSync: "one-way"}, "")
+	require.NoError(t, err)
+	require.Empty(t, previous.TodoGroupID)
+	next, err = ResolveConfig(ds, Selectors{StatusSync: "one-way", TodoGroup: "g-todo"}, "")
+	require.NoError(t, err)
+	require.Equal(t, previous.CompleteGroupID, next.CompleteGroupID)
 	require.NoError(t, ValidateReenable(previous, next))
 }
 
@@ -170,65 +175,6 @@ func TestGroupConfigRoundTripPreservesOverrideAndMode(t *testing.T) {
 	target, err := resolved.Target("closed")
 	require.NoError(t, err)
 	require.Equal(t, "complete-a", target)
-}
-
-// Contract: custom option names and array order do not confer completion.
-func TestStatusMembershipWithGeneratedWorkflowOptions(t *testing.T) {
-	rapid.Check(t, func(t *rapid.T) {
-		ds := groupSchema()
-		p := &ds.Properties[1]
-		p.Options = nil
-		for i := range p.Groups {
-			p.Groups[i].OptionIDs = nil
-		}
-		count := rapid.IntRange(2, 40).Draw(t, "option count")
-		roles := make([]int, count)
-		for i := range count {
-			role := rapid.IntRange(0, 2).Draw(t, "group")
-			if i == 0 {
-				role = 0
-			}
-			if i == 1 {
-				role = 2
-			}
-			roles[i] = role
-			id := "option-" + strconv.Itoa(i)
-			p.Options = append(p.Options, Option{ID: id, Name: rapid.String().Draw(t, "option name")})
-			// group fixture order is Complete, In progress, To-do.
-			p.Groups[2-role].OptionIDs = append(p.Groups[2-role].OptionIDs, id)
-		}
-		if rapid.Bool().Draw(t, "reverse options") {
-			slices.Reverse(p.Options)
-		}
-		if rapid.Bool().Draw(t, "reverse groups") {
-			slices.Reverse(p.Groups)
-		}
-		c, err := ResolveConfig(ds, Selectors{StatusSync: "two-way"}, "")
-		require.NoError(t, err)
-		resolved, err := ResolveStatusSchema(c, ds)
-		require.NoError(t, err)
-		for i, role := range roles {
-			want := "open"
-			if role == 2 {
-				want = "closed"
-			}
-			got, err := resolved.Classify(new("option-" + strconv.Itoa(i)))
-			require.NoError(t, err)
-			require.Equal(t, want, got)
-		}
-	})
-}
-
-func TestGeneratedOverlappingMembershipRejects(t *testing.T) {
-	rapid.Check(t, func(t *rapid.T) {
-		ds := groupSchema()
-		id := "opaque-" + rapid.String().Draw(t, "opaque option ID")
-		ds.Properties[1].Options[3].ID = id
-		ds.Properties[1].Groups[0].OptionIDs[1] = id
-		ds.Properties[1].Groups[2].OptionIDs = append(ds.Properties[1].Groups[2].OptionIDs, id)
-		_, err := ResolveConfig(ds, Selectors{StatusSync: "two-way"}, "")
-		require.Error(t, err)
-	})
 }
 
 // Contract: workflow group membership replaces a duplicated completed-option list.

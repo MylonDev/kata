@@ -34,8 +34,9 @@ type ImportOptions struct {
 	NewInstance bool
 
 	// AsStandalone creates a fresh, independently owned copy. It preserves
-	// content and history but drops federation state, claims, and replayable
-	// API-token events. Ordinary restore retains those records.
+	// content, including timed assignments, and history. It drops federation
+	// state (including write leases) and replayable API-token events.
+	// Ordinary restore retains those records.
 	AsStandalone bool
 
 	// PreserveIssueSyncBindingEnabled is for trusted local schema cutover.
@@ -140,6 +141,7 @@ func convertEnvelopes(envs []Envelope, exportVersion int, localInstanceUID strin
 					strings.HasPrefix(record.Key, db.RootKeyTransitionMetadataPrefix) ||
 					strings.HasPrefix(record.Key, db.RelayResetMetadataPrefix) ||
 					strings.HasPrefix(record.Key, db.RelayResetSupersededMetadataPrefix) ||
+					strings.HasPrefix(record.Key, db.RelayResetBootstrapMetadataPrefix) ||
 					strings.HasPrefix(record.Key, db.AttributionUIResetMetadataPrefix) ||
 					strings.HasPrefix(record.Key, db.ProjectStreamResetMetadataPrefix) ||
 					strings.HasPrefix(record.Key, db.PendingCreationMetadataPrefix) {
@@ -280,6 +282,12 @@ func toImportRecord(env Envelope, exportVersion int, localInstanceUID string, pr
 		var record db.TeamMembership
 		if err := decodeData(env, &record); err != nil {
 			return nil, err
+		}
+		return &record, nil
+	case KindProjectCronAccessPolicy:
+		record, err := db.DecodeCronAccessBackupRecord(env.Data)
+		if err != nil {
+			return nil, fmt.Errorf("decode %s data: %w", env.Kind, err)
 		}
 		return &record, nil
 	case KindProjectAccessPolicy:
@@ -512,6 +520,14 @@ func toImportRecord(env Envelope, exportVersion int, localInstanceUID string, pr
 		}
 		if err := normalizePendingClaimRequestTimes(&rec); err != nil {
 			return nil, err
+		}
+		if exportVersion < 57 && rec.LastAttemptAt != nil && rec.RejectedAt == nil && rec.ResolvedAt == nil {
+			rec.AcceptedUpstream = true
+		}
+		if exportVersion < 58 && rec.RejectedAt == nil && rec.ResolvedAt == nil {
+			stamp := time.Now().UTC().Format("2006-01-02T15:04:05.000Z")
+			reason := "set aside at upgrade"
+			rec.RejectedAt, rec.LastAttemptAt, rec.LastError = &stamp, &stamp, &reason
 		}
 		return &rec, nil
 	case KindCronJob:

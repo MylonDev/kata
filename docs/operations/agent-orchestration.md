@@ -1,7 +1,7 @@
 ---
 title: Agent orchestration
 description: Coordinate agent work through Kata issues, attention metadata, branches, and fan-out/join workflows.
-last_edited: 2026-11-23
+last_edited: 2026-12-30
 ---
 
 # Agent orchestration
@@ -24,6 +24,8 @@ Coordination uses the `work.*` metadata convention documented in the
 
 - `work.branch`: the git branch doing the work.
 - `work.pr_url`: the issue's PR URL, still valid after close.
+- `work.pr_state`: the last reported PR state,
+  `open | merged | closed`.
 - `work.attention`: `ok | needs-human | stuck`, the live signal about whether a
   human is wanted.
 - `work.attention_msg`: a one-line current-state message.
@@ -79,7 +81,7 @@ kata create "implement widget export" \
 ```
 
 `--meta` takes string values only, which is all `work.branch` needs. Capture the
-returned issue ref (for example `abc4`) and launch `agent-a` on the
+returned issue ref (for example `example-project#abc4`) and launch `agent-a` on the
 `agent/widget-export` branch. If the launcher creates the issue before checking
 out the branch, run `kata meta set abc4 work.branch agent/widget-export`
 afterward; it is equivalent and safe to retry.
@@ -91,8 +93,9 @@ To load the contract in every session, run
 The [agent-hook reference](../reference/cli.md#agent-hook) covers user contract
 hooks and attention bundles in user or project scope. The installer adds the
 available attention hooks by default (use `--contract-only` or
-`--attention=false` for contracts only), and the launcher must provide the
-tracked issue in `KATA_REF`.
+`--attention=false` for contracts only, or `--contract=false` for
+attention-only hooks when another tool supplies the contract), and the launcher
+must provide the tracked issue in `KATA_REF`.
 
 Do not rely on the agent remembering to update attention on its own. Agents
 forget to clear or raise it, and an issue stuck at a stale `ok` is worse than no
@@ -153,9 +156,9 @@ mutation and preserves unrelated hook entries.
 For Codex CLI workspaces, `kata init --with-codex-hooks` installs attention
 hooks and, when needed, contract `SessionStart` hooks in `.codex/hooks.json`.
 The contract hook injects the canonical marker-free agent briefing through
-`kata agent-contract-hook` on startup, resume, clear, and context compaction.
-The attention hook runs `kata attention-hook start` on startup, resume, and
-clear, but not compaction, using the same launcher-provided `KATA_REF` and
+`kata agent-contract-hook` on startup, resume, clear, fork, and context compaction.
+The attention hook runs `kata attention-hook start` on startup, resume, clear,
+and fork, but not compaction, using the same launcher-provided `KATA_REF` and
 command as the Claude Code wiring. Codex prompts you to trust project-layer
 hooks the first time it loads them, so expect one interactive confirmation on
 first run. Re-running the command is a no-op, and Kata refuses symlinked
@@ -182,8 +185,9 @@ Older runtimes and targets without native terminal events need launcher cleanup.
 Use one tracked session per issue with the compatible bare-hook wrapper, run
 cleanup synchronously in an `EXIT` trap, and propagate the agent's exit status.
 Native hook failures stay silent, and abrupt launcher death cannot execute a
-trap. Amp, OpenCode, and ZCode can supply their native start half, while
-Antigravity needs launcher start as well. For example:
+trap. Amp, OpenCode, ZCode, and Antigravity can supply their native start half.
+Antigravity also needs launcher start when resuming with `--conversation`,
+because `SessionStart` does not fire on resume. For example:
 ```sh
 export KATA_REF=abc4
 kata attention-hook start
@@ -211,8 +215,13 @@ kata wait "$a" "$b" --until attention --any
 `--until attention` matches either `needs-human` or `stuck`, and in attention
 modes a close also completes the wait. Because the reported reason distinguishes
 a close from an attention change, the coordinator can branch on it. By default,
-`--until closed` with `--all` blocks until every named issue is closed. Pass
-`--timeout <dur>` to exit with a dedicated nonzero code so a wrapper can tell a
+`--until closed` with `--all` blocks until Kata has seen every named issue
+closed, even if one has since reopened. Before starting work that depends on
+all of them, such as a release, use `kata wait "$a" "$b" --recheck`. It rereads
+closed issues on every poll and succeeds only when one pass finds them all
+closed. See [Coordination and wait](../reference/cli.md#coordination-and-wait).
+
+Pass `--timeout <dur>` to exit with a dedicated nonzero code so a wrapper can tell a
 timeout from a satisfied wait. That timeout is the wall-clock budget for the
 whole command, including project and ref resolution and polling. `kata wait`
 performs read-only state polling (default `--poll-interval 2s`).
@@ -235,6 +244,40 @@ maintain its own cross-project view.
 The `issue.metadata_updated` events carry per-key before and after diffs, so a
 dashboard sees exactly when an attention level changes.
 
+## Record and check PR state
+
+Have one writer that already has forge credentials report the PR state. This
+can be a CI step, a daemon hook, a cron job, or the launcher. When opening a PR,
+record `open` alongside its URL, including for drafts and PRs in a merge queue.
+After verifying a merge, record `merged`; use `closed` for a PR closed without
+merging. The designated writer can refresh
+`work.pr_state` even after the issue closes. Find linked PRs to refresh with
+`kata list --status all --meta work.pr_url --limit 0`. This includes PRs with
+no recorded state and closed PRs that may have reopened. Agents otherwise treat
+`work.*` as read-only on closed issues.
+
+Replace `work.pr_url` and `work.pr_state` in one metadata patch.
+
+```sh
+kata meta set abc4 --meta work.pr_url=https://example.com/pull/2 --meta work.pr_state=open
+```
+
+With separate commands, clear the state before replacing the URL so a failed
+update cannot leave the previous PR's state on the new link.
+
+Find closed issues whose PR was last reported open, or open issues whose PR
+merged or closed without merging. Each `--meta` filter matches one value, so
+run one command per state.
+
+```sh
+kata list --status closed --meta work.pr_state=open
+kata list --status open --meta work.pr_state=merged
+kata list --status open --meta work.pr_state=closed
+```
+
+Check for stale values before acting. Kata never polls the forge or closes
+an issue based on PR state.
+
 ## Merge: verify and close
 
 Merge automation reads `work.branch` to know what to integrate, verifies the
@@ -245,16 +288,15 @@ meta=$(kata meta get abc4 work.branch --json) || exit
 branch=$(printf '%s\n' "$meta" | jq -r '.value | select(. != null)')   # "agent/widget-export"
 [ -n "$branch" ] || { echo "abc4 has no work.branch" >&2; exit 1; }
 # ... merge and verify the branch ...
+kata meta set abc4 work.pr_state merged || exit
 kata close abc4 --done \
   --message "Merged widget export; export round-trips and unit tests pass." \
   --pr <url>
 ```
 
 Closing an issue does not reset metadata, so a closed issue may still carry
-`work.attention=needs-human` from before the merge. That is expected. Consumers
-ignore `work.*` on closed issues, because the close itself is the terminal
-signal, not the attention value. The exception is `work.pr_url`, which still
-links the issue's PR after close.
+`work.attention=needs-human` from before the merge. On closed issues, ignore
+`work.*` except `work.pr_url` and `work.pr_state`.
 
 ## Failure modes
 
@@ -306,6 +348,7 @@ recipe.
   `kata meta set <ref> work.branch <branch>` (or bind at creation:
   `kata create ... --meta work.branch=<branch> --idempotency-key <key>`).
 - When you open a PR, record it with `kata meta set <ref> work.pr_url <url>`.
+  Change the URL and `work.pr_state` in one patch or clear the state first.
   When closing completed work with a PR, attach it with `--pr <url>`.
 - Keep your live state truthful on the issue:
   `kata meta set <ref> work.attention stuck|needs-human|ok`, with a one-line
@@ -319,14 +362,18 @@ recipe.
 
 - Create each sub-issue with `--meta work.branch=...` and an idempotency key;
   capture refs from `--json` (`.issue.short_id`).
+- Pass `kata brief <ref> --agent` to the worker as issue data. It includes
+  the parent specification and linked work even when the worker starts with
+  no conversation history.
 - Join with `kata wait <refs> --until attention --any` (matches `needs-human`
   or `stuck`; a close also completes the wait, and the reported reason
   distinguishes which). Use `--timeout` so a wrapper can tell timeout from
   satisfaction. As coordinator you read `work.*`; you never write it on
   issues you delegated.
 
-**Always:** one writer per key; never write `work.*` on closed issues, and
-ignore it when reading them, except `work.pr_url`, which still links the PR.
+**Always:** Use one writer per key. As an agent, treat `work.*` as read-only
+on closed issues and ignore all except `work.pr_url` and `work.pr_state`.
+Leave PR state refreshes after close to the designated tool with forge access.
 ```
 
 Prompt instructions produce tendency, not contract, and an agent may still

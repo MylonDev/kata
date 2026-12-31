@@ -9,6 +9,7 @@ import (
 	"strings"
 
 	"go.kenn.io/kata/internal/db"
+	"go.kenn.io/kata/internal/db/mcpevent"
 )
 
 // exportSnapshotter is implemented by both stores so they
@@ -18,6 +19,9 @@ import (
 type exportSnapshotter interface {
 	BeginExportSnapshot(ctx context.Context) (db.Storage, func() error, error)
 }
+
+// ErrExportProjectNotFound means the requested project is absent from the export snapshot.
+var ErrExportProjectNotFound = fmt.Errorf("export project: %w", db.ErrNotFound)
 
 // Export writes a deterministic JSONL export of store to w. Current-schema
 // exports are backend-neutral and route reads through db.Storage iterator
@@ -58,17 +62,17 @@ func Export(ctx context.Context, store db.Storage, w io.Writer, opts ExportOptio
 
 	var selectedProjectUID string
 	if opts.ProjectID > 0 {
-		project, err := store.ProjectByID(ctx, opts.ProjectID)
+		uid, err := selectedExportProjectUID(ctx, store, f)
 		if err != nil {
 			return err
 		}
-		selectedProjectUID = project.UID
+		selectedProjectUID = uid
 	}
 	for record, err := range store.ExportMeta(ctx) {
 		if err != nil {
 			return err
 		}
-		if opts.ProjectID > 0 && (db.IsFederationLocalMetaKey(record.Key) || strings.HasPrefix(record.Key, db.AttributionUIResetMetadataPrefix) || strings.HasPrefix(record.Key, db.ProjectStreamResetMetadataPrefix) || strings.HasPrefix(record.Key, db.RelayResetMetadataPrefix) || strings.HasPrefix(record.Key, db.RelayResetSupersededMetadataPrefix) || strings.HasPrefix(record.Key, db.PendingCreationMetadataPrefix)) {
+		if opts.ProjectID > 0 && (db.IsFederationLocalMetaKey(record.Key) || strings.HasPrefix(record.Key, db.AttributionUIResetMetadataPrefix) || strings.HasPrefix(record.Key, db.ProjectStreamResetMetadataPrefix) || strings.HasPrefix(record.Key, db.RelayResetMetadataPrefix) || strings.HasPrefix(record.Key, db.RelayResetSupersededMetadataPrefix) || strings.HasPrefix(record.Key, db.RelayResetBootstrapMetadataPrefix) || strings.HasPrefix(record.Key, db.PendingCreationMetadataPrefix)) {
 			continue
 		}
 		if opts.ProjectID > 0 && record.Key == "project_access_revision" {
@@ -80,7 +84,7 @@ func Export(ctx context.Context, store db.Storage, w io.Writer, opts ExportOptio
 		}
 		// The Events scan position never travels: a restored database marks
 		// every active subscription dirty once instead.
-		if record.Key == db.MetaKeyMCPEventsScanPosition || record.Key == db.MetaKeyMCPEventsRematch {
+		if record.Key == db.MetaKeyMCPEventsScanPosition || record.Key == mcpevent.MetaKeyMCPEventsRematch {
 			continue
 		}
 		if opts.ProjectID > 0 && strings.HasPrefix(record.Key, db.RootKeyTransitionMetadataPrefix) && !strings.HasPrefix(record.Key, db.RootKeyTransitionMetadataPrefix+selectedProjectUID+".") {
@@ -106,8 +110,14 @@ func Export(ctx context.Context, store db.Storage, w io.Writer, opts ExportOptio
 	if err := streamExport(enc, KindRecurrence, store.ExportRecurrences(ctx, f)); err != nil {
 		return err
 	}
-	if err := streamExport(enc, KindIssue, store.ExportIssues(ctx, f)); err != nil {
-		return err
+	for issue, err := range store.ExportIssues(ctx, f) {
+		if err != nil {
+			return err
+		}
+		opts.countAttachments(issue.Metadata)
+		if err := writeRecord(enc, KindIssue, issue); err != nil {
+			return err
+		}
 	}
 	if err := streamExport(enc, KindComment, store.ExportComments(ctx, f)); err != nil {
 		return err
@@ -196,6 +206,21 @@ func Export(ctx context.Context, store db.Storage, w io.Writer, opts ExportOptio
 		return streamExport(enc, KindMCPEventSubscription, store.ExportMCPEventSubscriptions(ctx, f))
 	}
 	return nil
+}
+
+// selectedExportProjectUID resolves the scoped project through ExportProjects so
+// the lookup stays inside the active export snapshot transaction.
+func selectedExportProjectUID(ctx context.Context, store db.Storage, filter db.ExportFilter) (string, error) {
+	for project, err := range store.ExportProjects(ctx, filter) {
+		if err != nil {
+			return "", err
+		}
+		if project.Name == db.SystemProjectName || project.UID == db.SystemProjectUID {
+			return "", ErrExportProjectNotFound
+		}
+		return project.UID, nil
+	}
+	return "", ErrExportProjectNotFound
 }
 
 // streamExport ranges seq and writes each row as a kind-tagged envelope to enc.

@@ -102,6 +102,18 @@ func TestRunner_OK_HookprobeStdin(t *testing.T) {
 	}
 }
 
+func TestRunner_DoesNotInheritDaemonTeammate(t *testing.T) {
+	t.Setenv("KATA_TEAMMATE", "daemon-starter")
+	rs := newRunnerSetup(t)
+	got := rs.runProbe(func(h *ResolvedHook) { h.Args = []string{"env", "KATA_TEAMMATE"} })
+	if got.Result != "ok" {
+		t.Fatalf("result = %q, want ok (log=%s)", got.Result, rs.logBuf.String())
+	}
+	if value := strings.TrimSpace(readRecordOut(t, got.StdoutPath)); value != "" {
+		t.Fatalf("hook inherited daemon KATA_TEAMMATE = %q, want empty", value)
+	}
+}
+
 func TestRunner_NonzeroExit(t *testing.T) {
 	rs := newRunnerSetup(t)
 	got := rs.runProbe(func(h *ResolvedHook) { h.Args = []string{"exit", "7"} })
@@ -331,5 +343,13 @@ func TestRunner_EnvUserOverridable_NotForKata(t *testing.T) {
 	out := readRecordOut(t, got.StdoutPath)
 	if strings.TrimSpace(out) != "visible" {
 		t.Fatalf("user env not visible: %q", out)
+	}
+}
+
+func TestBuildEnvDropsDaemonSession(t *testing.T) {
+	base := []string{"KATA_TRANSCRIPT_AGENT=starter", "KATA_TRANSCRIPT_SESSION_ID=starter", "CLAUDE_CODE_SESSION_ID=starter", "CODEX_THREAD_ID=starter", "codex_session_id=starter", "PATH=example"}
+	env := buildEnv(base, []string{"CODEX_THREAD_ID=hook"}, db.Event{}, AliasSnapshot{}, false)
+	if got := strings.Join(env, "\n"); strings.Contains(got, "=starter") || !strings.Contains(got, "CODEX_THREAD_ID=hook") || !strings.Contains(got, "PATH=example") {
+		t.Fatalf("unexpected hook environment: %v", env)
 	}
 }

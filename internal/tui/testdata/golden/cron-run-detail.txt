@@ -1,5 +1,4 @@
- Project: example-project                                       kata カタ · dev
-kata カタ jobs [runs] workflows
+ kata カタ jobs [runs] workflows                 Project: example-project · dev
  runs / 01ARZ3NDEKTSV4RRFFQ69G5FAY
 
 ▶ Status:     succeeded
@@ -8,6 +7,8 @@ kata カタ jobs [runs] workflows
   Recorded:   2026-05-01T11:00:00Z
   Actor:      worker
   Executor:   executor-a
+
+  Usage
   Tokens:     30 input, 10 output
 
   Message
@@ -16,7 +17,6 @@ kata カタ jobs [runs] workflows
   Recorded with
   Job: Daily summary · current definition changed since this run
   Workflow: Summary flow
-
 
 
 

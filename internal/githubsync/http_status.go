@@ -59,12 +59,36 @@ func (s *httpFetcherBindingSession) ReadStatus(ctx context.Context, cfg Config, 
 	endpoint := repositoryEndpoint(s.binding) + "/issues/" + strconv.Itoa(number)
 	var wire statusIssue
 	if err := s.statusRequest(ctx, http.MethodGet, endpoint, nil, &wire, nil); err != nil {
-		return zero, err
+		return zero, statusReadError(fmt.Sprintf("the status of issue #%d", number), err)
 	}
 	if err := s.validateStatusIssue(wire, id, number); err != nil {
 		return zero, err
 	}
 	return statusObservation(wire.Issue), nil
+}
+
+func statusReadError(what string, err error) error {
+	if failure, ok := err.(*issuesync.StatusError); ok && issuesync.IsBlockedStatusWarning(failure) {
+		failure.Message = fmt.Sprintf("GitHub refused to read %s (HTTP %d).", what, failure.HTTPStatus)
+	}
+	return err
+}
+
+// statusWriteError says which pending change a refusal left undelivered.
+func statusWriteError(number int, desired, refused string, err error) error {
+	failure, ok := err.(*issuesync.StatusError)
+	if !ok || !issuesync.IsBlockedStatusWarning(failure) {
+		return err
+	}
+	action := "closed"
+	if desired == "open" {
+		action = "reopened"
+	}
+	failure.Message = fmt.Sprintf("GitHub issue #%d was not %s because GitHub refused %s (HTTP %d).", number, action, refused, failure.HTTPStatus)
+	if refused == "the change" && failure.HTTPStatus == http.StatusForbidden {
+		failure.Message += " Check that the token has Issues: write permission."
+	}
+	return err
 }
 
 func statusObservation(issue Issue) issuesync.StatusObservation {
@@ -85,7 +109,7 @@ func (s *httpFetcherBindingSession) verifyStatusRepository(ctx context.Context, 
 	}
 	var repo Repository
 	if err := s.statusRequest(ctx, http.MethodGet, repositoryEndpoint(s.binding), nil, &repo, nil); err != nil {
-		return err
+		return statusReadError("repository "+cfg.DisplayName(), err)
 	}
 	if repo.ID != cfg.RepoID || !strings.EqualFold(repo.FullName, cfg.DisplayName()) {
 		return fmt.Errorf("GitHub status repository identity changed")
@@ -94,7 +118,7 @@ func (s *httpFetcherBindingSession) verifyStatusRepository(ctx context.Context, 
 	return nil
 }
 
-func (s *httpFetcherBindingSession) validateStatusIssue(wire statusIssue, id int64, number int) error {
+func (s *httpFetcherBindingSession) validateStatusIdentity(wire statusIssue, id int64, number int) error {
 	if id <= 0 || number <= 0 || wire.ID != id || wire.Number != number || wire.PullRequest != nil {
 		return fmt.Errorf("GitHub status issue identity changed or is a pull request")
 	}
@@ -106,6 +130,13 @@ func (s *httpFetcherBindingSession) validateStatusIssue(wire statusIssue, id int
 	actual, err := url.Parse(wire.URL)
 	if err != nil || actual == nil || actual.User != nil || actual.RawQuery != "" || actual.Fragment != "" || !strings.EqualFold(actual.Scheme, expected.Scheme) || !strings.EqualFold(actual.Host, expected.Host) || !strings.EqualFold(actual.EscapedPath(), expected.EscapedPath()) {
 		return fmt.Errorf("GitHub status issue is outside the bound repository")
+	}
+	return nil
+}
+
+func (s *httpFetcherBindingSession) validateStatusIssue(wire statusIssue, id int64, number int) error {
+	if err := s.validateStatusIdentity(wire, id, number); err != nil {
+		return err
 	}
 	if wire.State != "open" && wire.State != "closed" || wire.UpdatedAt == nil || wire.UpdatedAt.IsZero() {
 		return fmt.Errorf("GitHub status observation has invalid state or version")
@@ -123,14 +154,17 @@ func (s *httpFetcherBindingSession) WriteStatus(ctx context.Context, cfg Config,
 	if err != nil {
 		return zero, err
 	}
+	if err := s.verifyStatusRepository(ctx, cfg); err != nil {
+		return zero, statusWriteError(number, desired, "to read repository "+cfg.DisplayName(), err)
+	}
 	observed, err := s.ReadStatus(ctx, cfg, externalID, number)
 	if err != nil || observed.Status == desired {
-		return observed, err
+		return observed, statusWriteError(number, desired, "to read its status", err)
 	}
 	var wire statusIssue
 	endpoint := repositoryEndpoint(s.binding) + "/issues/" + strconv.Itoa(number)
 	if err := s.statusRequest(ctx, http.MethodPatch, endpoint, map[string]string{"state": desired}, &wire, admission); err != nil {
-		return zero, err
+		return zero, statusWriteError(number, desired, "the change", err)
 	}
 	if wire.ID != id || wire.Number != number || wire.PullRequest != nil {
 		return zero, &issuesync.StatusError{Message: "GitHub status response has wrong object identity", Ambiguous: true}
@@ -143,7 +177,7 @@ func (s *httpFetcherBindingSession) WriteStatus(ctx context.Context, cfg Config,
 }
 
 // statusRequest bounds and sanitizes responses. Failed GETs retry in the next
-// status pass; PATCH failures must never enter the bulk fetcher's retry loop.
+// status pass; mutation failures must never enter the bulk fetcher's retry loop.
 func (s *httpFetcherBindingSession) statusRequest(ctx context.Context, method, endpoint string, body any, out any, admission func() error) error {
 	return s.statusRequestWithHeaders(ctx, method, endpoint, body, out, admission, nil)
 }
@@ -186,7 +220,10 @@ func (s *httpFetcherBindingSession) statusRequestURL(ctx context.Context, method
 	if err := attemptCtx.Err(); err != nil {
 		return err
 	}
-	if method == http.MethodPatch {
+	// GraphQL status reads travel as POST but never mutate the repository.
+	_, graphQLRead := body.(parentGraphQLRequest)
+	write := (method == http.MethodPatch || method == http.MethodPost) && !graphQLRead
+	if write {
 		if admission == nil {
 			return fmt.Errorf("GitHub status write requires delivery admission")
 		}
@@ -201,7 +238,7 @@ func (s *httpFetcherBindingSession) statusRequestURL(ctx context.Context, method
 	client.CheckRedirect = noFollowGitHubRedirects
 	resp, err := client.Do(req)
 	if err != nil {
-		return &issuesync.StatusError{Message: "GitHub status transport failed", Ambiguous: method == http.MethodPatch && sent()}
+		return &issuesync.StatusError{Message: "GitHub status transport failed", Ambiguous: write && sent()}
 	}
 	if headers != nil {
 		*headers = resp.Header.Clone()
@@ -210,7 +247,7 @@ func (s *httpFetcherBindingSession) statusRequestURL(ctx context.Context, method
 	_ = resp.Body.Close()
 	success := resp.StatusCode >= 200 && resp.StatusCode < 300
 	if readErr != nil || len(raw) > maxStatusResponseBytes || success && json.Unmarshal(raw, out) != nil {
-		return &issuesync.StatusError{Message: "invalid GitHub status response", HTTPStatus: resp.StatusCode, Ambiguous: method == http.MethodPatch}
+		return &issuesync.StatusError{Message: "invalid GitHub status response", HTTPStatus: resp.StatusCode, Ambiguous: write}
 	}
 	if success {
 		return nil
@@ -225,7 +262,7 @@ func (s *httpFetcherBindingSession) statusRequestURL(ctx context.Context, method
 	}
 	return &issuesync.StatusError{
 		Message: fmt.Sprintf("GitHub status HTTP %d", resp.StatusCode), HTTPStatus: resp.StatusCode,
-		Ambiguous:   method == http.MethodPatch && resp.StatusCode >= 500,
+		Ambiguous:   write && resp.StatusCode >= 500,
 		Blocked:     !retry && resp.StatusCode != 409,
 		RetryAfter:  wait,
 		RateLimited: resp.StatusCode == http.StatusForbidden && retry,

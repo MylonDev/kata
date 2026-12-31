@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"encoding/json/jsontext"
 	"encoding/json/v2"
+	"errors"
 	"fmt"
 	"io"
 	"iter"
@@ -12,12 +13,35 @@ import (
 	"strings"
 
 	"go.kenn.io/kata/internal/db"
+	"go.kenn.io/kata/internal/db/crondb"
+	"go.kenn.io/kata/internal/db/mcpevent"
+	"go.kenn.io/kata/internal/metadata"
 )
 
 // ExportOptions controls which rows are exported.
 type ExportOptions struct {
 	ProjectID      int64
 	IncludeDeleted bool
+	// AttachmentCount, when set, accumulates valid references on exported issues.
+	AttachmentCount *int
+}
+
+func (opts ExportOptions) countAttachments(raw jsontext.Value) {
+	if opts.AttachmentCount == nil || string(raw) == "{}" {
+		return
+	}
+	var values map[string]jsontext.Value
+	if json.Unmarshal(raw, &values) != nil {
+		return
+	}
+	for key, value := range values {
+		if !strings.HasPrefix(key, metadata.AttachmentPrefix) {
+			continue
+		}
+		if _, valid := metadata.Valid(value); valid {
+			*opts.AttachmentCount++
+		}
+	}
 }
 
 type exportQuerier interface {
@@ -140,7 +164,7 @@ func exportSnapshot(ctx context.Context, d exportQuerier, w io.Writer, opts Expo
 		if err := exportIssueClaims(ctx, d, enc, opts); err != nil {
 			return err
 		}
-		if err := exportPendingClaimRequests(ctx, d, enc, opts); err != nil {
+		if err := exportPendingClaimRequests(ctx, d, enc, opts, sourceSchemaVersion); err != nil {
 			return err
 		}
 	}
@@ -149,13 +173,13 @@ func exportSnapshot(ctx context.Context, d exportQuerier, w io.Writer, opts Expo
 		if opts.ProjectID > 0 {
 			f.ProjectID = &opts.ProjectID
 		}
-		if err := streamExport(enc, KindCronJob, db.ExportCronJobsSQL(ctx, d.QueryContext, f)); err != nil {
+		if err := streamExport(enc, KindCronJob, crondb.ExportCronJobsSQL(ctx, d.QueryContext, f)); err != nil {
 			return err
 		}
-		if err := streamExport(enc, KindCronWorkflow, db.ExportCronWorkflowsSQL(ctx, d.QueryContext, f)); err != nil {
+		if err := streamExport(enc, KindCronWorkflow, crondb.ExportCronWorkflowsSQL(ctx, d.QueryContext, f)); err != nil {
 			return err
 		}
-		if err := streamExport(enc, KindCronRun, db.ExportCronRunsSQL(ctx, d.QueryContext, f)); err != nil {
+		if err := streamExport(enc, KindCronRun, crondb.ExportCronRunsSQL(ctx, d.QueryContext, f)); err != nil {
 			return err
 		}
 	}
@@ -235,7 +259,7 @@ func exportSnapshot(ctx context.Context, d exportQuerier, w io.Writer, opts Expo
 	// Schema 50 introduced the table; earlier sources have nothing to export.
 	// Subscriptions travel only in full exports and cutover.
 	if sourceSchemaVersion >= 50 && opts.ProjectID == 0 {
-		return streamExport(enc, KindMCPEventSubscription, db.ExportMCPEventSubscriptionsSQL(ctx, d.QueryContext, db.ExportFilter{IncludeDeleted: opts.IncludeDeleted}))
+		return streamExport(enc, KindMCPEventSubscription, mcpevent.ExportMCPEventSubscriptionsSQL(ctx, d.QueryContext, db.ExportFilter{IncludeDeleted: opts.IncludeDeleted}))
 	}
 	return nil
 }
@@ -264,10 +288,16 @@ func exportMeta(ctx context.Context, d exportQuerier, enc *Encoder, opts ExportO
 		if err != nil {
 			return err
 		}
+		// Older schemas still need an existence check, even without UID-scoped metadata.
+		query := `SELECT '' FROM projects WHERE id=?`
 		if number >= 33 {
-			if err := d.QueryRowContext(ctx, `SELECT uid FROM projects WHERE id=?`, opts.ProjectID).Scan(&selectedProjectUID); err != nil {
-				return err
+			query = `SELECT uid FROM projects WHERE id=?`
+		}
+		if err := d.QueryRowContext(ctx, query, opts.ProjectID).Scan(&selectedProjectUID); err != nil {
+			if errors.Is(err, sql.ErrNoRows) {
+				return ErrExportProjectNotFound
 			}
+			return err
 		}
 	}
 	rows, err := d.QueryContext(ctx, `SELECT key, value FROM meta ORDER BY key ASC`)
@@ -280,7 +310,7 @@ func exportMeta(ctx context.Context, d exportQuerier, enc *Encoder, opts ExportO
 		if err := rows.Scan(&rec.Key, &rec.Value); err != nil {
 			return fmt.Errorf("scan meta: %w", err)
 		}
-		if opts.ProjectID != 0 && (db.IsFederationLocalMetaKey(rec.Key) || strings.HasPrefix(rec.Key, db.AttributionUIResetMetadataPrefix) || strings.HasPrefix(rec.Key, db.ProjectStreamResetMetadataPrefix) || strings.HasPrefix(rec.Key, db.RelayResetMetadataPrefix) || strings.HasPrefix(rec.Key, db.RelayResetSupersededMetadataPrefix) || strings.HasPrefix(rec.Key, db.PendingCreationMetadataPrefix)) {
+		if opts.ProjectID != 0 && (db.IsFederationLocalMetaKey(rec.Key) || strings.HasPrefix(rec.Key, db.AttributionUIResetMetadataPrefix) || strings.HasPrefix(rec.Key, db.ProjectStreamResetMetadataPrefix) || strings.HasPrefix(rec.Key, db.RelayResetMetadataPrefix) || strings.HasPrefix(rec.Key, db.RelayResetSupersededMetadataPrefix) || strings.HasPrefix(rec.Key, db.RelayResetBootstrapMetadataPrefix) || strings.HasPrefix(rec.Key, db.PendingCreationMetadataPrefix)) {
 			continue
 		}
 		if opts.ProjectID != 0 && rec.Key == "project_access_revision" {
@@ -292,7 +322,7 @@ func exportMeta(ctx context.Context, d exportQuerier, enc *Encoder, opts ExportO
 		}
 		// The Events scan position never travels: a restored database marks
 		// every active subscription dirty once instead.
-		if rec.Key == db.MetaKeyMCPEventsScanPosition || rec.Key == db.MetaKeyMCPEventsRematch {
+		if rec.Key == db.MetaKeyMCPEventsScanPosition || rec.Key == mcpevent.MetaKeyMCPEventsRematch {
 			continue
 		}
 		if opts.ProjectID != 0 && strings.HasPrefix(rec.Key, db.RootKeyTransitionMetadataPrefix) && (selectedProjectUID == "" || !strings.HasPrefix(rec.Key, db.RootKeyTransitionMetadataPrefix+selectedProjectUID+".")) {
@@ -863,6 +893,7 @@ func exportIssues(ctx context.Context, d exportQuerier, enc *Encoder, opts Expor
 			return rec, fmt.Errorf("issue %d metadata is invalid JSON", rec.ID)
 		}
 		rec.Metadata = jsontext.Value(metadata)
+		opts.countAttachments(rec.Metadata)
 		return rec, nil
 	})
 }
@@ -1179,6 +1210,11 @@ func exportImportMappings(ctx context.Context, d exportQuerier, enc *Encoder, op
 	if sourceSchemaVersion >= 30 {
 		statusColumns = "observed_status,CAST(observed_status_at AS TEXT),pending_event_uid,remote_locator"
 	}
+	if sourceSchemaVersion >= 66 {
+		statusColumns += ",source_snapshot"
+	} else {
+		statusColumns += ",NULL"
+	}
 
 	query := `SELECT id, source, external_id, object_type, project_id, issue_id, comment_id, link_id, label,
 	                 CAST(source_updated_at AS TEXT), CAST(imported_at AS TEXT), ` + statusColumns + `
@@ -1212,7 +1248,7 @@ func exportImportMappings(ctx context.Context, d exportQuerier, enc *Encoder, op
 		var rec db.ImportMappingExport
 		err := rows.Scan(&rec.ID, &rec.Source, &rec.ExternalID, &rec.ObjectType, &rec.ProjectID,
 			&rec.IssueID, &rec.CommentID, &rec.LinkID, &rec.Label, &rec.SourceUpdatedAt, &rec.ImportedAt,
-			&rec.ObservedStatus, &rec.ObservedStatusAt, &rec.PendingEventUID, &rec.RemoteLocator)
+			&rec.ObservedStatus, &rec.ObservedStatusAt, &rec.PendingEventUID, &rec.RemoteLocator, &rec.SourceSnapshot)
 		if err != nil {
 			return rec, err
 		}
@@ -1654,6 +1690,7 @@ func exportPendingClaimRequests(
 	d exportQuerier,
 	enc *Encoder,
 	opts ExportOptions,
+	sourceSchemaVersion int,
 ) error {
 	type record struct {
 		ID                int64   `json:"id"`
@@ -1672,6 +1709,11 @@ func exportPendingClaimRequests(
 		LastError         *string `json:"last_error,omitempty"`
 		RejectedAt        *string `json:"rejected_at,omitempty"`
 		ResolvedAt        *string `json:"resolved_at,omitempty"`
+		AcceptedUpstream  bool    `json:"accepted_upstream,omitempty"`
+	}
+	accepted := "0"
+	if sourceSchemaVersion >= 57 {
+		accepted = "pending_claim_requests.accepted_upstream"
 	}
 	query := `SELECT pending_claim_requests.id, pending_claim_requests.request_uid,
 	                 pending_claim_requests.project_id, pending_claim_requests.issue_id,
@@ -1683,7 +1725,7 @@ func exportPendingClaimRequests(
 	                 CAST(pending_claim_requests.last_attempt_at AS TEXT),
 	                 pending_claim_requests.last_error,
 	                 CAST(pending_claim_requests.rejected_at AS TEXT),
-	                 CAST(pending_claim_requests.resolved_at AS TEXT)
+	                 CAST(pending_claim_requests.resolved_at AS TEXT), ` + accepted + `
 	          FROM pending_claim_requests
 	          JOIN issues ON issues.id = pending_claim_requests.issue_id`
 	where, args := issueExportWhere("issues", opts)
@@ -1697,7 +1739,7 @@ func exportPendingClaimRequests(
 		err := rows.Scan(&rec.ID, &rec.RequestUID, &rec.ProjectID, &rec.IssueID,
 			&rec.IssueUID, &rec.Holder, &rec.HolderInstanceUID, &rec.ClientKind,
 			&rec.ClaimKind, &rec.TTLSeconds, &rec.Purpose, &rec.RequestedAt, &rec.LastAttemptAt, &rec.LastError,
-			&rec.RejectedAt, &rec.ResolvedAt)
+			&rec.RejectedAt, &rec.ResolvedAt, &rec.AcceptedUpstream)
 		return rec, err
 	})
 }

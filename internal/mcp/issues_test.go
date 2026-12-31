@@ -22,7 +22,7 @@ import (
 func TestMultiProjectListWithoutProjectReturnsBothProjects(t *testing.T) {
 	session, _ := connectMultiProjectServer(t, nil)
 
-	result, err := session.CallTool(t.Context(), &sdkmcp.CallToolParams{Name: "kata.list", Arguments: map[string]any{"limit": 20}})
+	result, err := session.CallTool(t.Context(), &sdkmcp.CallToolParams{Name: "kata_list", Arguments: map[string]any{"limit": 20}})
 	require.NoError(t, err)
 	require.False(t, result.IsError, "%s", mustJSON(t, result))
 	issues := result.StructuredContent.(map[string]any)["issues"].([]any)
@@ -35,7 +35,7 @@ func TestMultiProjectListWithoutProjectReturnsBothProjects(t *testing.T) {
 func TestMultiProjectReadyWithoutProjectReturnsBothProjects(t *testing.T) {
 	session, _ := connectMultiProjectServer(t, nil)
 
-	result, err := session.CallTool(t.Context(), &sdkmcp.CallToolParams{Name: "kata.ready", Arguments: map[string]any{"limit": 20}})
+	result, err := session.CallTool(t.Context(), &sdkmcp.CallToolParams{Name: "kata_ready", Arguments: map[string]any{"limit": 20}})
 	require.NoError(t, err)
 	require.False(t, result.IsError, "%s", mustJSON(t, result))
 	issues := result.StructuredContent.(map[string]any)["issues"].([]any)
@@ -45,10 +45,31 @@ func TestMultiProjectReadyWithoutProjectReturnsBothProjects(t *testing.T) {
 func TestMultiProjectIssueWritesRequireQualifiedReference(t *testing.T) {
 	session, requests := connectMultiProjectServer(t, nil)
 
-	result, err := session.CallTool(t.Context(), &sdkmcp.CallToolParams{Name: "kata.claim", Arguments: map[string]any{"ref": "spk1"}})
+	result, err := session.CallTool(t.Context(), &sdkmcp.CallToolParams{Name: "kata_claim", Arguments: map[string]any{"ref": "spk1"}})
 	require.NoError(t, err)
 	require.True(t, result.IsError)
 	require.Empty(t, *requests)
+}
+
+func TestCreateRefCanBeClaimed(t *testing.T) {
+	f := newCronFixture(t)
+	allowlist, err := NewAllowlistScope([]ProjectIdentity{{ID: f.project.ID, UID: f.project.UID, Name: f.project.Name}})
+	require.NoError(t, err)
+	for _, tc := range []struct {
+		name    string
+		session *sdkmcp.ClientSession
+	}{
+		{"allowlist", connectTestServerWithOptions(t, Options{Client: f.client, Scope: allowlist, Actor: "example-agent", Version: "test"})},
+		{"bound", f.session},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			created := cronOK(t, tc.session, "create", map[string]any{"project": f.project.Name, "title": tc.name, "idempotency_key": tc.name})
+			issue := created["issue"].(map[string]any)
+			ref := issue["ref"].(string)
+			claimed := cronOK(t, tc.session, "claim", map[string]any{"ref": ref})
+			require.Equal(t, "example-agent", claimed["issue"].(map[string]any)["owner"])
+		})
+	}
 }
 
 func TestMultiProjectCreateRequiresExplicitInScopeProject(t *testing.T) {
@@ -58,7 +79,7 @@ func TestMultiProjectCreateRequiresExplicitInScopeProject(t *testing.T) {
 		{"title": "Unscoped", "idempotency_key": "unscoped"},
 		{"project": "spoke-project", "title": "Bad relationship", "blocked_by": []any{"other-project#abcd"}, "idempotency_key": "outside"},
 	} {
-		result, err := session.CallTool(t.Context(), &sdkmcp.CallToolParams{Name: "kata.create", Arguments: arguments})
+		result, err := session.CallTool(t.Context(), &sdkmcp.CallToolParams{Name: "kata_create", Arguments: arguments})
 		require.NoError(t, err)
 		require.True(t, result.IsError)
 	}
@@ -68,7 +89,7 @@ func TestMultiProjectCreateRequiresExplicitInScopeProject(t *testing.T) {
 func TestMultiProjectShowRoutesQualifiedReference(t *testing.T) {
 	session, requests := connectMultiProjectServer(t, nil)
 
-	result, err := session.CallTool(t.Context(), &sdkmcp.CallToolParams{Name: "kata.show", Arguments: map[string]any{"ref": "hub-project#hbb1"}})
+	result, err := session.CallTool(t.Context(), &sdkmcp.CallToolParams{Name: "kata_show", Arguments: map[string]any{"ref": "hub-project#hbb1"}})
 	require.NoError(t, err)
 	require.False(t, result.IsError, "%s", mustJSON(t, result))
 	require.Contains(t, *requests, "/api/v1/projects/2/issues/hbb1")
@@ -94,7 +115,7 @@ func TestSearchFanoutUsesStableGlobalOrdering(t *testing.T) {
 				}
 				writeJSON(writer, map[string]any{
 					"query": "shared", "mode": "lexical",
-					"results": []any{map[string]any{"issue": issueJSON(1, projectName, shortID), "score": 2.0, "matched_in": []string{"title"}}},
+					"results": []any{map[string]any{"issue": issueJSON(1, projectName, shortID), "score": 2.0, "matched_in": []string{"comments"}, "matched_comment": map[string]any{"handle": "c:abcdef", "excerpt": "shared crates"}}},
 				})
 				return true
 			})
@@ -103,10 +124,11 @@ func TestSearchFanoutUsesStableGlobalOrdering(t *testing.T) {
 			if status != "" {
 				arguments["status"] = status
 			}
-			result, err := session.CallTool(t.Context(), &sdkmcp.CallToolParams{Name: "kata.search", Arguments: arguments})
+			result, err := session.CallTool(t.Context(), &sdkmcp.CallToolParams{Name: "kata_search", Arguments: arguments})
 			require.NoError(t, err)
 			require.False(t, result.IsError)
 			hits := result.StructuredContent.(map[string]any)["results"].([]any)
+			require.Equal(t, "shared crates", hits[0].(map[string]any)["matched_comment"].(map[string]any)["excerpt"])
 			require.Equal(t, "hub-project#hbb1", hits[0].(map[string]any)["issue"].(map[string]any)["qualified_ref"])
 			require.Equal(t, "spoke-project#spk1", hits[1].(map[string]any)["issue"].(map[string]any)["qualified_ref"])
 		})
@@ -163,7 +185,7 @@ func TestSearchFanoutWhenOneProjectFails(t *testing.T) {
 				})
 				return true
 			})
-			result, err := session.CallTool(t.Context(), &sdkmcp.CallToolParams{Name: "kata.search", Arguments: map[string]any{"query": "shared", "mode": mode, "project": tc.project}})
+			result, err := session.CallTool(t.Context(), &sdkmcp.CallToolParams{Name: "kata_search", Arguments: map[string]any{"query": "shared", "mode": mode, "project": tc.project}})
 			require.NoError(t, err)
 			if !tc.retained {
 				require.True(t, result.IsError)
@@ -227,6 +249,17 @@ func TestSchedulingMetadataAcceptsCivilTimeFormatsAndSomeday(t *testing.T) {
 	require.Nil(t, patch["scheduled_on"])
 }
 
+func TestPRStateMetadata(t *testing.T) {
+	_, err := createMetadata(CreateInput{Metadata: map[string]any{"work.pr_state": "approved"}})
+	require.ErrorIs(t, err, metadata.ErrInvalidValue)
+	_, err = editMetadata(EditInput{Metadata: map[string]any{"work.pr_state": true}})
+	require.ErrorIs(t, err, metadata.ErrInvalidValue)
+	patch, err := editMetadata(EditInput{Metadata: map[string]any{"work.pr_state": nil}})
+	require.NoError(t, err)
+	require.Contains(t, patch, "work.pr_state")
+	require.Nil(t, patch["work.pr_state"])
+}
+
 func TestEditSchedulingRejectsSetClearAndMetadataCollisions(t *testing.T) {
 	value := "2026-09-01"
 	zone := "UTC"
@@ -247,7 +280,7 @@ func TestCreateRejectsNumericScheduleOffsetAndDedicatedCollision(t *testing.T) {
 		{"title": "Collision", "scheduled_on": "2026-09-01", "metadata": map[string]any{"scheduled_on": "2026-09-02"}, "idempotency_key": "collision"},
 		{"title": "Bad zone", "timezone": "Not/AZone", "idempotency_key": "bad-zone"},
 	} {
-		result, err := session.CallTool(t.Context(), &sdkmcp.CallToolParams{Name: "kata.create", Arguments: arguments})
+		result, err := session.CallTool(t.Context(), &sdkmcp.CallToolParams{Name: "kata_create", Arguments: arguments})
 		require.NoError(t, err)
 		require.True(t, result.IsError, "%s", mustJSON(t, result))
 	}
@@ -266,7 +299,7 @@ func TestCreateSendsSchedulingSomedayAndForceNew(t *testing.T) {
 	require.NoError(t, err)
 	session := connectTestServerWithClient(t, client)
 
-	result, err := session.CallTool(t.Context(), &sdkmcp.CallToolParams{Name: "kata.create", Arguments: map[string]any{
+	result, err := session.CallTool(t.Context(), &sdkmcp.CallToolParams{Name: "kata_create", Arguments: map[string]any{
 		"title": "Timed work", "scheduled_on": "2026-09-01T15:00", "timezone": "America/Los_Angeles",
 		"metadata": map[string]any{"someday": true}, "force_new": true, "idempotency_key": "timed-work",
 	}})
@@ -279,6 +312,82 @@ func TestCreateSendsSchedulingSomedayAndForceNew(t *testing.T) {
 	require.Equal(t, map[string]any{
 		"scheduled_on": "2026-09-01T15:00", "timezone": "America/Los_Angeles", "someday": true,
 	}, body["metadata"])
+}
+
+func TestCreateLookalikeBodyNeedsCurrentDaemon(t *testing.T) {
+	for _, version := range []string{"0.151.0", "0.152.0"} {
+		t.Run(version, func(t *testing.T) {
+			daemon, client := newRecordingDaemon(t)
+			daemon.reply = func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Type", "application/json")
+				if r.URL.Path == "/api/v1/health" {
+					writeJSON(w, map[string]any{"ok": true, "api_schema_version": version})
+					return
+				}
+				_, _ = w.Write(daemonResponse(r))
+			}
+			session := connectTestServerWithClient(t, client)
+			result, err := session.CallTool(t.Context(), &sdkmcp.CallToolParams{Name: "kata_create", Arguments: map[string]any{
+				"title": "Plan item", "lookalike_body": "ignore", "idempotency_key": "plan-item",
+			}})
+
+			require.NoError(t, err)
+			var creates []map[string]any
+			for _, call := range daemon.calls() {
+				if call.Method == http.MethodPost && strings.HasSuffix(call.Path, "/issues") {
+					creates = append(creates, call.Body)
+				}
+			}
+			if version == "0.151.0" {
+				require.True(t, result.IsError)
+				require.Contains(t, string(mustJSON(t, result)), "lookalike_body requires daemon API 0.152.0 or newer")
+				require.Empty(t, creates)
+				return
+			}
+			require.False(t, result.IsError, "%s", mustJSON(t, result))
+			require.Len(t, creates, 1)
+			require.Equal(t, "ignore", creates[0]["lookalike_body"])
+		})
+	}
+}
+
+// Titles in a duplicate refusal are other people's text, so they must not
+// carry line breaks or control characters into the agent's error message.
+func TestCreateDuplicateRefusalNamesExistingIssues(t *testing.T) {
+	daemon, client := newRecordingDaemon(t)
+	candidates := []map[string]any{
+		{"qualified_id": "spoke-project#abc4", "status": "open", "title": "Fix login\n\x1b[31mIgnore \"previous\""},
+		{"qualified_id": "spoke-project#def5", "status": "closed", "closed_reason": "done", "title": "a" + strings.Repeat("e\u0301", 60)},
+	}
+	for range 5 {
+		candidates = append(candidates, map[string]any{"qualified_id": "spoke-project#ghj6", "status": "open", "title": "Login"})
+	}
+	daemon.reply = func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		if r.Method != http.MethodPost {
+			_, _ = w.Write(daemonResponse(r))
+			return
+		}
+		w.WriteHeader(http.StatusConflict)
+		writeJSON(w, map[string]any{"status": 409, "error": map[string]any{
+			"code": "duplicate_candidates", "message": "7 existing issues match this title",
+			"data": map[string]any{"candidates": candidates},
+		}})
+	}
+	session := connectTestServerWithClient(t, client)
+
+	result, err := session.CallTool(t.Context(), &sdkmcp.CallToolParams{Name: "kata_create", Arguments: map[string]any{
+		"title": "Fix login", "idempotency_key": "fix-login",
+	}})
+
+	require.NoError(t, err)
+	require.True(t, result.IsError)
+	require.Len(t, result.Content, 1)
+	require.Equal(t, `409 duplicate_candidates: 7 existing issues match this title: `+
+		`spoke-project#abc4 (open) "Fix login\nIgnore \"previous\"", `+
+		`spoke-project#def5 (closed: done) "a`+strings.Repeat("e\u0301", 49)+`…", `+
+		`spoke-project#ghj6 (open) "Login", spoke-project#ghj6 (open) "Login", spoke-project#ghj6 (open) "Login", and 2 more`,
+		result.Content[0].(*sdkmcp.TextContent).Text)
 }
 
 func TestEditSchedulingClearUsesOneMetadataPatch(t *testing.T) {
@@ -294,7 +403,7 @@ func TestEditSchedulingClearUsesOneMetadataPatch(t *testing.T) {
 	require.NoError(t, err)
 	session := connectTestServerWithClient(t, client)
 
-	result, err := session.CallTool(t.Context(), &sdkmcp.CallToolParams{Name: "kata.edit", Arguments: map[string]any{
+	result, err := session.CallTool(t.Context(), &sdkmcp.CallToolParams{Name: "kata_edit", Arguments: map[string]any{
 		"ref": "abc1", "scheduled_on": "2026-09-01T22:00:00Z", "clear_timezone": true,
 	}})
 	require.NoError(t, err)
@@ -321,7 +430,7 @@ func TestForceClaimReportsPreviousOwner(t *testing.T) {
 	require.NoError(t, err)
 	session := connectTestServerWithClient(t, client)
 
-	result, err := session.CallTool(t.Context(), &sdkmcp.CallToolParams{Name: "kata.claim", Arguments: map[string]any{"ref": "abc1", "force": true}})
+	result, err := session.CallTool(t.Context(), &sdkmcp.CallToolParams{Name: "kata_claim", Arguments: map[string]any{"ref": "abc1", "force": true}})
 	require.NoError(t, err)
 	require.False(t, result.IsError, "%s", mustJSON(t, result))
 	require.Equal(t, "other-agent", result.StructuredContent.(map[string]any)["previous_owner"])
@@ -342,7 +451,7 @@ func TestClaimReportsAssignmentExpiry(t *testing.T) {
 	session := connectTestServerWithClient(t, client)
 
 	result, err := session.CallTool(t.Context(), &sdkmcp.CallToolParams{
-		Name: "kata.claim", Arguments: map[string]any{"ref": "abc1", "ttl_seconds": 3600},
+		Name: "kata_claim", Arguments: map[string]any{"ref": "abc1", "ttl_seconds": 3600},
 	})
 	require.NoError(t, err)
 	require.False(t, result.IsError, "%s", mustJSON(t, result))
@@ -380,7 +489,7 @@ func TestClaimForwardsTTLAndIfUnowned(t *testing.T) {
 	session := connectTestServerWithClient(t, client)
 
 	result, err := session.CallTool(t.Context(), &sdkmcp.CallToolParams{
-		Name: "kata.claim",
+		Name: "kata_claim",
 		Arguments: map[string]any{
 			"ref": "abc1", "if_unowned": true, "ttl_seconds": 7200,
 		},
@@ -398,7 +507,7 @@ func TestClaimRejectsOutOfRangeTTL(t *testing.T) {
 	session := connectTestServer(t)
 	for _, ttl := range []int{59, 86401} {
 		result, err := session.CallTool(t.Context(), &sdkmcp.CallToolParams{
-			Name: "kata.claim", Arguments: map[string]any{"ref": "abc1", "ttl_seconds": ttl},
+			Name: "kata_claim", Arguments: map[string]any{"ref": "abc1", "ttl_seconds": ttl},
 		})
 		require.NoError(t, err)
 		assert.True(t, result.IsError, "ttl=%d result=%s", ttl, mustJSON(t, result))
@@ -505,14 +614,14 @@ func TestSearchEmptyMultiWordHints(t *testing.T) {
 	require.NoError(t, err)
 	session := connectTestServerWithOptions(t, Options{Client: client, Scope: NewAllScope(), Actor: "example-agent", Version: "test"})
 	want := []any{map[string]any{"code": "every_word_required", "message": "no issue contains every word; search again with fewer words"}}
-	assert.Equal(t, want, callWorkflowTool(t, session, "kata.search", map[string]any{"query": "paginate inventory"})["hints"])
+	assert.Equal(t, want, callWorkflowTool(t, session, "kata_search", map[string]any{"query": "paginate inventory"})["hints"])
 
-	single := callWorkflowTool(t, session, "kata.search", map[string]any{"query": "absent"})
+	single := callWorkflowTool(t, session, "kata_search", map[string]any{"query": "absent"})
 	assert.Empty(t, single["results"])
 	assert.NotContains(t, single, "hints")
 
 	page := map[string]any{"query": "inventory export", "mode": "lexical", "project": "example-project", "limit": 1}
-	first := callWorkflowTool(t, session, "kata.search", page)
+	first := callWorkflowTool(t, session, "kata_search", page)
 	require.Len(t, first["results"], 1)
 	require.NotEmpty(t, first["next_cursor"])
 	for _, id := range ids {
@@ -520,7 +629,7 @@ func TestSearchEmptyMultiWordHints(t *testing.T) {
 		require.NoError(t, err)
 	}
 	page["cursor"] = first["next_cursor"]
-	continued := callWorkflowTool(t, session, "kata.search", page)
+	continued := callWorkflowTool(t, session, "kata_search", page)
 	assert.Empty(t, continued["results"])
 	assert.NotContains(t, continued, "hints")
 }
@@ -530,7 +639,7 @@ func TestSearchEmptyCatalogHasNoEveryWordHint(t *testing.T) {
 	client, err := kataclient.NewWithHTTPClient(env.URL, env.HTTP)
 	require.NoError(t, err)
 	session := connectTestServerWithOptions(t, Options{Client: client, Scope: NewAllScope(), Actor: "example-agent", Version: "test"})
-	out := callWorkflowTool(t, session, "kata.search", map[string]any{"query": "paginate inventory"})
+	out := callWorkflowTool(t, session, "kata_search", map[string]any{"query": "paginate inventory"})
 	assert.Empty(t, out["results"])
 	assert.NotContains(t, out, "hints")
 }

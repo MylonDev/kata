@@ -38,20 +38,23 @@ describe('projectIssueDetail', () => {
   })
 
   it('projects attachment keys', () => {
+    const first = '01JB3Z6V2K8M4Q9T1X5W7Y0RNA'
+    const second = '01JB3Z6V2K8M4Q9T1X5W7Y0RNB'
+    const other = { ...attachment, name: 'diagram.png' }
     const detail = projectIssueDetail({
       issue: {
         uid: '01TASK',
         title: 'Files',
         status: 'open',
         metadata: {
-          'attachment.file': attachment,
+          [`attachment.${second}`]: other,
+          [`attachment.${first}`]: attachment,
           'work.branch': 'feature',
         },
       },
     })
-    expect(detail.issue.attachments).toEqual({
-      file: attachment,
-    })
+    expect(Object.keys(detail.issue.attachments ?? {})).toEqual([first, second])
+    expect(detail.issue.attachments).toEqual({ [first]: attachment, [second]: other })
   })
 
   it.each(['verified', 'pending', 'legacy'])(
@@ -122,6 +125,41 @@ describe('projectIssueDetail', () => {
 
   it('accepts the generated canonical issue-detail response type', () => {
     expect(acceptCanonicalWire).toBeTypeOf('function')
+  })
+
+  it('keeps display contribution separate from routing through projection', () => {
+    const model = projectIssueDetail({
+      issue: { uid: '01TASK', title: 'Review', status: 'open' },
+      comments: [
+        {
+          id: 1,
+          author: 'actor',
+          teammate: 'route',
+          attributed_teammate: 'writer',
+          body: 'Edited',
+          created_at: '2026-09-13T12:00:00Z',
+        },
+        {
+          id: 2,
+          author: 'actor',
+          teammate: 'route',
+          attributed_teammate: null,
+          body: 'Legacy projection',
+          created_at: '2026-09-13T12:00:00Z',
+        },
+        {
+          id: 3,
+          author: 'actor',
+          teammate: 'route',
+          attributed_teammate: '',
+          body: 'Suppressed contribution',
+          created_at: '2026-09-13T12:01:00Z',
+        },
+      ],
+    })
+    expect(model.comments[0]).toMatchObject({ teammate: 'route', attributedTeammate: 'writer' })
+    expect(model.comments[1]).not.toHaveProperty('attributedTeammate')
+    expect(model.comments[2]).toHaveProperty('attributedTeammate', '')
   })
 
   it('projects an optional teammate without inventing one for legacy comments', () => {

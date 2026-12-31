@@ -27,6 +27,15 @@ async function renderHistory(options: Parameters<typeof render<typeof IssueHisto
 afterEach(cleanup)
 
 describe('IssueHistory', () => {
+  it('prefixes retained contribution on the existing description line', async () => {
+    const { container } = await renderHistory({
+      props: {
+        events: [{ ...event('display', '2026-08-01T12:00:00Z'), attributed_teammate: 'writer' }],
+      },
+    })
+    expect(container.querySelector('.event-label')?.textContent).toContain('user-a / writer')
+  })
+
   it.each([
     ['pi', '00000000-0000-4000-8000-000000000001'],
     ['opencode', 'ses_0123456789AbCd'],
@@ -48,6 +57,36 @@ describe('IssueHistory', () => {
     })
     expect(link.getAttribute('href')).toBe(closed.payload.transcript.url)
     expect(link.getAttribute('rel')).toContain('noreferrer')
+  })
+
+  it('shows the session on an edit', async () => {
+    const edited = {
+      ...event('edit-a', '2026-08-01T12:00:00Z'),
+      type: 'issue.updated',
+      payload: { transcript: { agent: 'pi', session_id: 'session-1' } },
+    }
+    await renderHistory({ props: { events: [edited] } })
+    expect(screen.getByText('Session: pi session-1')).toBeTruthy()
+  })
+
+  it('uses the display link while retaining the recorded session locator', async () => {
+    const closed = {
+      ...event('close-display', '2026-08-01T12:00:00Z'),
+      type: 'issue.closed',
+      transcript_url: 'https://new.example/sessions/pi/session-1',
+      payload: {
+        transcript: {
+          agent: 'pi',
+          session_id: 'session-1',
+          url: 'https://old.example/sessions/pi/session-1',
+        },
+      },
+    }
+    await renderHistory({ props: { events: [closed] } })
+    expect(screen.getByRole('link', { name: 'Session: pi session-1' }).getAttribute('href')).toBe(
+      closed.transcript_url,
+    )
+    expect(closed.payload.transcript.url).toBe('https://old.example/sessions/pi/session-1')
   })
 
   it.each([

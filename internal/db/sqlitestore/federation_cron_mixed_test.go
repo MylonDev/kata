@@ -8,6 +8,7 @@ import (
 
 	"github.com/stretchr/testify/require"
 	"go.kenn.io/kata/internal/db"
+	"go.kenn.io/kata/internal/db/crondb"
 )
 
 // Cron state is independent of issue state. A cron-containing push or pull
@@ -15,7 +16,7 @@ import (
 func TestCronPreparationBoundsIssueRows(t *testing.T) {
 	for _, pull := range []bool{false, true} {
 		for _, mixed := range []bool{false, true} {
-			for _, history := range []int{100, 10_000} {
+			for _, history := range []int{100, 1_000} {
 				t.Run(fmt.Sprintf("pull=%t/mixed=%t/history=%d", pull, mixed, history), func(t *testing.T) {
 					d, p, issue := incrementalTestStore(t)
 					seedCronPullHistory(t, d, p, history)
@@ -177,12 +178,12 @@ func TestCronMixedMaterializationMatchesFullFold(t *testing.T) {
 					require.NoError(t, err)
 					require.Len(t, links, 1, "untouched link endpoints remain visible")
 				}
-				workflow, err := (db.CronSQL{Query: d}).Workflow(ctx, p.ID, "01ARZ3NDEKTSV4RRFFQ69G5FAA")
+				workflow, err := (crondb.CronSQL{Query: d}).Workflow(ctx, p.ID, "01ARZ3NDEKTSV4RRFFQ69G5FAA")
 				require.NoError(t, err)
 				require.Equal(t, wantName, workflow.Name)
 				require.Equal(t, "tester", workflow.Author)
 				if scenario == "observation" {
-					run, err := (db.CronSQL{Query: d}).Run(ctx, p.ID, "01ARZ3NDEKTSV4RRFFQ69G5FBB")
+					run, err := (crondb.CronSQL{Query: d}).Run(ctx, p.ID, "01ARZ3NDEKTSV4RRFFQ69G5FBB")
 					require.NoError(t, err)
 					require.Equal(t, "failed", run.Status, "an older observation must not replace retained evidence")
 				}

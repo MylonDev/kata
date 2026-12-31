@@ -7,15 +7,13 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
-	"regexp"
-	"slices"
 	"strings"
 	"unicode"
 
 	gitcmd "go.kenn.io/kit/git/cmd"
 	gitremote "go.kenn.io/kit/git/remote"
-	gitrepo "go.kenn.io/kit/git/repo"
 
+	"go.kenn.io/kata/internal/lazyre"
 	"go.kenn.io/kit/pathresolve"
 )
 
@@ -87,12 +85,40 @@ func DeriveProjectName(ctx context.Context, d DiscoveredPaths) (string, error) {
 			}
 			return lastSegment(id), nil
 		}
-		return filepath.Base(d.GitRoot), nil
+		return printablePathComponent(filepath.Base(d.GitRoot)), nil
 	}
 	if d.WorkspaceRoot != "" {
-		return filepath.Base(d.WorkspaceRoot), nil
+		return printablePathComponent(filepath.Base(d.WorkspaceRoot)), nil
 	}
 	return "", ErrNoNameSource
+}
+
+// LocalNameCandidates lists project names for a workspace without a remote,
+// shortest first: its folder, then its folder with each parent ("api",
+// "work-api", ...). It splits root with this machine's path rules.
+func LocalNameCandidates(root string) []string {
+	var parts, candidates []string
+	for dir := filepath.Clean(root); filepath.Dir(dir) != dir || len(candidates) == 0; dir = filepath.Dir(dir) {
+		parts = append([]string{printablePathComponent(filepath.Base(dir))}, parts...)
+		candidates = append(candidates, strings.Join(parts, "-"))
+	}
+	if volume := filepath.VolumeName(root); volume != "" && filepath.Dir(filepath.Clean(root)) != filepath.Clean(root) {
+		volume = strings.Trim(strings.NewReplacer(":", "-", `\`, "-", "/", "-").Replace(printablePathComponent(volume)), "-")
+		candidates = append(candidates, strings.Join(append([]string{volume}, parts...), "-"))
+	}
+	return candidates
+}
+
+func printablePathComponent(component string) string {
+	return strings.Map(func(r rune) rune {
+		if r == '#' {
+			return '_'
+		}
+		if !unicode.IsPrint(r) {
+			return '-'
+		}
+		return r
+	}, strings.TrimSpace(component))
 }
 
 // WriteDestination returns the directory where .kata.toml should be
@@ -135,17 +161,30 @@ type AliasInfo struct {
 // Errors from os.Stat that aren't "not exist" (permission denied, etc.) on
 // ancestor lookups also propagate.
 func DiscoverPaths(startPath string) (DiscoveredPaths, error) {
+	dir, gitRoot, err := discoveryRoot(startPath)
+	if err != nil {
+		return DiscoveredPaths{}, err
+	}
+	workspace, err := walkUp(dir, ProjectConfigFilename, false, gitRoot)
+	if err != nil {
+		return DiscoveredPaths{}, fmt.Errorf("discover %s: %w", ProjectConfigFilename, err)
+	}
+	return DiscoveredPaths{GitRoot: gitRoot, WorkspaceRoot: workspace}, nil
+}
+
+// Keep the caller's path unless a link leads into a different repository.
+func discoveryRoot(startPath string) (string, string, error) {
 	abs, err := filepath.Abs(startPath)
 	if err != nil {
-		return DiscoveredPaths{}, fmt.Errorf("abs %s: %w", startPath, err)
+		return "", "", fmt.Errorf("abs %s: %w", startPath, err)
 	}
 	info, err := os.Stat(abs)
 	if err != nil {
-		return DiscoveredPaths{}, fmt.Errorf("stat %s: %w", abs, err)
+		return "", "", fmt.Errorf("stat %s: %w", abs, err)
 	}
 	resolved, err := pathresolve.EvalSymlinks(abs)
 	if err != nil {
-		return DiscoveredPaths{}, fmt.Errorf("resolve symlinks %s: %w", abs, err)
+		return "", "", fmt.Errorf("resolve symlinks %s: %w", abs, err)
 	}
 	// If the start path is a file, walk from its parent directory so we don't
 	// stat <file>/.kata.toml (which fails with ENOTDIR rather than not-found).
@@ -155,35 +194,22 @@ func DiscoverPaths(startPath string) (DiscoveredPaths, error) {
 		lexicalWalkRoot = filepath.Dir(abs)
 		physicalWalkRoot = filepath.Dir(resolved)
 	}
-	d := DiscoveredPaths{}
 	lexicalGitRoot, err := walkUp(lexicalWalkRoot, ".git", true, "")
 	if err != nil {
-		return DiscoveredPaths{}, fmt.Errorf("discover .git: %w", err)
+		return "", "", fmt.Errorf("discover .git: %w", err)
 	}
 	physicalGitRoot, err := walkUp(physicalWalkRoot, ".git", true, "")
 	if err != nil {
-		return DiscoveredPaths{}, fmt.Errorf("discover .git: %w", err)
+		return "", "", fmt.Errorf("discover .git: %w", err)
 	}
 	if physicalGitRoot == "" {
-		d.GitRoot = lexicalGitRoot
-		if d.WorkspaceRoot, err = walkUp(lexicalWalkRoot, ProjectConfigFilename, false, d.GitRoot); err != nil {
-			return DiscoveredPaths{}, fmt.Errorf("discover %s: %w", ProjectConfigFilename, err)
-		}
-		return d, nil
+		return lexicalWalkRoot, lexicalGitRoot, nil
 	}
 	resolvedLexicalGitRoot, resolveErr := pathresolve.EvalSymlinks(lexicalGitRoot)
 	if resolveErr == nil && resolvedLexicalGitRoot == physicalGitRoot {
-		d.GitRoot = lexicalGitRoot
-		if d.WorkspaceRoot, err = walkUp(lexicalWalkRoot, ProjectConfigFilename, false, lexicalGitRoot); err != nil {
-			return DiscoveredPaths{}, fmt.Errorf("discover %s: %w", ProjectConfigFilename, err)
-		}
-		return d, nil
+		return lexicalWalkRoot, lexicalGitRoot, nil
 	}
-	d.GitRoot = physicalGitRoot
-	if d.WorkspaceRoot, err = walkUp(physicalWalkRoot, ProjectConfigFilename, false, physicalGitRoot); err != nil {
-		return DiscoveredPaths{}, fmt.Errorf("discover %s: %w", ProjectConfigFilename, err)
-	}
-	return d, nil
+	return physicalWalkRoot, physicalGitRoot, nil
 }
 
 // walkUp returns the first ancestor (inclusive) containing the named entry,
@@ -251,35 +277,14 @@ func ComputeAliasIdentity(ctx context.Context, d DiscoveredPaths) (AliasInfo, er
 	return AliasInfo{}, fmt.Errorf("no workspace or git root discovered")
 }
 
-// readGitRemote returns the URL of "origin" (or the first remote listed by
-// `git remote` when no origin exists). Returns ("", nil) if no remotes.
-func readGitRemote(ctx context.Context, gitRoot string) (string, error) {
-	remotes, err := gitrepo.ListRemotes(ctx, gitRoot)
-	if err != nil {
-		return "", fmt.Errorf("git remote: %w", err)
-	}
-	if len(remotes) == 0 {
-		return "", nil
-	}
-	target := "origin"
-	hasOrigin := slices.Contains(remotes, "origin")
-	if !hasOrigin {
-		target = remotes[0]
-	}
-	out, err := gitRunner.Output(ctx, gitRoot, "remote", "get-url", target)
-	if err != nil {
-		return "", fmt.Errorf("git remote get-url %s: %w", target, err)
-	}
-	return strings.TrimSpace(string(out)), nil
-}
-
 var gitRunner = gitcmd.New()
 
 // NormalizeRemoteURL strips credentials, normalizes SSH↔HTTPS, drops trailing
 // .git, and returns "host/path" form (e.g. "github.com/wesm/kata").
 // Percent-encoded characters are decoded and spaces replaced with hyphens so
 // the result satisfies the identity charset (Azure DevOps remotes commonly
-// contain %20 in org/project names).
+// contain %20 or accented letters in org/project names). Stored aliases hold
+// this exact output, so changing it detaches workspaces from their projects.
 func NormalizeRemoteURL(raw string) (string, error) {
 	raw = strings.TrimSpace(raw)
 	if raw == "" {
@@ -300,7 +305,7 @@ func NormalizeRemoteURL(raw string) (string, error) {
 	return result, nil
 }
 
-var identityCharsetRE = regexp.MustCompile(`^[A-Za-z0-9._:/\-]+$`)
+var identityCharsetRE = lazyre.New(`^[\p{L}\p{M}\p{Nd}._:/~&()\-]+$`)
 
 // ValidateIdentity enforces the spec §2.4 charset and forbids whitespace and
 // embedded URL credentials.

@@ -57,11 +57,63 @@ func TestManagedExternallyDoesNotAutostart(t *testing.T) {
 	}
 }
 
+func TestSupervisedProfileIdentityTimeoutPendingTick(t *testing.T) {
+	// select chooses randomly between the pending retry tick and context expiry.
+	for range 64 {
+		synctest.Test(t, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(t.Context(), 125*time.Millisecond)
+			defer cancel()
+			probe := &profileIdentityTimeout{profile: "work"}
+			_, err := waitForSupervisedDaemon(ctx, "/example/config.toml", "SQLite",
+				func(context.Context) bool { return false },
+				func(ctx context.Context) (ensureDiscovery, error) {
+					if ctx.Err() != nil {
+						return ensureDiscovery{}, &LocalDaemonUnreachableError{cause: ctx.Err()}
+					}
+					// The identity request outlasts the retry interval.
+					<-ctx.Done()
+					return ensureDiscovery{}, probe
+				})
+			require.ErrorIs(t, err, probe)
+			var advised interface{ RecoveryAdvice() string }
+			require.ErrorAs(t, err, &advised)
+			require.Contains(t, advised.RecoveryAdvice(), probe.RecoveryAdvice())
+		})
+	}
+}
+
+func TestSupervisedProfileIdentityTimeout(t *testing.T) {
+	for _, migrating := range []bool{false, true} {
+		t.Run(fmt.Sprintf("migrating=%t", migrating), func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				ctx, cancel := context.WithTimeout(t.Context(), 100*time.Millisecond)
+				defer cancel()
+				probe := &profileIdentityTimeout{profile: "work"}
+				_, err := waitForSupervisedDaemon(ctx, "/example/config.toml", "SQLite",
+					func(context.Context) bool { return migrating },
+					func(context.Context) (ensureDiscovery, error) { return ensureDiscovery{}, probe })
+				require.ErrorIs(t, err, ErrDaemonManagedExternally)
+				require.ErrorIs(t, err, context.DeadlineExceeded)
+				var advised interface{ RecoveryAdvice() string }
+				require.ErrorAs(t, err, &advised)
+				hint := advised.RecoveryAdvice()
+				if migrating {
+					require.ErrorContains(t, err, "do not interrupt the daemon")
+					require.NotContains(t, hint, "restart")
+				} else {
+					require.Contains(t, hint, "service manager")
+				}
+				require.Contains(t, hint, probe.RecoveryAdvice())
+			})
+		})
+	}
+}
+
 func TestManagedExternallyUnreachableDetail(t *testing.T) {
 	t.Run("wrapped deadline", func(t *testing.T) {
 		synctest.Test(t, func(t *testing.T) {
 			probe := &LocalDaemonUnreachableError{PID: 123, Address: "127.0.0.1:1234", DataDir: "/example/runtime", cause: fmt.Errorf("probe: %w", context.DeadlineExceeded)}
-			_, err := waitForSupervisedDaemon(t.Context(), "/example/config.toml", func(context.Context) bool { return false }, func(context.Context) (ensureDiscovery, error) {
+			_, err := waitForSupervisedDaemon(t.Context(), "/example/config.toml", "SQLite", func(context.Context) bool { return false }, func(context.Context) (ensureDiscovery, error) {
 				return ensureDiscovery{}, probe
 			})
 			require.ErrorIs(t, err, context.DeadlineExceeded)
@@ -72,7 +124,7 @@ func TestManagedExternallyUnreachableDetail(t *testing.T) {
 		setupKataEnv(t)
 		ctx, cancel := context.WithCancel(t.Context())
 		defer cancel()
-		_, err := waitForSupervisedDaemon(ctx, "/example/config.toml", func(context.Context) bool { return false }, func(ctx context.Context) (ensureDiscovery, error) {
+		_, err := waitForSupervisedDaemon(ctx, "/example/config.toml", "SQLite", func(context.Context) bool { return false }, func(ctx context.Context) (ensureDiscovery, error) {
 			cancel()
 			return ensureDiscovery{}, ctx.Err()
 		})
@@ -84,7 +136,7 @@ func TestManagedExternallyUnreachableDetail(t *testing.T) {
 	t.Run("last typed probe", func(t *testing.T) {
 		synctest.Test(t, func(t *testing.T) {
 			probe := &LocalDaemonUnreachableError{PID: 123, Address: "127.0.0.1:1234", DataDir: "/example/runtime", VerifiedProcess: true, WebOrigin: "http://127.0.0.1:1234", cause: errors.New("probe failed")}
-			_, err := waitForSupervisedDaemon(t.Context(), "/example/config.toml", func(context.Context) bool { return false }, func(context.Context) (ensureDiscovery, error) {
+			_, err := waitForSupervisedDaemon(t.Context(), "/example/config.toml", "SQLite", func(context.Context) bool { return false }, func(context.Context) (ensureDiscovery, error) {
 				return ensureDiscovery{}, probe
 			})
 			require.Equal(t, 1, strings.Count(err.Error(), "service manager"))
@@ -96,7 +148,7 @@ func TestManagedExternallyUnreachableDetail(t *testing.T) {
 	t.Run("migration retains profiling URL", func(t *testing.T) {
 		synctest.Test(t, func(t *testing.T) {
 			probe := &LocalDaemonUnreachableError{PID: 123, WebOrigin: "http://127.0.0.1:1234", VerifiedProcess: true, cause: errors.New("probe failed")}
-			_, err := waitForSupervisedDaemon(t.Context(), "/example/config.toml", func(context.Context) bool { return true }, func(context.Context) (ensureDiscovery, error) {
+			_, err := waitForSupervisedDaemon(t.Context(), "/example/config.toml", "SQLite", func(context.Context) bool { return true }, func(context.Context) (ensureDiscovery, error) {
 				return ensureDiscovery{}, probe
 			})
 			require.ErrorContains(t, err, "http://127.0.0.1:1234/debug/pprof/goroutine?debug=2")
@@ -118,7 +170,7 @@ func TestManagedExternallyUnreachableDetail(t *testing.T) {
 				}
 				ctx, cancel := context.WithTimeout(t.Context(), 100*time.Millisecond)
 				defer cancel()
-				_, err := waitForSupervisedDaemon(ctx, "/example/config.toml", func(context.Context) bool { return false }, scan)
+				_, err := waitForSupervisedDaemon(ctx, "/example/config.toml", "SQLite", func(context.Context) bool { return false }, scan)
 				require.ErrorIs(t, err, ErrDaemonManagedExternally)
 				if clear {
 					require.NotErrorIs(t, err, cause)
@@ -301,7 +353,7 @@ func TestSupervisedDaemonReportsStaleReason(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Setenv("KATA_SKIP_DAEMON_VERSION_CHECK", tc.skip)
 			ctx := context.WithValue(t.Context(), requireWebAssetsKey{}, true)
-			_, err := waitForSupervisedDaemon(ctx, "config.toml", func(context.Context) bool { return false }, func(context.Context) (ensureDiscovery, error) {
+			_, err := waitForSupervisedDaemon(ctx, "config.toml", "SQLite", func(context.Context) bool { return false }, func(context.Context) (ensureDiscovery, error) {
 				return ensureDiscovery{Outcome: daemonScanStale, Daemon: liveDaemon{Info: PingInfo{Service: daemonServiceName, Version: tc.version}, Record: kitdaemon.RuntimeRecord{Metadata: map[string]string{"web_capabilities": "loopback,sse,placeholder-assets"}}}}, nil
 			})
 			require.ErrorIs(t, err, ErrDaemonNotReplaceable)

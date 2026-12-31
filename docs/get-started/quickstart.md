@@ -1,5 +1,5 @@
 ---
-last_edited: 2026-11-23
+last_edited: 2026-12-23
 ---
 
 # Quickstart
@@ -29,7 +29,7 @@ powershell -ExecutionPolicy ByPass -c "irm https://katatracker.com/install.ps1 |
 ```
 
 See [Install](install.md) for package upgrades and alternative installation
-methods.
+methods, including PyPI.
 
 Next, move into a workspace, bind it to a kata project, and create your first
 issue:
@@ -42,9 +42,9 @@ kata list
 kata show abc4
 ```
 
-`kata create` prints the issue's short ID, which you use in later commands.
-In the examples on this page, replace `abc4` with the short ID that kata
-returned.
+`kata create` prints the issue's ref, such as `your-repo#abc4`. Use it, or just
+its short ID, in later commands. In the examples on this page, replace `abc4`
+with the ref or short ID of your issue.
 
 Close an issue only after the work is complete and verified:
 
@@ -134,12 +134,11 @@ kata's section and leaves the rest of each file untouched. Because the flag is
 off by default, a plain `kata init` writes only `.kata.toml`.
 
 If `AGENTS.md` or a real, non-symlinked `CLAUDE.md` still has a Beads
-integration block, which is common when migrating off Beads, kata refuses to
-edit it in place. Instead, it leaves the original untouched and writes a
-`<file>.kata-proposed` sidecar with the Beads block removed and kata's block
-added, then prints where the sidecar landed. Review the sidecar, and either
-move `<file>.kata-proposed` over the original to adopt it or delete it to keep
-the original. For safety, kata refuses a symlinked `AGENTS.md` before reading it. Replace it
+integration or Codex setup block, kata leaves the original untouched and writes
+a `<file>.kata-proposed` sidecar with the Beads blocks removed and kata's block
+added. If the sidecar still mentions `bd`, kata prints where. Review the sidecar,
+then either move it over the original to adopt it or delete it to keep the
+original. For safety, kata refuses a symlinked `AGENTS.md` before reading it. Replace it
 with a regular file before using `--with-agents`.
 
 ## Set up a hookless agent
@@ -148,7 +147,7 @@ Consumer Muse can use a standing instruction block, a skill, and a recurring
 poll specification. Preview the bundle before installing it:
 
 ```sh
-kata agent-hook instructions install muse --home /path/to/muse-home --actor example-agent --dry --json
+kata agent-hook instructions install muse --home /path/to/muse-home --actor example-agent --dry-run --json
 ```
 
 This setup relies on instruction-following and has no native attention hooks.
@@ -158,18 +157,18 @@ installation and both authentication options.
 
 ## Load the contract in every session
 
-In unreleased builds, you can load Kata's contract automatically in Claude Code
-and Codex sessions that start inside a kata workspace on this machine. Setup
-selects whichever tools are installed, and sessions in other directories stay
-silent:
+In Kata 0.24.0 and later, you can load Kata's contract automatically in Claude
+Code and Codex sessions that start inside a kata workspace on this machine. In
+releases after 0.28.0, setup also connects oh-my-pi and OpenCode. Setup selects
+whichever tools are installed, and sessions in other directories stay silent:
 
 ```sh
 kata agent setup
 ```
 
 The `agent-hook install` command and `--contract-only` require Kata 0.19.0 or
-later. For Codex, open Codex and run `/hooks` to trust the hooks. In unreleased
-builds, run `kata agent setup --check` to check readiness. See
+later. For Codex, open Codex and run `/hooks` to trust the hooks. Run
+`kata agent setup --check` to check readiness. See
 [Contract in every session](../workflows/agents.md#contract-in-every-session)
 for harness selection, Hermes's first-turn behavior, and additional Codex
 homes. Available attention hooks are included by default. You can run
@@ -411,8 +410,7 @@ Closing asserts completion. An open, unmerged PR is unfinished. If work is incom
 kata label add abc4 needs-review
 ```
 
-Record an open issue's PR with `kata meta set abc4 work.pr_url <url>`. When
-the work is done, pass the PR as evidence with `--pr <url>`.
+Record an open issue's PR with `kata meta set abc4 work.pr_url <url>`. When replacing the URL, clear `work.pr_state` first. Have the tool with forge access record the new state as `open`, including for drafts and queued PRs. When the work is done, pass the PR as evidence with `--pr <url>`.
 
 When work is done, close the issue with a reason, a substantive message, and
 evidence:

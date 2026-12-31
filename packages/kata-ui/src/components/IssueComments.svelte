@@ -8,7 +8,7 @@
   } from '@kenn-io/kit-ui/utils/time'
 
   import CreationAttribution from './CreationAttribution.svelte'
-  import { authorName } from '../authorName.js'
+  import { authorInitial, authorName } from '../authorName.js'
   import type {
     KataIssueDetailModel,
     KataIssueDetailProps,
@@ -60,7 +60,8 @@
   })
   const kinds: KataReplyKind[] = ['reply', 'confirm', 'refute', 'supersede']
   function linkLabel(link: KataCommentLink): string {
-    return `${({ reply: 'Replies to', confirm: 'Confirms', refute: 'Refutes', supersede: 'Supersedes' } as Record<string, string>)[link.kind] ?? link.kind} ${link.handle ?? `(${link.status ?? 'unresolved'})`}${link.author ? ` (${authorName(link.author)}${link.teammate ? ` / ${link.teammate}` : ''})` : ''}${link.status && link.handle ? ` (${link.status})` : ''}`
+    const contribution = link.attributed_teammate ?? link.teammate
+    return `${({ reply: 'Replies to', confirm: 'Confirms', refute: 'Refutes', supersede: 'Supersedes' } as Record<string, string>)[link.kind] ?? link.kind} ${link.handle ?? `(${link.status ?? 'unresolved'})`}${link.author ? ` (${authorName(link.author)}${contribution ? ` / ${contribution}` : ''})` : ''}${link.status && link.handle ? ` (${link.status})` : ''}`
   }
   function open(link: KataCommentLink, sourceUID?: string): void {
     if (link.issue_uid && link.uid)
@@ -83,6 +84,7 @@
   {:else}
     <ol bind:this={listElement}>
       {#each comments as comment (comment.id)}
+        {@const contribution = comment.attributedTeammate ?? comment.teammate}
         {@const author = authorName(comment.author)}
         <li
           id={comment.uid ? `comment-${comment.uid}` : undefined}
@@ -93,12 +95,8 @@
             {#if comment.handle}<span class="handle">{comment.handle}</span>{/if}
             {#if comment.editedAt}<span title={localDateTimeLabel(comment.editedAt)}>(edited)</span
               >{/if}
-            <Avatar name={author} initials={author.slice(0, 1).toUpperCase()} tone="neutral" decorative size={20} />
-            <strong
-              >{comment.teammate
-                ? `${author} / ${comment.teammate}`
-                : author}</strong
-            >
+            <Avatar name={author} initials={authorInitial(author)} tone="neutral" decorative size={20} />
+            <strong>{contribution ? `${author} / ${contribution}` : author}</strong>
             <time datetime={comment.createdAt} title={localDateTimeLabel(comment.createdAt)}
               >{timeAgo(comment.createdAt)}</time
             >
@@ -119,11 +117,11 @@
           <CommentRelations
             links={comment.backlinks ?? []}
             partial={comment.backlinksPartial ?? false}
-            onOpen={onOpenComment ? (link) => open(link, comment.uid) : undefined}
+            onOpen={onOpenComment ? (link: KataCommentLink) => open(link, comment.uid) : undefined}
           />
           {#if onReplyComment && comment.uid && comment.handle}
             <div class="reply-actions">
-              {#each kinds as kind}<Button
+              {#each kinds as kind (kind)}<Button
                   size="sm"
                   label={kind[0]!.toUpperCase() + kind.slice(1)}
                   disabled={actionsDisabled}

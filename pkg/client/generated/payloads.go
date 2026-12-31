@@ -10,6 +10,8 @@ type ReconcileExternalRootByKeyBody = ReconcileExternalRootByKeyRequestBody
 
 type MapConnectorFieldBody = MapConnectorFieldRequestBody
 
+type SaveDaemonSettingsBody = DaemonSettingsInput
+
 type ConnectFederationBridgeBody = ConnectFederationBridgeRequestBody
 
 type DisconnectFederationBridgeBody = DisconnectFederationBridgeRequestBody
@@ -46,15 +48,33 @@ type PurgeProjectBody = ProjectPurgeRequestBody
 
 type RewriteAuthorIdentityBody = RewriteAuthorIdentityRequestBody
 
+type SetCronAccessBody = SetCronAccessRequestBody
+
 type CreateCronJobBody = PutCronJobBody
+
+type ValidateCronJobBody = CronValidationBody
 
 type ArchiveCronJobBody = CronDefinitionActionBody
 
 type ReplaceCronJobBody = PutCronJobBody
 
+type PauseCronJobBody = CronJobEnabledActionBody
+
+type RequestCronJobRunBody = CronRequestBody
+
 type RestoreCronJobBody = CronDefinitionActionBody
 
+type ResumeCronJobBody = CronJobResumeBody
+
+type ResumeCronProjectBody = CronProjectPauseBody
+
+type PauseCronProjectBody = CronProjectPauseBody
+
+type RequestCronRunCancelBody = CronRequestBody
+
 type CreateCronWorkflowBody = PutCronWorkflowBody
+
+type ValidateCronWorkflowBody = CronValidationBody
 
 type ArchiveCronWorkflowBody = CronDefinitionActionBody
 
@@ -76,6 +96,8 @@ type RetryFederationQuarantineBody = RetryFederationQuarantineRequestBody
 
 type SkipFederationQuarantineBody = SkipFederationQuarantineRequestBody
 
+type RelayRootKeyTransitionsBody = RelayRootKeyTransitionsRequestBody
+
 type AcceptRelayDeliveriesBody = RelayBatch
 
 type AckRelayDeliveriesBody = RelayAckRequestBody
@@ -89,6 +111,8 @@ type DisableIssueSyncBody = DisableIssueSyncRequestBody
 type EnableIssueSyncBody = EnableIssueSyncRequestBody
 
 type RunIssueSyncOnceBody = RunIssueSyncOnceRequestBody
+
+type PublishIssueBody = PublishIssueRequestBody
 
 type CreateIssueBody = CreateIssueRequestBody
 
@@ -156,6 +180,8 @@ type MergeProjectBody = MergeProjectRequestBody
 
 type PatchProjectMetadataBody = PatchProjectMetadataRequestBody
 
+type ClaimNextReadyIssueBody = ClaimNextReadyIssueRequestBody
+
 type CreateRecurrenceBody = CreateRecurrenceRequestBody
 
 type PatchRecurrenceBody = PatchRecurrenceRequestBody
@@ -163,5 +189,7 @@ type PatchRecurrenceBody = PatchRecurrenceRequestBody
 type CreateTeamBody = CreateTeamRequestBody
 
 type CreateTokenBody = CreateTokenRequestBody
+
+type ImportGitHubProjectBody = ImportGitHubProjectRequestBody
 
 type CaptureTelemetryEventBody = CaptureTelemetryEventRequestBody

@@ -1,7 +1,7 @@
 ---
 title: MCP Events webhook delivery
 description: Run daemon-owned inbox subscriptions that survive restarts, and receive signed webhooks safely.
-last_edited: 2026-11-20
+last_edited: 2026-12-07
 ---
 
 # MCP Events webhook delivery
@@ -160,7 +160,7 @@ has no visible project left, the subscription ends with `scope_removed` and send
 a `terminated` notice. A dynamic selection stays active even while its visible
 catalog is empty, and ends only when the principal itself loses authority.
 
-`kata.event_subscriptions` shows only the subscriptions that lie inside a
+`kata_event_subscriptions` shows only the subscriptions that lie inside a
 narrowed forwarder's projects and hides dynamic selections from a narrowed
 forwarder. This filter affects the display only.
 
@@ -189,6 +189,9 @@ Set `for` to one exact recipient, including its teammate suffix. You can
 optionally set `issue_uid` to narrow the subscription to one issue. The daemon
 rejects unknown arguments before sending any request to the callback URL.
 
+To stop delivery immediately, call `events/unsubscribe` with the same `name`
+and `arguments`, and a `delivery` object containing the callback `url`.
+
 The callback URL must use HTTPS, and by default every resolved address must be
 publicly routable. For a private-network receiver, operators can configure an
 [exact origin with static private pins](../reference/configuration.md#trusted-private-callbacks).
@@ -197,10 +200,11 @@ the original callback hostname. Loopback, link-local, reserved, and untrusted
 mixed-address destinations stay forbidden, and the daemon never follows
 redirects.
 
-A policy refusal reports `destination_not_allowed`, including in delivery's
-`lastError`. A syntactically valid private callback without a grant returns
-`CallbackEndpointError` (`-32027`) with `destination_not_allowed`. Policy
-refusals do not spend the failed-challenge budget, and a delivery refusal clears
+A policy refusal reports `destination_not_allowed` in REST and operator delivery
+status. Native MCP returns `Forbidden` (`-32024`) with that reason for a
+syntactically valid private callback without a grant, and omits `lastError`
+from native delivery status when the last failure was a local policy refusal.
+Policy refusals do not spend the failed-challenge budget, and a delivery refusal clears
 the prior receiver-failure run, so the next receiver failure starts a new run.
 Outbound requests carry no daemon bearer, browser credentials, or environment
 proxy. They use TLS 1.2 or newer and time out after 10 seconds.
@@ -272,8 +276,8 @@ concurrent challenges for one principal and URL are coalesced.
 
 Events deliveries follow the Standard Webhooks signature scheme:
 
-- `webhook-id`: identifies the message. It equals `eventId` for a ping and
-  `msg_terminated_…` for a terminated notice.
+- `webhook-id`: identifies the message independently of `eventId`. A terminated
+  notice uses `msg_terminated_…`.
 - `webhook-timestamp`: holds a fresh Unix-seconds signing time.
 - `webhook-signature`: holds one or more `v1,<base64-signature>` values, each
   computed as HMAC-SHA256 over `webhook-id + "." + webhook-timestamp + "." + body`
@@ -352,8 +356,8 @@ lifecycle changes on issues without the recipient's request, comments, and
 activity in projects the owner cannot see send nothing.
 
 A ping carries no identifiers, titles, bodies, comments, or credentials. To read
-the inbox, load `kata.load_coordination`, follow `kata.inbox.next_cursor` until
-it is absent, deduplicate requests by project and issue UID, and use `kata.show`
+the inbox, load `kata_load_coordination`, follow `kata_inbox.next_cursor` until
+it is absent, deduplicate requests by project and issue UID, and use `kata_show`
 for details. See the [native cron MCP example](../reference/cron.md) for
 recurring inbox delivery.
 
@@ -388,14 +392,15 @@ and retry rules as a ping, and is abandoned after its attempts run out:
 }
 ```
 
-The `code` is `-32024` and the `message` is `Forbidden`, or `-32023` and
-`NotFound` when the event type was removed. The daemon sends a terminated notice
-in these cases:
+The daemon sends a terminated notice in these cases. Only `Forbidden` means the
+owner lost access:
 
-- The principal was revoked or expired (`principal_revoked`).
-- The selection has no visible project left (`scope_removed`).
-- The endpoint is dead (`endpoint_dead`).
-- The event type was removed (`event_removed`).
+| Reason | Cause | Code |
+|---|---|---|
+| `principal_revoked` | The principal was revoked or expired. | `-32024` `Forbidden` |
+| `scope_removed` | The selection has no visible project left. | `-32024` `Forbidden` |
+| `endpoint_dead` | The endpoint is dead. | `-32027` `CallbackEndpointError` |
+| `event_removed` | The event type was removed. | `-32023` `NotFound` |
 
 Because the body carries no archive data, the daemon sends it even after the
 owner loses authority. Unsubscribing and expiry send no notice.
@@ -408,7 +413,7 @@ corruption, a secret it cannot decrypt, or unreadable arguments.
 
 ## Check delivery health
 
-Call `kata.event_subscriptions`, loaded through coordination, to list the
+Call `kata_event_subscriptions`, loaded through coordination, to list the
 caller's subscriptions. It reports whether Events is enabled, the reason when it
 is not, and each subscription's ID, state, end reason, failure counts, and
 categorized last error. It never returns callback URLs, signing keys, or
@@ -421,7 +426,12 @@ You can read the same data from `GET /api/v1/mcp-events/subscriptions`.
 
 Events runs on the MCP 2026-07-28 HTTP path and on stdio. On a legacy-session
 HTTP connection, the server neither advertises nor serves Events, and `events/*`
-gets the SDK's plain HTTP 400 "not handled" answer.
+gets the SDK's plain HTTP 400 "not handled" answer. On stdio, `server/discover`
+advertises Events, and an `initialize` handshake advertises it only when it
+negotiates 2026-07-28 or later.
+
+`events/list` returns every event in one page. It accepts an optional string
+`cursor`, ignores it, and returns no `nextCursor`.
 
 On the supported HTTP path, `events/subscribe` and `events/unsubscribe` require
 an `Mcp-Name` header matching `params.name`. A missing or mismatched header
@@ -430,7 +440,8 @@ above that limit, and fails closed on malformed bodies.
 
 Servers advertise `capabilities.extensions["io.modelcontextprotocol/events"]`,
 along with the top-level `capabilities.events` alias for compatibility with the
-ChatGPT profile. Results carry `resultType: "complete"`.
+ChatGPT profile. Results carry `resultType: "complete"`. The wire contract
+follows the merged [SEP-3415](https://github.com/modelcontextprotocol/modelcontextprotocol/blob/main/seps/3415-events-extension.md).
 
 Wire errors:
 
@@ -444,8 +455,8 @@ Wire errors:
 | CallbackEndpointError | `-32027` |
 | HeaderMismatch | `-32020` |
 
-Codes `-32023` through `-32027` are provisional upstream. Conditions specific to
-Kata, such as a disabled Events service, use `-32010` and a `reason`.
+Conditions specific to Kata, such as a disabled Events service, use `-32010`
+and a `reason`.
 
 ## Client behavior
 
@@ -456,7 +467,7 @@ documents from what has been observed.
 |---|---|---|
 | ChatGPT | Refreshes before `refreshBefore`, reuses its identity and last cursor, which Kata ignores. Its example omits `ttlMs`. | A subscribe and a verification challenge appear in a field report. Actual `ttlMs` traffic and failure recovery have not been observed. |
 | Mastra (PR) | Refreshes at the lesser of 60 seconds and 20 percent of the grant. May send `ttlMs: null`. | Not observed. |
-| Vercel AI SDK example | `ttlMs` of 1 hour. | Not observed. |
+| Vercel AI SDK | The example uses a `ttlMs` of 1 hour. Published `@ai-sdk/mcp` 2.0.105 adds the final capability, `Mcp-Name`, and independent `webhook-id` support ([PR 25451](https://github.com/vercel/ai/pull/25451)). | Not observed. |
 | Claude Code community channel | Refreshes at 80 percent of the lifetime. | A failed refresh is logged and not retried. |
 
 Because some clients do not recover from a failed refresh, a long grant or

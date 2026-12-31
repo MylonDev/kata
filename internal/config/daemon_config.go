@@ -3,10 +3,12 @@ package config
 import (
 	"errors"
 	"fmt"
+	"math"
 	"net"
 	"net/url"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -15,6 +17,8 @@ import (
 
 	"github.com/BurntSushi/toml"
 	"go.kenn.io/kit/embedconfig"
+	"go.kenn.io/kit/embedlocal"
+	"go.kenn.io/kit/embedlocal/embedassets"
 )
 
 // DaemonConfig is the parsed contents of <KATA_HOME>/config.toml. The
@@ -25,6 +29,7 @@ import (
 // TUI preferences and the named daemon catalog. Workspace-local remote
 // overrides (KATA_SERVER, .kata.local.toml) live in their own resolution path.
 type DaemonConfig struct {
+	FileEvidence FileEvidenceConfig `toml:"file_evidence"`
 	// Sources contains safe provenance labels, never secret contents.
 	Sources map[string]string `toml:"-"`
 	// Timezone is the IANA timezone used for civil issue schedules that do not
@@ -35,6 +40,9 @@ type DaemonConfig struct {
 	// An empty value (or a missing file) means the platform default:
 	// Unix socket on Unix platforms, loopback TCP on Windows.
 	Listen string `toml:"listen"`
+	// SocketActivation delegates the API listener and process lifecycle to
+	// systemd ("systemd"). Empty means the daemon binds its own listener.
+	SocketActivation string `toml:"socket_activation"`
 	// AutostartIdleTimeout stops implicitly auto-started local daemons after
 	// foreground inactivity. Empty or zero disables idle shutdown.
 	AutostartIdleTimeout string `toml:"autostart_idle_timeout"`
@@ -49,6 +57,8 @@ type DaemonConfig struct {
 	Daemons []CatalogDaemonConfig `toml:"daemon"`
 	// Federation declares project mappings managed by daemon startup.
 	Federation FederationConfig `toml:"federation"`
+	// Cron controls local adapter execution on replicated projects.
+	Cron CronConfig `toml:"cron"`
 	// TUI carries client-side interactive UI defaults. Unlike remote
 	// daemon overrides, these are user preferences and belong in
 	// <KATA_HOME>/config.toml.
@@ -57,6 +67,8 @@ type DaemonConfig struct {
 	Close CloseConfig `toml:"close"`
 	// Auth carries the daemon's bearer-auth token, if any.
 	Auth AuthConfig `toml:"auth"`
+	// AgentsView configures the optional daemon-owned usage source.
+	AgentsView AgentsViewConfig `toml:"agentsview"`
 	// MCP configures the optional daemon-mounted MCP listener.
 	MCP MCPConfig `toml:"mcp"`
 	// Web carries browser-listener and externally published origin settings.
@@ -80,6 +92,8 @@ type DaemonConfig struct {
 	TwentySync   TwentySyncConfig   `toml:"twenty_sync"`
 	TodoistSync  TodoistSyncConfig  `toml:"todoist_sync"`
 	TickTickSync TickTickSyncConfig `toml:"ticktick_sync"`
+	// GitLabSync names the daemon-owned GitLab token variable and its host.
+	GitLabSync GitLabSyncConfig `toml:"gitlab_sync"`
 	// Connectors declares operator-controlled external root connector processes.
 	Connectors []ConnectorConfig `toml:"connector"`
 }
@@ -103,12 +117,28 @@ func (c DaemonConfig) AutostartEnabled() bool {
 // ReadAutostartEnabled reads only the home startup policy, without resolving
 // daemon credentials or applying the caller's deployment environment.
 func ReadAutostartEnabled() (bool, string, error) {
+	path, err := DaemonConfigPath()
+	if err != nil {
+		return false, "", err
+	}
+	data, err := os.ReadFile(path) // #nosec G304 -- path is derived from KATA_HOME, not user input
+	if errors.Is(err, os.ErrNotExist) {
+		return true, path, nil
+	}
+	if err != nil {
+		return false, path, fmt.Errorf("read %s: %w", path, err)
+	}
+	if parsed := parseDaemonConfigCached(data); parsed.err == nil {
+		if err := checkUndecodedSection(parsed.undecoded, "autostart"); err != nil {
+			return false, path, fmt.Errorf("parse %s: %w", path, err)
+		}
+		return (DaemonConfig{Autostart: parsed.cfg.Autostart}).AutostartEnabled(), path, nil
+	}
 	var file struct {
 		Autostart *bool `toml:"autostart"`
 	}
-	path, err := decodeConfigSection("autostart", &file)
-	if err != nil {
-		return false, path, err
+	if err := decodeSectionData(data, "autostart", &file); err != nil {
+		return false, path, fmt.Errorf("parse %s: %w", path, err)
 	}
 	return (DaemonConfig{Autostart: file.Autostart}).AutostartEnabled(), path, nil
 }
@@ -141,8 +171,9 @@ func (c DaemonConfig) AutostartIdleTimeoutDuration() (time.Duration, error) {
 	return duration, nil
 }
 
-// SearchConfig is the [search] block of <KATA_HOME>/config.toml. Today it only
-// nests [search.embeddings]; lexical FTS needs no configuration.
+// SearchConfig is the [search.embeddings] block of <KATA_HOME>/config.toml;
+// lexical FTS needs no configuration. [search].default_status is a client-only
+// key read by ReadSearchDefaultStatus and skipped by daemon decoding.
 type SearchConfig struct {
 	Embeddings EmbeddingsConfig `toml:"embeddings"`
 }
@@ -150,10 +181,13 @@ type SearchConfig struct {
 // EmbeddingsConfig opts into semantic search with Local or a BaseURL and Model.
 // Credentials use inline > file > environment precedence.
 type EmbeddingsConfig struct {
+	// Off keeps search by meaning off even when a provider is configured or shared.
+	Off bool `toml:"off"`
 	// API selects the embedding protocol. Empty selects OpenAI-compatible.
 	API embedconfig.API `toml:"api"`
-	// Local uses the shared built-in Nomic embeddings server.
-	Local bool `toml:"local"`
+	// Local uses the shared built-in embeddings server.
+	Local          bool `toml:"local"`
+	BuiltInDefault bool `toml:"-"`
 	// BaseURL is the OpenAI-compatible endpoint base, e.g.
 	// "http://localhost:11434/v1". The client appends "/embeddings".
 	BaseURL string `toml:"base_url"`
@@ -174,6 +208,8 @@ type EmbeddingsConfig struct {
 	DocumentSuffix string `toml:"document_suffix"`
 	QueryPrefix    string `toml:"query_prefix"`
 	QuerySuffix    string `toml:"query_suffix"`
+	// Comments permits sending live comment bodies to the embedding provider.
+	Comments bool `toml:"comments"`
 	// RequestDimensions sends dims to a provider supporting explicit widths.
 	RequestDimensions bool `toml:"request_dimensions"`
 	// Dims is the expected vector dimensionality. 0 means use the client
@@ -197,18 +233,52 @@ type EmbeddingsConfig struct {
 
 // Enabled reports whether semantic search uses a local or configured server.
 func (e EmbeddingsConfig) Enabled() bool {
+	return !e.Off && e.HasProvider()
+}
+
+// HasProvider reports whether a provider is configured, even while switched off.
+func (e EmbeddingsConfig) HasProvider() bool {
 	return e.Local || strings.TrimSpace(e.BaseURL) != "" && strings.TrimSpace(e.Model) != ""
 }
 
 // UsesLocal reports whether the built-in server is selected without a configured endpoint.
 func (e EmbeddingsConfig) UsesLocal() bool {
-	return e.Local && strings.TrimSpace(e.BaseURL) == ""
+	return !e.Off && e.Local && strings.TrimSpace(e.BaseURL) == ""
 }
 
 // LocalRecipeCompatible reports whether the built-in server supports this model and width.
 func (e EmbeddingsConfig) LocalRecipeCompatible() bool {
-	return (e.Model == "nomic-embed-text" || e.Model == "nomic-embed-text:latest" || e.Model == "nomic-embed-text:v1.5") &&
-		(e.Dims == 0 || e.Dims == 768 || e.Dims > 0 && e.Dims < 768 && e.RequestDimensions)
+	info, ok := embedlocal.TextInfoFor(e.Model)
+	return ok && (e.Dims == 0 || e.Dims == info.Dimensions || info.Name == embedlocal.TextModel && e.Dims > 0 && e.Dims < info.Dimensions && e.RequestDimensions)
+}
+
+// BuiltInAvailable reports whether this platform has a built-in search server.
+var BuiltInAvailable = func() bool {
+	_, err := embedassets.CurrentBundle()
+	return err == nil
+}
+
+func stockOllama(e EmbeddingsConfig) bool {
+	if (e.API != "" && e.API != embedconfig.APIOpenAI) || e.APIKey != "" || e.APIKeyFile != "" || e.APIKeyEnv != "" {
+		return false
+	}
+	endpoint, err := embedconfig.CanonicalEndpoint(e.BaseURL, false)
+	return err == nil && (endpoint == "http://127.0.0.1:11434/v1" || endpoint == "http://localhost:11434/v1") && BuiltInAvailable()
+}
+
+func resolveBuiltInDefault(cfg *DaemonConfig) {
+	e := &cfg.Search.Embeddings
+	selectedLocal := e.Local && strings.TrimSpace(e.BaseURL) == ""
+	info, known := embedlocal.TextInfoFor(e.Model)
+	ollama := strings.TrimSpace(e.Model) != "" && cfg.Sources["search_embeddings_base_url"] != "KATA_SEARCH_EMBEDDINGS_BASE_URL" && stockOllama(*e)
+	stock := (selectedLocal || ollama) && known && info.Name == embedlocal.TextModel && (e.Dims == 0 || e.Dims == 768) && !e.RequestDimensions && e.DocumentPrefix == "" && e.DocumentSuffix == "" && e.QueryPrefix == "" && e.QuerySuffix == "" && e.FingerprintSalt == "" && e.ModelContextTokens == 0 && e.MaxBatchTokens == 0 && e.BatchSize == 0 && e.TimeoutSeconds == 0
+	if stock && cfg.Sources["search_embeddings_model"] != "KATA_SEARCH_EMBEDDINGS_MODEL" && cfg.Sources["search_embeddings_dims"] != "KATA_SEARCH_EMBEDDINGS_DIMS" {
+		e.Local, e.BaseURL = true, ""
+		granite, _ := embedlocal.TextInfoFor(embedlocal.Granite30MModel)
+		e.Model, e.Dims, e.BuiltInDefault = embedlocal.Granite30MModel, granite.Dimensions, true
+	} else if e.Model == "" && (selectedLocal || e.Local && cfg.Sources["search_embeddings_base_url"] == "KATA_SEARCH_EMBEDDINGS_BASE_URL") {
+		e.Model = embedlocal.TextModel
+	}
 }
 
 // StorageConfig is the [storage] block of <KATA_HOME>/config.toml. An empty
@@ -228,6 +298,12 @@ type PostgresStorageConfig struct {
 	Mode          string `toml:"mode"`
 	SchemaOwner   string `toml:"schema_owner"`
 	AllowInsecure bool   `toml:"allow_insecure"`
+}
+
+// IsValidateMode reports whether the configured PostgreSQL schema mode is
+// validate, which performs no DDL or startup migrations.
+func (c PostgresStorageConfig) IsValidateMode() bool {
+	return strings.TrimSpace(c.Mode) == "validate"
 }
 
 // DefaultGitHubSyncTokenEnv is the environment variable name used for
@@ -314,11 +390,21 @@ type AuthConfig struct {
 // the default ephemeral loopback browser address; port zero asks the OS to
 // assign an available port. PublicOrigin declares the exact browser authority
 // when Kata is served through an HTTPS terminator or development proxy; it is
-// never inferred from request headers.
+// never inferred from request headers. LocalHostnames declares that the public
+// origin's hostname reaches this daemon only from this computer.
 type WebConfig struct {
-	Listen       string   `toml:"listen"`
-	PublicOrigin string   `toml:"public_origin"`
-	AllowedHosts []string `toml:"allowed_hosts"`
+	Listen         string   `toml:"listen"`
+	PublicOrigin   string   `toml:"public_origin"`
+	AllowedHosts   []string `toml:"allowed_hosts"`
+	LocalHostnames []string `toml:"local_hostnames"`
+}
+
+// HasLocalPublicOrigin reports whether the operator declared the public
+// origin's hostname local to this computer. It says nothing about the listener
+// or the peer, which callers must still check.
+func (c WebConfig) HasLocalPublicOrigin() bool {
+	origin, err := url.Parse(c.PublicOrigin)
+	return err == nil && origin.Hostname() != "" && slices.Contains(c.LocalHostnames, origin.Hostname())
 }
 
 // ProxyConfig is the [auth.proxy] sub-table. Both keys empty/absent means
@@ -334,6 +420,28 @@ type TUIConfig struct {
 	// click/wheel navigation. Default false preserves native selection.
 	Mouse       bool  `toml:"mouse"`
 	ConfirmQuit *bool `toml:"confirm_quit"`
+	// Limit caps the issues loaded into the TUI queue working set.
+	// Nil uses the default (2000); 0 disables the limit.
+	Limit *int `toml:"limit"`
+}
+
+// ValidateTUILimit checks that limit is non-negative and leaves room for the
+// TUI and daemon one-row truncation probes.
+func ValidateTUILimit(limit int) error {
+	if limit < 0 {
+		return errors.New("must be non-negative")
+	}
+	if limit > math.MaxInt-2 {
+		return errors.New("must allow truncation probing")
+	}
+	return nil
+}
+
+// AgentOutputConfig holds client-only --agent output settings from the
+// [agent_output] section of <KATA_HOME>/config.toml. A nil field is unset.
+type AgentOutputConfig struct {
+	LineWidth      *int `toml:"line_width"`
+	IndexThreshold *int `toml:"index_threshold"`
 }
 
 // DisplayConfig holds client-only display preferences from <KATA_HOME>/config.toml.
@@ -357,8 +465,11 @@ type CatalogDaemonConfig struct {
 	// TokenEnv names an environment variable holding the bearer token, so
 	// the secret stays out of the config file. Resolved by clients only when
 	// they select this daemon target.
-	TokenEnv      string `toml:"token_env"`
-	AllowInsecure bool   `toml:"allow_insecure"`
+	TokenEnv           string           `toml:"token_env"`
+	Certificate        *string          `toml:"certificate"`
+	CredentialProvider []string         `toml:"credential_provider"`
+	Transport          CatalogTransport `toml:"-"`
+	AllowInsecure      bool             `toml:"allow_insecure"`
 }
 
 // CloseConfig is the [close] block of <KATA_HOME>/config.toml.
@@ -451,17 +562,68 @@ func ReadDaemonCatalogAndAuthPolicy() (*DaemonConfig, error) {
 	if err != nil {
 		return nil, fmt.Errorf("read %s: %w", path, err)
 	}
-	var file struct {
-		ActiveDaemon string                `toml:"active_daemon"`
-		Auth         AuthConfig            `toml:"auth"`
-		Daemons      []CatalogDaemonConfig `toml:"daemon"`
-	}
-	meta, err := toml.Decode(string(data), &file)
+	return ParseDaemonCatalog(path, data)
+}
+
+// ParseDaemonCatalogEdit checks a proposed catalog against dependent project
+// mappings. Ordinary catalog reads must still work to repair a broken mapping.
+func ParseDaemonCatalogEdit(path string, data []byte) (*DaemonConfig, error) {
+	cfg, err := ParseDaemonCatalog(path, data)
 	if err != nil {
+		return nil, err
+	}
+	var file struct {
+		Federation FederationConfig `toml:"federation"`
+	}
+	if _, err := toml.Decode(string(data), &file); err != nil {
 		return nil, fmt.Errorf("parse %s: %w", path, err)
 	}
+	cfg.Federation = file.Federation
+	trimFederationConfig(cfg)
+	if err := validateFederationConfig(cfg); err != nil {
+		return nil, fmt.Errorf("%w. Update the project mapping before changing its hub", err)
+	}
+	return cfg, nil
+}
+
+// ParseDaemonCatalog validates a config snapshot without reading any credentials.
+// Callers editing the catalog can check the proposed file before replacing it.
+func ParseDaemonCatalog(path string, data []byte) (*DaemonConfig, error) {
+	var (
+		activeDaemon        string
+		trustPrivateNetwork bool
+		daemons             []CatalogDaemonConfig
+		undecoded           []toml.Key
+	)
+	if parsed := parseDaemonConfigCached(data); parsed.err == nil {
+		activeDaemon = parsed.cfg.ActiveDaemon
+		trustPrivateNetwork = parsed.cfg.Auth.TrustPrivateNetwork
+		daemons = slices.Clone(parsed.cfg.Daemons)
+		for i := range daemons {
+			d := &daemons[i]
+			d.CredentialProvider = slices.Clone(d.CredentialProvider)
+			if d.Certificate != nil {
+				d.Certificate = new(*d.Certificate)
+			}
+		}
+		undecoded = parsed.undecoded
+	} else {
+		var file struct {
+			ActiveDaemon string                `toml:"active_daemon"`
+			Auth         AuthConfig            `toml:"auth"`
+			Daemons      []CatalogDaemonConfig `toml:"daemon"`
+		}
+		meta, err := toml.Decode(string(data), &file)
+		if err != nil {
+			return nil, fmt.Errorf("parse %s: %w", path, err)
+		}
+		activeDaemon = file.ActiveDaemon
+		trustPrivateNetwork = file.Auth.TrustPrivateNetwork
+		daemons = file.Daemons
+		undecoded = meta.Undecoded()
+	}
 	var unknown []string
-	for _, key := range meta.Undecoded() {
+	for _, key := range undecoded {
 		name := key.String()
 		if strings.HasPrefix(name, "auth.") || strings.HasPrefix(name, "daemon.") {
 			unknown = append(unknown, name)
@@ -471,9 +633,9 @@ func ReadDaemonCatalogAndAuthPolicy() (*DaemonConfig, error) {
 		return nil, fmt.Errorf("parse %s: unknown key(s): %s", path, strings.Join(unknown, ", "))
 	}
 	cfg := &DaemonConfig{
-		ActiveDaemon: file.ActiveDaemon,
-		Auth:         AuthConfig{TrustPrivateNetwork: file.Auth.TrustPrivateNetwork || EnvTruthy("KATA_TRUST_PRIVATE_NETWORK")},
-		Daemons:      file.Daemons,
+		ActiveDaemon: activeDaemon,
+		Auth:         AuthConfig{TrustPrivateNetwork: trustPrivateNetwork || EnvTruthy("KATA_TRUST_PRIVATE_NETWORK")},
+		Daemons:      daemons,
 	}
 	trimDaemonCatalog(cfg)
 	if err := normalizeDaemonCatalog(cfg); err != nil {
@@ -516,6 +678,7 @@ func readDaemonConfig(path string, mergeEnv, skipSupervisedAuth bool) (*DaemonCo
 		trimSearchEmbeddings(&cfg)
 		trimDaemonCatalog(&cfg)
 		trimFederationConfig(&cfg)
+		trimCronConfig(&cfg.Cron)
 		trimGitHubSync(&cfg)
 	case errors.Is(err, os.ErrNotExist):
 		// Absent file: fall through with zero-value cfg. Env merge and
@@ -523,6 +686,9 @@ func readDaemonConfig(path string, mergeEnv, skipSupervisedAuth bool) (*DaemonCo
 		// caught the same way a TOML-only one is.
 	default:
 		return nil, fmt.Errorf("read %s: %w", path, err)
+	}
+	if err := ValidateSocketActivation(cfg.SocketActivation); err != nil {
+		return nil, err
 	}
 	initializeDeploymentSources(&cfg)
 	if mergeEnv {
@@ -546,7 +712,7 @@ func readDaemonConfig(path string, mergeEnv, skipSupervisedAuth bool) (*DaemonCo
 		return nil, err
 	}
 	cfg.Backup.Dir = strings.TrimSpace(cfg.Backup.Dir)
-	if _, _, err := cfg.Backup.Durations(); err != nil {
+	if _, _, _, err := cfg.Backup.Durations(); err != nil {
 		return nil, err
 	}
 	if _, err := cfg.MCPEvents.MaxTTLDuration(); err != nil {
@@ -557,10 +723,13 @@ func readDaemonConfig(path string, mergeEnv, skipSupervisedAuth bool) (*DaemonCo
 			return nil, fmt.Errorf("timezone %q is not a valid IANA timezone: %w", cfg.Timezone, err)
 		}
 	}
-	if err := normalizeWebConfig(&cfg.Web, cfg.Auth.TrustPrivateNetwork); err != nil {
+	if err := normalizeWebConfig(&cfg.Web, cfg.Auth); err != nil {
 		return nil, err
 	}
 	if err := validateAuthProxy(cfg.Auth.Proxy); err != nil {
+		return nil, err
+	}
+	if err := cfg.FileEvidence.Validate(); err != nil {
 		return nil, err
 	}
 	if _, err := cfg.Close.Throttle.ThrottleWindow(); err != nil {
@@ -569,6 +738,7 @@ func readDaemonConfig(path string, mergeEnv, skipSupervisedAuth bool) (*DaemonCo
 	if err := normalizeDocbank(&cfg.Docbank); err != nil {
 		return nil, err
 	}
+	resolveBuiltInDefault(&cfg)
 	if err := ValidateEmbeddings(cfg.Search.Embeddings); err != nil {
 		return nil, err
 	}
@@ -605,6 +775,11 @@ func readDaemonConfig(path string, mergeEnv, skipSupervisedAuth bool) (*DaemonCo
 		return nil, err
 	}
 	cfg.TickTickSync = tickTickSync
+	gitLabSync, err := NormalizeGitLabSyncConfig(cfg.GitLabSync)
+	if err != nil {
+		return nil, err
+	}
+	cfg.GitLabSync = gitLabSync
 	connectors, err := NormalizeConnectorConfigs(cfg.Connectors)
 	if err != nil {
 		return nil, err
@@ -618,10 +793,26 @@ func readDaemonConfig(path string, mergeEnv, skipSupervisedAuth bool) (*DaemonCo
 	if err := normalizeFederationSigning(&cfg, filepath.Dir(path)); err != nil {
 		return nil, &SafeDiagnosticError{err: err}
 	}
+	if err := cfg.Cron.Validate(); err != nil {
+		return nil, err
+	}
 	if err := validateFederationConfig(&cfg); err != nil {
 		return nil, err
 	}
 	return &cfg, nil
+}
+
+// ReadAgentOutputConfig parses the [agent_output] section of
+// <KATA_HOME>/config.toml. Range checks belong to the caller, which falls back
+// to its defaults instead of failing a read.
+func ReadAgentOutputConfig() (AgentOutputConfig, error) {
+	var file struct {
+		AgentOutput AgentOutputConfig `toml:"agent_output"`
+	}
+	if _, err := decodeConfigSection("agent_output", &file); err != nil {
+		return AgentOutputConfig{}, err
+	}
+	return file.AgentOutput, nil
 }
 
 // ReadDisplayConfig parses client-only display preferences from
@@ -647,6 +838,11 @@ func ReadTUIConfig() (TUIConfig, error) {
 	}
 	if _, err := decodeConfigSection("tui", &file); err != nil {
 		return TUIConfig{}, err
+	}
+	if file.TUI.Limit != nil {
+		if err := ValidateTUILimit(*file.TUI.Limit); err != nil {
+			return TUIConfig{}, fmt.Errorf("tui.limit %w", err)
+		}
 	}
 	return file.TUI, nil
 }
@@ -693,6 +889,7 @@ func resolveSearchConfig(search SearchConfig) (SearchConfig, error) {
 	if err := applyDeploymentEnv(&cfg); err != nil {
 		return SearchConfig{}, err
 	}
+	resolveBuiltInDefault(&cfg)
 	if err := ValidateEmbeddings(cfg.Search.Embeddings); err != nil {
 		return SearchConfig{}, err
 	}
@@ -722,9 +919,13 @@ func decodeSectionData(data []byte, name string, dst any) error {
 	if err != nil {
 		return err
 	}
+	return checkUndecodedSection(meta.Undecoded(), name)
+}
+
+func checkUndecodedSection(undecoded []toml.Key, name string) error {
 	var unknown []string
-	for _, key := range meta.Undecoded() {
-		if len(key) > 0 && key[0] == name {
+	for _, key := range undecoded {
+		if len(key) > 0 && key[0] == name && !isSearchClientKey(key) {
 			unknown = append(unknown, key.String())
 		}
 	}
@@ -734,17 +935,27 @@ func decodeSectionData(data []byte, name string, dst any) error {
 	return nil
 }
 
-func isClientConfigKey(key toml.Key) bool {
-	return len(key) > 0 && (key[0] == "display" || key[0] == "create")
+func isSearchClientKey(key toml.Key) bool {
+	return len(key) >= 2 && key[0] == "search" && key[1] == "default_status"
 }
 
-func normalizeWebConfig(cfg *WebConfig, trustPrivateNetwork bool) error {
+func isClientConfigKey(key toml.Key) bool {
+	if isSearchClientKey(key) {
+		return true
+	}
+	return len(key) > 0 && (key[0] == "display" || key[0] == "create" || key[0] == "agent_hooks" || key[0] == "agent_output")
+}
+
+func normalizeWebConfig(cfg *WebConfig, auth AuthConfig) error {
 	for i, raw := range cfg.AllowedHosts {
 		authority, err := NormalizeWebHostAuthority(raw)
 		if err != nil {
 			return fmt.Errorf("web.allowed_hosts: invalid authority %q", raw)
 		}
 		cfg.AllowedHosts[i] = authority
+	}
+	if err := normalizeLocalHostnames(cfg, auth); err != nil {
+		return err
 	}
 	if cfg.PublicOrigin == "" {
 		return nil
@@ -762,7 +973,14 @@ func normalizeWebConfig(cfg *WebConfig, trustPrivateNetwork bool) error {
 		return errors.New("web.public_origin must be an HTTP or HTTPS origin without credentials, path, query, or fragment")
 	}
 	u.Path = ""
-	if u.Scheme == "http" && !isLoopbackWebOrigin(u) && !trustPrivateNetwork {
+	localHostname := slices.Contains(cfg.LocalHostnames, u.Hostname())
+	if len(cfg.LocalHostnames) != 0 && !localHostname {
+		return errors.New("web.local_hostnames must include the hostname in web.public_origin")
+	}
+	// Token identity has no local sign-in, so its login token still needs a
+	// protected connection.
+	plaintextAllowed := isLoopbackWebOrigin(u) || (localHostname && !auth.RequireTokenIdentity)
+	if u.Scheme == "http" && !plaintextAllowed && !auth.TrustPrivateNetwork {
 		return errors.New("web.public_origin: non-loopback HTTP requires auth.trust_private_network = true")
 	}
 	canonical, err := httpurl.CanonicalHTTPOrigin(u.String())
@@ -770,6 +988,32 @@ func normalizeWebConfig(cfg *WebConfig, trustPrivateNetwork bool) error {
 		return fmt.Errorf("web.public_origin: %w", err)
 	}
 	cfg.PublicOrigin = canonical
+	return nil
+}
+
+// normalizeLocalHostnames canonicalizes web.local_hostnames and refuses settings
+// that serve the browser to other computers or name another trust boundary.
+func normalizeLocalHostnames(cfg *WebConfig, auth AuthConfig) error {
+	if len(cfg.LocalHostnames) == 0 {
+		return nil
+	}
+	for i, raw := range cfg.LocalHostnames {
+		host, err := NormalizeWebHostAuthority(raw)
+		if err != nil || strings.ContainsAny(host, "*:") || strings.HasPrefix(host, ".") || net.ParseIP(host) != nil {
+			return fmt.Errorf("web.local_hostnames: %q must be one exact hostname without a scheme, port, or wildcard", raw)
+		}
+		cfg.LocalHostnames[i] = host
+	}
+	switch {
+	case cfg.PublicOrigin == "":
+		return errors.New("web.local_hostnames requires web.public_origin")
+	case len(cfg.AllowedHosts) != 0:
+		return errors.New("web.local_hostnames cannot be combined with web.allowed_hosts")
+	case strings.TrimSpace(auth.Proxy.TrustedActorHeader) != "" || len(auth.Proxy.TrustedProxyListeners) != 0:
+		return errors.New("web.local_hostnames cannot be combined with auth.proxy")
+	case auth.AllowUnauthenticatedPrivateNetworkWrites:
+		return errors.New("web.local_hostnames cannot be combined with auth.allow_unauthenticated_private_network_writes")
+	}
 	return nil
 }
 
@@ -824,13 +1068,13 @@ func readAuthConfig(resolveCredential bool) (AuthConfig, error) {
 	data, err := os.ReadFile(path) // #nosec G304 -- path is derived from KATA_HOME, not user input
 	switch {
 	case err == nil:
-		meta, err := toml.Decode(string(data), &cfg)
-		if err != nil {
-			return AuthConfig{}, fmt.Errorf("parse %s: %w", path, err)
+		parsed := parseDaemonConfigCached(data)
+		if parsed.err != nil {
+			return AuthConfig{}, fmt.Errorf("parse %s: %w", path, parsed.err)
 		}
-		if u := meta.Undecoded(); len(u) > 0 {
-			keys := make([]string, 0, len(u))
-			for _, k := range u {
+		if len(parsed.undecoded) > 0 {
+			keys := make([]string, 0, len(parsed.undecoded))
+			for _, k := range parsed.undecoded {
 				if !isClientConfigKey(k) {
 					keys = append(keys, k.String())
 				}
@@ -839,6 +1083,7 @@ func readAuthConfig(resolveCredential bool) (AuthConfig, error) {
 				return AuthConfig{}, fmt.Errorf("parse %s: unknown key(s): %s", path, strings.Join(keys, ", "))
 			}
 		}
+		cfg.Auth = cloneAuthConfig(parsed.cfg.Auth)
 		cfg.Auth.Token = strings.TrimSpace(cfg.Auth.Token)
 		cfg.Auth.Proxy.TrustedActorHeader = strings.TrimSpace(cfg.Auth.Proxy.TrustedActorHeader)
 	case errors.Is(err, os.ErrNotExist):
@@ -873,9 +1118,6 @@ func trimSearchEmbeddings(cfg *DaemonConfig) {
 	e.API = embedconfig.API(strings.TrimSpace(string(e.API)))
 	e.BaseURL = strings.TrimSpace(e.BaseURL)
 	e.Model = strings.TrimSpace(e.Model)
-	if e.UsesLocal() && e.Model == "" {
-		e.Model = "nomic-embed-text"
-	}
 	e.APIKey = strings.TrimSpace(e.APIKey)
 	e.APIKeyEnv = strings.TrimSpace(e.APIKeyEnv)
 	e.APIKeyFile = strings.TrimSpace(e.APIKeyFile)
@@ -946,6 +1188,9 @@ func normalizeDaemonCatalog(cfg *DaemonConfig) error {
 		if d.Local == (d.URL != "") {
 			return fmt.Errorf("daemon %q: exactly one of local or url is required", d.Name)
 		}
+		if err := d.prepareTransport(); err != nil {
+			return fmt.Errorf("daemon %q: %w", d.Name, err)
+		}
 		if err := normalizeLocalProfileEntry(d); err != nil {
 			return err
 		}
@@ -994,10 +1239,10 @@ func ValidateEmbeddings(e EmbeddingsConfig) error {
 	if e.API == embedconfig.APIVertex && (!hasBase || !hasModel) {
 		return errors.New("search.embeddings: vertex requires base_url and model")
 	}
-	if e.UsesLocal() {
-		// Kit embedserver/handler.go defines the built-in model aliases and widths.
+	if e.Local && !hasBase {
+		// Kit provides the built-in model aliases and widths.
 		if !e.LocalRecipeCompatible() {
-			return errors.New("search.embeddings: local requires a nomic-embed-text model and dims 768, or request_dimensions for a smaller width")
+			return errors.New("search.embeddings: local requires a supported built-in model and its width (Nomic also supports smaller requested widths)")
 		}
 	} else if hasBase != hasModel {
 		return errors.New(

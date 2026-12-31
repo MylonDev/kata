@@ -5,13 +5,18 @@ import (
 	"context"
 	"fmt"
 	"net/url"
+	"os"
 	"os/exec"
+	"path/filepath"
 	"regexp"
+	"runtime"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"go.kenn.io/kit/consolewindow"
+	"go.kenn.io/kit/pathenv"
 )
 
 const repositoryCommentsPageLimit = 300
@@ -112,11 +117,15 @@ func (execCommandRunner) Run(ctx context.Context, name string, args ...string) (
 	if name != "gh" {
 		return nil, nil, fmt.Errorf("unsupported command %q", name)
 	}
-	path, err := exec.LookPath("gh")
+	path, err := pathenv.LookPath("gh")
 	if err != nil {
-		return nil, nil, err
+		programFiles := os.Getenv("ProgramFiles")
+		if runtime.GOOS != "windows" || programFiles == "" {
+			return nil, nil, err
+		}
+		path = filepath.Join(programFiles, "GitHub CLI", "gh.exe")
 	}
-	cmd := exec.CommandContext(ctx, path, args...) // #nosec G204 -- name is fixed to gh and path comes from exec.LookPath.
+	cmd := exec.CommandContext(ctx, path, args...) // #nosec G204 G702 -- name is fixed to gh; path comes from PATH or the Program Files install of GitHub CLI.
 	var stdout bytes.Buffer
 	var stderr bytes.Buffer
 	cmd.Stdout = &stdout
@@ -172,16 +181,18 @@ func repositoryCommentsEndpoint(binding Binding, since *time.Time) string {
 	return repositoryEndpoint(binding) + "/issues/comments?" + query.Encode()
 }
 
-var tokenRedactions = []*regexp.Regexp{
-	regexp.MustCompile(`(?s)-----BEGIN [A-Z ]*PRIVATE KEY-----.*?-----END [A-Z ]*PRIVATE KEY-----`),
-	regexp.MustCompile(`github_pat_[A-Za-z0-9_]+`),
-	regexp.MustCompile(`gh[pousr]_[A-Za-z0-9_]+`),
-	regexp.MustCompile(`(?i)(authorization:\s*(?:bearer|token)\s+)\S+`),
-	regexp.MustCompile(`(?i)((?:bearer|token)\s+)\S+`),
-}
+var tokenRedactions = sync.OnceValue(func() []*regexp.Regexp {
+	return []*regexp.Regexp{
+		regexp.MustCompile(`(?s)-----BEGIN [A-Z ]*PRIVATE KEY-----.*?-----END [A-Z ]*PRIVATE KEY-----`),
+		regexp.MustCompile(`github_pat_[A-Za-z0-9_]+`),
+		regexp.MustCompile(`gh[pousr]_[A-Za-z0-9_]+`),
+		regexp.MustCompile(`(?i)(authorization:\s*(?:bearer|token)\s+)\S+`),
+		regexp.MustCompile(`(?i)((?:bearer|token)\s+)\S+`),
+	}
+})
 
 func redactTokenMaterial(s string) string {
-	for _, pattern := range tokenRedactions {
+	for _, pattern := range tokenRedactions() {
 		s = pattern.ReplaceAllString(s, "${1}[redacted]")
 	}
 	return s

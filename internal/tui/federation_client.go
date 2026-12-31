@@ -3,20 +3,22 @@ package tui
 import (
 	"context"
 	"fmt"
+	"strings"
 
 	clientpkg "go.kenn.io/kata/internal/client"
 	"go.kenn.io/kata/internal/config"
 	hubfederation "go.kenn.io/kata/internal/federation"
+	"go.kenn.io/kata/internal/tui/tuiclient"
 )
 
-func newHubAdminClient(ctx context.Context, target daemonTarget) (*Client, daemonTarget, error) {
+func newHubAdminClient(ctx context.Context, target daemonTarget) (*tuiclient.Client, daemonTarget, error) {
 	hubToken, err := federationHubTargetToken(target)
 	if err != nil {
 		return nil, daemonTarget{}, err
 	}
 	resolved := target.resolved
 	if resolved.Source == clientpkg.DaemonSourceUnknown && target.Name != "" {
-		resolved, err = ensureResolvedNamedForTUI(ctx, target.Name)
+		resolved, err = resolveDaemonTarget(ctx, target)
 		if err == nil && !target.Local {
 			var selectedBaseURL string
 			selectedBaseURL, err = normalizeRemoteURLForTUI(
@@ -62,7 +64,13 @@ func newHubAdminClient(ctx context.Context, target daemonTarget) (*Client, daemo
 	if err != nil {
 		return nil, daemonTarget{}, err
 	}
-	return NewClient(endpoint, hc), target, nil
+	c := tuiclient.NewClient(endpoint, hc)
+	if target.Local && endpoint == clientpkg.UnixBase {
+		c.SetReconnect(localHTTPClientRefreshForTarget(endpoint, target))
+	} else {
+		c.SetReconnect(nil)
+	}
+	return c, target, nil
 }
 
 // federationHubTargetToken resolves only the credential attached to the
@@ -85,11 +93,14 @@ func newHubEnrollmentClient(
 	hubURL string,
 	token string,
 	allowInsecure bool,
+	certificates ...string,
 ) (federationEnrollmentAPI, error) {
 	endpoint, err := normalizeRemoteURLForTUI(hubURL, allowInsecure)
 	if err != nil {
 		return nil, err
 	}
-	return hubfederation.NewClient(ctx, endpoint, token,
-		clientpkg.Opts{Timeout: defaultHTTPTimeout, AllowInsecure: allowInsecure})
+	return hubfederation.NewClient(ctx, endpoint, token, clientpkg.Opts{
+		Timeout: tuiclient.HTTPTimeout(), AllowInsecure: allowInsecure,
+		FederationCertificate: strings.Join(certificates, "\n"),
+	})
 }

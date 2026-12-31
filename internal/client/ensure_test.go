@@ -25,10 +25,11 @@ import (
 	"github.com/gofrs/flock"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	kitdaemon "go.kenn.io/kit/daemon"
+
 	"go.kenn.io/kata/internal/daemonruntime"
 	"go.kenn.io/kata/internal/db"
 	"go.kenn.io/kata/internal/db/sqlitestore"
-	kitdaemon "go.kenn.io/kit/daemon"
 )
 
 func TestDiscoveryReplacesPlaceholderOnlyWithReleaseAssets(t *testing.T) {
@@ -120,13 +121,54 @@ func TestEnsureRunningReplacesDaemonWhenStorageSchemaIsSupported(t *testing.T) {
 			tmp := setupKataEnv(t)
 			stageStorageSchema(t, filepath.Join(tmp, "kata.db"), schema)
 			_, addr := startMockDaemonPing(t, map[string]any{
-				"ok": true, "service": "kata", "version": "old-build", "pid": os.Getpid(),
+				"ok": true, "service": "kata", "version": "v0.18.0", "pid": os.Getpid(),
 			})
 			require.NoError(t, writeRuntimeRecord(t, tmp, addr))
-			state := patchEnsureHooks(t, "new-build", "http://replacement-daemon")
+			state := patchEnsureHooks(t, "v0.19.0", "http://replacement-daemon")
 
 			url, err := EnsureRunning(t.Context())
 
+			require.NoError(t, err)
+			assert.Equal(t, "http://replacement-daemon", url)
+			assert.Equal(t, 1, state.stopCalls)
+			assert.Equal(t, 1, state.startCalls)
+		})
+	}
+}
+
+func TestEnsureRunningDevMigrationConsentBeforeStop(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		build   string
+		env     string
+		schema  int
+		replace bool
+	}{
+		{"dev_older_refused", "dev", "", db.CurrentSchemaVersion() - 1, false},
+		{"dev_older_consented", "dev", "1", db.CurrentSchemaVersion() - 1, true},
+		{"dev_current_allowed", "dev", "", db.CurrentSchemaVersion(), true},
+		{"release_older_allowed", "v0.19.0", "", db.CurrentSchemaVersion() - 1, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv("KATA_SKIP_DAEMON_VERSION_CHECK", "")
+			t.Setenv("KATA_ALLOW_DEV_MIGRATION", tc.env)
+			tmp := setupKataEnv(t)
+			stageStorageSchema(t, filepath.Join(tmp, "kata.db"), tc.schema)
+			_, addr := startMockDaemonPing(t, map[string]any{
+				"ok": true, "service": "kata", "version": "v0.18.0", "pid": os.Getpid(),
+			})
+			require.NoError(t, writeRuntimeRecord(t, tmp, addr))
+			state := patchEnsureHooks(t, tc.build, "http://replacement-daemon")
+
+			url, err := EnsureRunning(t.Context())
+			if !tc.replace {
+				require.ErrorIs(t, err, ErrDaemonNotReplaceable)
+				assert.Contains(t, err.Error(), "--allow-dev-migration")
+				assert.Contains(t, err.Error(), "KATA_ALLOW_DEV_MIGRATION=1")
+				assert.Zero(t, state.stopCalls, "refused upgrade must leave serving daemon running")
+				assert.Zero(t, state.startCalls)
+				return
+			}
 			require.NoError(t, err)
 			assert.Equal(t, "http://replacement-daemon", url)
 			assert.Equal(t, 1, state.stopCalls)
@@ -543,6 +585,31 @@ func TestAutoStartUsesKitDetachedStarter(t *testing.T) {
 	}
 }
 
+func TestWithDaemonLogNamesTheLog(t *testing.T) {
+	failed := errors.New("start failed")
+	dataDir := t.TempDir()
+	assert.Equal(t, "start failed", WithDaemonLog(failed, dataDir, -1).Error(), "no log to name")
+
+	path := filepath.Join(dataDir, "daemon.log")
+	require.NoError(t, os.WriteFile(path, []byte("Error: earlier\nstarting\nError: reason\ndetails\nhint: retry\n"), 0o600))
+	assert.Equal(t, "start failed; inspect "+path, WithDaemonLog(failed, dataDir, -1).Error())
+	// A refused restart can end in a hint, and agent output shows only line one.
+	hinted := fmt.Errorf("%w\nhint: run it again", failed)
+	named := WithDaemonLog(hinted, dataDir, -1)
+	assert.Equal(t, "start failed; inspect "+path+"\nhint: run it again", named.Error())
+	assert.ErrorIs(t, named, failed)
+	got := WithDaemonLog(failed, dataDir, int64(len("Error: earlier\n")))
+	assert.Equal(t, "start failed: reason details; inspect "+path, got.Error())
+	assert.ErrorIs(t, got, failed)
+
+	require.NoError(t, os.WriteFile(path, []byte("Error: earlier\nstarting\n"), 0o600))
+	assert.Equal(t, "start failed; inspect "+path, WithDaemonLog(failed, dataDir, int64(len("Error: earlier\n"))).Error())
+
+	const letter = "e\u0301"
+	require.NoError(t, os.WriteFile(path, []byte("Error: "+strings.Repeat(letter, 2000)), 0o600))
+	assert.Equal(t, "start failed: "+strings.Repeat(letter, 4096/len(letter))+"; inspect "+path, WithDaemonLog(failed, dataDir, 0).Error())
+}
+
 func TestAutoStartReportsRestrictedStateDirectoryBeforeSpawn(t *testing.T) {
 	dataDir := setupKataEnv(t)
 	originalCheckState := checkDaemonStateForEnsure
@@ -915,31 +982,54 @@ func TestDaemonDiscoveryPreservesRecordPublishedDuringProbe(t *testing.T) {
 	ns, err := daemonruntime.NewNamespace()
 	require.NoError(t, err)
 	store := kitdaemon.RuntimeStore{Dir: ns.DataDir}
-	other, _ := startLongLivedTestProcess(t)
-	replacementURL, replacementAddress := startMockDaemonPing(t, map[string]any{
-		"ok": true, "service": "kata", "version": currentVersionForEnsure(), "pid": os.Getpid(),
-	})
-	published := make(chan error, 1)
-	oldServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-		// Startup publishes a fresh record at the reused PID path while
-		// discovery is waiting for the old endpoint's response.
-		_, writeErr := store.Write(kitdaemon.NewRuntimeRecord("kata", currentVersionForEnsure(),
-			kitdaemon.Endpoint{Network: "tcp", Address: replacementAddress}))
-		published <- writeErr
-		_ = json.NewEncoder(w).Encode(map[string]any{
-			"ok": true, "service": "kata", "version": "old-version", "pid": other.Process.Pid,
-		})
-	}))
-	t.Cleanup(oldServer.Close)
-	require.NoError(t, writeRuntimeRecordForPID(t, tmp, os.Getpid(), strings.TrimPrefix(oldServer.URL, "http://")))
+	const (
+		oldAddress         = "127.0.0.1:41001"
+		replacementAddress = "127.0.0.1:41002"
+	)
+	otherPID := 1
+	if os.Getpid() == otherPID {
+		otherPID = 2
+	}
+	require.NoError(t, writeRuntimeRecordForPID(t, tmp, os.Getpid(), oldAddress))
 
-	_, _, err = Discover(t.Context(), ns.DataDir)
+	published := false
+	scan := func(ctx context.Context, dir string) iter.Seq2[liveDaemon, error] {
+		return liveDaemonsUsing(ctx, dir, listRuntimeRecords, func(_ context.Context, address string) (string, PingInfo, error) {
+			switch address {
+			case oldAddress:
+				if published {
+					return "", PingInfo{}, errors.New("old endpoint probed more than once")
+				}
+				// Startup publishes a fresh record at the reused PID path while
+				// discovery is waiting for the old endpoint's response.
+				_, writeErr := store.Write(kitdaemon.NewRuntimeRecord("kata", currentVersionForEnsure(),
+					kitdaemon.Endpoint{Network: "tcp", Address: replacementAddress}))
+				if writeErr != nil {
+					return "", PingInfo{}, writeErr
+				}
+				published = true
+				return "http://" + oldAddress, PingInfo{
+					OK: true, Service: "kata", Version: "old-version", PID: otherPID,
+				}, nil
+			case replacementAddress:
+				return "http://" + replacementAddress, PingInfo{
+					OK: true, Service: "kata", Version: currentVersionForEnsure(), PID: os.Getpid(),
+				}, nil
+			default:
+				return "", PingInfo{}, fmt.Errorf("unexpected probe address %q", address)
+			}
+		})
+	}
+
+	_, found, err := discoverUsing(t.Context(), ns.DataDir, scan)
 	require.NoError(t, err)
-	require.NoError(t, <-published)
-	url, found, err := Discover(t.Context(), ns.DataDir)
+	require.False(t, found)
+	require.True(t, published)
+
+	url, found, err := discoverUsing(t.Context(), ns.DataDir, scan)
 	require.NoError(t, err)
 	require.True(t, found, "the newly published daemon must remain discoverable")
-	assert.Equal(t, replacementURL, url)
+	assert.Equal(t, "http://"+replacementAddress, url)
 }
 
 func TestEnsureRunningStartsAfterLegacyDaemonExits(t *testing.T) {

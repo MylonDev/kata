@@ -12,35 +12,39 @@ import (
 	"go.kenn.io/kata/internal/db/dbtest"
 	"go.kenn.io/kata/internal/db/sqlitestore"
 	"go.kenn.io/kata/internal/similarity"
+	"go.kenn.io/kata/internal/testenv/sqlcount"
 )
 
-// Look-alike retrieval runs on issue creation and must stay cheap as comments grow.
-func TestSearchFTSAny_LookalikePageBudget(t *testing.T) {
+type lookalikeBudgetCase struct {
+	name          string
+	title         string
+	body          string
+	query         string
+	wordCount     int
+	issueCount    int
+	commentCount  int
+	originalTitle string
+	budget        int
+	budgetReason  string
+}
+
+func lookalikeBudgetCases(issueCount, commentCount int) []lookalikeBudgetCase {
 	const common = "login browser timeout session request response server client token account password reset"
 	wideWords := make([]string, 140)
 	for i := range wideWords {
 		wideWords[i] = fmt.Sprintf("word%03d", i)
 	}
 	wideBody := strings.Join(wideWords, " ")
-	cases := []struct {
-		name          string
-		title         string
-		body          string
-		query         string
-		wordCount     int
-		commentCount  int
-		originalTitle string
-		budget        int
-		budgetReason  string
-	}{
+	return []lookalikeBudgetCase{
 		{
 			name:         "comments",
 			title:        "login browser",
 			body:         "safari timeout",
 			query:        "login browser safari timeout session request response server client token account password reset user profile settings page button form submit redirect callback cookie header connection network retry error failure crash reload refresh expired invalid missing duplicate create update delete search issue title body comment project workspace author owner label status priority open closed task progress report review change fix support handle return result message details context window screen",
 			wordCount:    68,
-			commentCount: 30_000,
-			budget:       20_000,
+			issueCount:   issueCount,
+			commentCount: commentCount,
+			budget:       5_000,
 			budgetReason: "look-alike retrieval must rank title and body documents only",
 		},
 		{
@@ -49,8 +53,9 @@ func TestSearchFTSAny_LookalikePageBudget(t *testing.T) {
 			body:          common,
 			query:         common + " distinctive callback failure",
 			wordCount:     15,
+			issueCount:    issueCount,
 			originalTitle: "distinctive callback failure",
-			budget:        20_000,
+			budget:        5_000,
 			budgetReason:  "look-alike retrieval must score each issue once",
 		},
 		{
@@ -59,43 +64,57 @@ func TestSearchFTSAny_LookalikePageBudget(t *testing.T) {
 			body:          wideBody,
 			query:         wideBody + " distinctive callback failure",
 			wordCount:     143,
+			issueCount:    issueCount,
 			originalTitle: "distinctive callback failure",
-			budget:        20_000,
+			budget:        10_000,
 			budgetReason:  "look-alike match flags must not re-read every match's postings",
 		},
 	}
-	for _, tc := range cases {
+}
+
+func seedLookalikeCase(t testing.TB, tc lookalikeBudgetCase) (*sqlitestore.Store, *sql.DB, db.Project, db.Issue, []string) {
+	t.Helper()
+	ctx := t.Context()
+	store, path := openTestDBWithPath(t)
+	project, err := store.CreateProject(ctx, "example-project")
+	require.NoError(t, err)
+	words := strings.Fields(tc.query)
+	require.Len(t, words, tc.wordCount)
+	raw, err := sql.Open("sqlite", path)
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, raw.Close()) })
+	raw.SetMaxOpenConns(1)
+	tx, err := raw.BeginTx(ctx, nil)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = tx.Rollback() })
+	insertIssue := prepareSeed(t, tx, `INSERT INTO issues(uid,project_id,short_id,title,body,author) VALUES(?,?,?,?,?,'tester')`)
+	issueIDs := make([]int64, tc.issueCount)
+	for n := range tc.issueCount {
+		res, err := insertIssue.ExecContext(ctx, fmt.Sprintf("%026d", n+1), project.ID, fmt.Sprintf("%08d", n+1), tc.title, tc.body)
+		require.NoError(t, err)
+		issueIDs[n], err = res.LastInsertId()
+		require.NoError(t, err)
+	}
+	insertComment := prepareSeed(t, tx, `INSERT INTO comments(uid,issue_id,author,body) VALUES(?,?,'tester',?)`)
+	for n := range tc.commentCount {
+		start := n % (len(words) - 16)
+		_, err = insertComment.ExecContext(ctx, fmt.Sprintf("%026d", n+1), issueIDs[n%len(issueIDs)], strings.Join(words[start:start+16], " "))
+		require.NoError(t, err)
+	}
+	require.NoError(t, tx.Commit())
+	var original db.Issue
+	if tc.originalTitle != "" {
+		original = createTesterIssueWithBody(ctx, t, store, project.ID, tc.originalTitle, tc.body)
+	}
+	return &sqlitestore.Store{DB: raw}, raw, project, original, words
+}
+
+// Look-alike retrieval runs on issue creation and must stay cheap as comments grow.
+func TestSearchFTSAny_LookalikePageBudget(t *testing.T) {
+	for _, tc := range lookalikeBudgetCases(500, 2_000) {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx := t.Context()
-			store, path := openTestDBWithPath(t)
-			project, err := store.CreateProject(ctx, "example-project")
-			require.NoError(t, err)
-			words := strings.Fields(tc.query)
-			require.Len(t, words, tc.wordCount)
-			raw, err := sql.Open("sqlite", path)
-			require.NoError(t, err)
-			t.Cleanup(func() { require.NoError(t, raw.Close()) })
-			raw.SetMaxOpenConns(1)
-			tx, err := raw.BeginTx(ctx, nil)
-			require.NoError(t, err)
-			t.Cleanup(func() { _ = tx.Rollback() })
-			insertIssue := prepareSeed(t, tx, `INSERT INTO issues(uid,project_id,short_id,title,body,author) VALUES(?,?,?,?,?,'tester')`)
-			for n := range 2_000 {
-				_, err = insertIssue.ExecContext(ctx, fmt.Sprintf("%026d", n+1), project.ID, fmt.Sprintf("%08d", n+1), tc.title, tc.body)
-				require.NoError(t, err)
-			}
-			insertComment := prepareSeed(t, tx, `INSERT INTO comments(uid,issue_id,author,body) VALUES(?,(SELECT id FROM issues WHERE project_id=? ORDER BY id LIMIT 1 OFFSET ?),'tester',?)`)
-			for n := range tc.commentCount {
-				start := n % (len(words) - 16)
-				_, err = insertComment.ExecContext(ctx, fmt.Sprintf("%026d", n+1), project.ID, n%2_000, strings.Join(words[start:start+16], " "))
-				require.NoError(t, err)
-			}
-			require.NoError(t, tx.Commit())
-			var original db.Issue
-			if tc.originalTitle != "" {
-				original = createTesterIssueWithBody(ctx, t, store, project.ID, tc.originalTitle, tc.body)
-			}
-			searchStore := &sqlitestore.Store{DB: raw}
+			searchStore, raw, project, original, words := seedLookalikeCase(t, tc)
 			conn, err := raw.Conn(ctx)
 			require.NoError(t, err)
 			sqlitePageFetches(t, conn, true)
@@ -114,6 +133,21 @@ func TestSearchFTSAny_LookalikePageBudget(t *testing.T) {
 			require.NoError(t, conn.Close())
 			t.Logf("%d words / %d comments: %d page fetches, %.3f ms", len(words), tc.commentCount, count, float64(elapsed)/float64(time.Millisecond))
 			require.LessOrEqual(t, count, tc.budget, tc.budgetReason)
+		})
+	}
+}
+
+func BenchmarkSearchFTSAny_Lookalike(b *testing.B) {
+	for _, tc := range lookalikeBudgetCases(2_000, 30_000) {
+		b.Run(tc.name, func(b *testing.B) {
+			ctx := b.Context()
+			searchStore, _, project, _, _ := seedLookalikeCase(b, tc)
+			b.ReportAllocs()
+			for b.Loop() {
+				hits, err := searchStore.SearchFTSAny(ctx, db.SearchFTSParams{ProjectID: project.ID, Query: tc.query, Limit: 20})
+				require.NoError(b, err)
+				require.Len(b, hits, 20)
+			}
 		})
 	}
 }
@@ -214,7 +248,7 @@ func TestSearchFTSAny_LookalikeSizeAndOrder(t *testing.T) {
 							}
 						case "deletion":
 							capture.beforeQuery = func() {
-								_, _, _, err := store.SoftDeleteIssue(ctx, candidate.ID, "tester")
+								_, _, _, err := store.SoftDeleteIssue(ctx, candidate.ID, "tester", "")
 								require.NoError(t, err)
 							}
 						}
@@ -394,8 +428,9 @@ func TestSearchFTSAny_LookalikeStopWordTitle(t *testing.T) {
 			tx, err := raw.BeginTx(ctx, nil)
 			require.NoError(t, err)
 			t.Cleanup(func() { _ = tx.Rollback() })
+			sqlitestore.SetLookalikeLargeStoreThresholdForTest(store, 10)
 			insertIssue := prepareSeed(t, tx, `INSERT INTO issues(uid,project_id,short_id,title,body,author) VALUES(?,?,?,?,?,'tester')`)
-			for n := range 5_100 {
+			for n := range 15 {
 				_, err = insertIssue.ExecContext(ctx, fmt.Sprintf("%026d", n+1), project.ID, fmt.Sprintf("%08d", n+1), "unrelated issue", "other content")
 				require.NoError(t, err)
 			}
@@ -411,5 +446,100 @@ func TestSearchFTSAny_LookalikeStopWordTitle(t *testing.T) {
 			require.NotEmpty(t, hits)
 			require.Equal(t, original.ID, hits[0].Issue.ID)
 		})
+	}
+}
+
+// With TitleOnly the large-store title filter and its ranking ignore bodies:
+// a title that needs body overlap to reach the threshold drops out, and a
+// same-title issue ranks first whatever its body says.
+func TestSearchFTSAny_LookalikeTitleOnly(t *testing.T) {
+	store, ctx, project := setupTestProject(t)
+	sqlitestore.SetLookalikeLargeStoreThresholdForTest(store, 1)
+	create := func(title, body string) db.Issue {
+		t.Helper()
+		return createTesterIssueWithBody(ctx, t, store, project.ID, title, body)
+	}
+	search := func(title, body string, titleOnly bool, limit int) []db.SearchCandidate {
+		t.Helper()
+		hits, err := store.SearchFTSAny(ctx, db.SearchFTSParams{
+			ProjectID: project.ID, Query: similarity.LookalikeQuery(title, body),
+			TitleQuery: title, TitleBody: body, TitleOnly: titleOnly, Limit: limit,
+		})
+		require.NoError(t, err)
+		return hits
+	}
+	const title, body = "login callback drop session token", "paper tray sensor jams after pickup"
+	partial := create("login callback token", body)
+	sameTitle := create(strings.ToUpper(title), "completely different words here")
+	withBody := search(title, body, false, 20)
+	require.Len(t, withBody, 2)
+	require.Equal(t, partial.ID, withBody[0].Issue.ID)
+	require.InDelta(t, 0.76, withBody[0].Score, 1e-9)
+
+	// The partial match now scores 0.66. Only the same-title issue (0.60) qualifies.
+	page := search(title, body+" red light", false, 1)
+	require.Len(t, page, 1)
+	require.Equal(t, sameTitle.ID, page[0].Issue.ID)
+
+	// Title-only scoring counts single letters and digits. They can both
+	// disqualify a numbered variant and supply the only shared terms.
+	create("migrate table 1 2", "")
+	require.Empty(t, search("migrate table", "", true, 20))
+	lettered := create("x y z", "")
+	// Repeated common words count toward title-only overlap.
+	repeated := create("is it on or is it on", "")
+	// The title lookup must keep the backlog issue even when 21 shorter
+	// partial matches would fill the relevance-ranked page.
+	for n := range 21 {
+		create(fmt.Sprintf("phase 2 rollout plan step %d", n+10), "short")
+	}
+	backlog := create("phase 2: rollout plan", strings.Repeat("unrelated log detail ", 300))
+	for _, tc := range []struct {
+		query string
+		want  db.Issue
+		score float64
+	}{
+		{title, sameTitle, 1},
+		{"x y z coordinates", lettered, 0.75},
+		{"is it on or is it off", repeated, 0.75},
+		{"Phase 2 rollout plan", backlog, 1},
+	} {
+		hits := search(tc.query, "", true, 20)
+		require.Len(t, hits, 1, tc.query)
+		require.Equal(t, tc.want.ID, hits[0].Issue.ID, tc.query)
+		require.InDelta(t, tc.score, hits[0].Score, 1e-9, tc.query)
+	}
+
+	// With two qualifying issues, BM25 must still exclude the partial match.
+	create(title, strings.Repeat("other details ", 100))
+	page = search(title, body+" red light", false, 1)
+	require.Len(t, page, 1)
+	require.Equal(t, sameTitle.ID, page[0].Issue.ID)
+}
+
+// The look-alike candidate reads cost one statement whatever the candidate count.
+func TestLookalikeBatchReadsUseOneStatement(t *testing.T) {
+	t.Cleanup(sqlitestore.CountStatementsForTest())
+	store, ctx, project := setupTestProject(t)
+	var ids []int64
+	var uids []string
+	for n := range 20 {
+		issue := createTesterIssueWithBody(ctx, t, store, project.ID, fmt.Sprintf("closed work %d", n), "")
+		_, _, _, err := store.CloseIssue(ctx, issue.ID, "done", "tester", "finished", nil)
+		require.NoError(t, err)
+		ids = append(ids, issue.ID)
+		uids = append(uids, issue.UID)
+	}
+	for _, n := range []int{1, 20} {
+		var claimStatements, messageStatements sqlcount.Counter
+		claims, err := store.LiveClaimsByIssues(claimStatements.Context(ctx), project.ID, ids[:n])
+		require.NoError(t, err)
+		require.Empty(t, claims)
+		require.Equal(t, int64(1), claimStatements.Count(), "live claims for %d issues", n)
+
+		messages, err := store.EffectiveCloseMessages(messageStatements.Context(ctx), project.ID, uids[:n])
+		require.NoError(t, err)
+		require.Len(t, messages, n)
+		require.Equal(t, int64(1), messageStatements.Count(), "close messages for %d issues", n)
 	}
 }

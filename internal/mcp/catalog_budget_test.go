@@ -13,9 +13,10 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// Baselines are 20,934 and 262,670 bytes. Allow 10% growth, rounded up to KB.
-const firstCatalogBudget = 24_000
-const loadedCatalogBudget = 289_000
+// Baselines are 22,489, 114,915, and 349,110 bytes. Allow 10% growth, rounded up to KB.
+const firstCatalogBudget = 25_000
+const serveCatalogBudget = 127_000
+const loadedCatalogBudget = 385_000
 
 func catalogJSONSize(value any) int {
 	var buffer bytes.Buffer
@@ -51,13 +52,21 @@ func TestToolCatalogStaysWithinBudget(t *testing.T) {
 	for _, test := range []struct {
 		name    string
 		budget  int
+		startup []string
+		serve   bool
+		events  bool
 		connect func(*testing.T, Options) *sdkmcp.ClientSession
 	}{
-		{"first list", firstCatalogBudget, connectRawTestServerWithOptions},
-		{"every section loaded", loadedCatalogBudget, connectTestServerWithOptions},
+		{"first list", firstCatalogBudget, nil, false, false, connectRawTestServerWithOptions},
+		{"serve first list", serveCatalogBudget, ServeStartupSections(), true, true, connectRawTestServerWithOptions},
+		{"every section loaded", loadedCatalogBudget, ServeStartupSections(), false, true, connectTestServerWithOptions},
 	} {
 		t.Run(test.name, func(t *testing.T) {
-			session := test.connect(t, defaultCatalogOptions(inertTestClient(t)))
+			options := defaultCatalogOptions(inertTestClient(t))
+			options.StartupSections = test.startup
+			options.ServeStartup = test.serve
+			options.Events = test.events
+			session := test.connect(t, options)
 			result, err := session.ListTools(t.Context(), nil)
 			require.NoError(t, err)
 			require.Empty(t, catalogOverBudget(result, test.budget))
@@ -107,7 +116,7 @@ func TestToolCatalogBudgetFailsOneByteOver(t *testing.T) {
 	require.GreaterOrEqual(t, padding, 0)
 	over := catalog(padding + 1)
 	report := catalogOverBudget(over, firstCatalogBudget)
-	require.Contains(t, report, fixture.loader)
+	require.Contains(t, report, publicToolName(fixture.loader))
 	largest := 0
 	for _, tool := range over.Tools {
 		largest = max(largest, catalogJSONSize(tool))

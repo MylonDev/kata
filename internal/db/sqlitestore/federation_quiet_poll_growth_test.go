@@ -12,12 +12,12 @@ import (
 
 func TestQuietFederationPollGrowth(t *testing.T) {
 	open, measure := sqliteQuietPollGrowth(t)
-	dbtest.RunQuietFederationPollGrowth(t, open, measure, 1)
+	dbtest.RunQuietFederationPollGrowth(t, open, false, measure, 1)
 }
 
 func TestResumedFederationPollGrowth(t *testing.T) {
 	open, measure := sqliteQuietPollGrowth(t)
-	dbtest.RunResumedFederationPollGrowth(t, open, measure, 1)
+	dbtest.RunResumedFederationPollGrowth(t, open, false, measure, 1)
 }
 
 // sqliteQuietPollGrowth opens stores whose page reads can be counted and
@@ -38,9 +38,7 @@ func sqliteQuietPollGrowth(t *testing.T) (func(*testing.T) db.Storage, growthtes
 			t.Cleanup(func() { require.NoError(t, raw.Close()) })
 			raw.SetMaxOpenConns(1)
 			current = raw
-			measured := *store
-			measured.DB = raw
-			return &measured
+			return store.WithSinglePoolForTest(raw)
 		}, func(run, reset func()) float64 {
 			// Count database work instead of elapsed time, which varies with CI load.
 			// The first poll after the reset is the steady state.

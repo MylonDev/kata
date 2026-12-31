@@ -70,6 +70,9 @@ func (a *Adapter) Prepare(ctx context.Context, binding db.IssueSyncBinding, star
 	if err := a.versionUnknownUpdates(ctx, binding, &batch, tasks); err != nil {
 		return prepared, err
 	}
+	if c.StatusSync == "two-way" {
+		batch.ImportStatusObservations = occurrenceObservations(tasks, startedAt)
+	}
 	issuesync.ReportProgress(ctx, "content", len(tasks), len(tasks))
 	name := project.Name
 	if strings.TrimSpace(name) == "" {
@@ -86,10 +89,28 @@ func (a *Adapter) Prepare(ctx context.Context, binding db.IssueSyncBinding, star
 	return prepared, nil
 }
 
-// versionUnknownUpdates keeps a task whose updated_at Todoist reports as null
-// at its imported issue's source version instead of an older fallback. At that
-// version, import still applies a status change or a title-prefix change while
-// the issue has no newer local edit.
+// occurrenceObservations reports the current date of each open repeating task.
+// When the date differs from the one imported before, the import drops a
+// pending close and reopens the issue for the new occurrence.
+func occurrenceObservations(tasks []Task, startedAt time.Time) map[string]db.IssueStatusObservation {
+	observations := map[string]db.IssueStatusObservation{}
+	for _, t := range tasks {
+		if t.Checked || t.OccurrenceDate == "" {
+			continue
+		}
+		version := t.UpdatedAt
+		if t.UpdatedAtUnknown {
+			// The fallback time does not change when the task moves on.
+			version = startedAt
+		}
+		observations["task:"+t.ID] = db.IssueStatusObservation{Raw: new("open#" + t.OccurrenceDate), Version: version.Truncate(time.Millisecond)}
+	}
+	return observations
+}
+
+// versionUnknownUpdates keeps tasks with a null updated_at at their last
+// imported source version. Once the issue reaches that version, imports can
+// apply title, label, status, and title-prefix changes.
 func (a *Adapter) versionUnknownUpdates(ctx context.Context, binding db.IssueSyncBinding, batch *db.ImportBatchParams, tasks []Task) error {
 	unknown := map[string]bool{}
 	for _, t := range tasks {
@@ -109,7 +130,18 @@ func (a *Adapter) versionUnknownUpdates(ctx context.Context, binding db.IssueSyn
 		if err != nil {
 			return err
 		}
-		if mapping.SourceUpdatedAt != nil && mapping.SourceUpdatedAt.After(item.UpdatedAt) {
+		if mapping.SourceUpdatedAt == nil || mapping.IssueID == nil || !mapping.SourceUpdatedAt.After(item.UpdatedAt) {
+			continue
+		}
+		// Publication dates a mapping ahead of its issue when the title or body
+		// changed in Kata while the create was in flight. The issue never
+		// reflected that version, so moving the task up to it would import the
+		// unchanged task as newer content and replace the edit.
+		issue, err := a.store.IssueByID(ctx, *mapping.IssueID)
+		if err != nil {
+			return err
+		}
+		if !issue.UpdatedAt.Before(*mapping.SourceUpdatedAt) {
 			item.UpdatedAt = *mapping.SourceUpdatedAt
 		}
 	}

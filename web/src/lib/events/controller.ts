@@ -10,6 +10,7 @@ export class InvalidationController {
   #fullGeneration = 0
   #dirty = false
   #running = false
+  #current: Promise<unknown> = Promise.resolve()
   #stopped = false
   #retryDelay = 1000
 
@@ -47,6 +48,17 @@ export class InvalidationController {
     this.#schedule()
   }
 
+  // Waits for the full reload in progress and any queued behind it, but not for
+  // a delayed retry. Reports whether there was one to wait for.
+  async settled(): Promise<boolean> {
+    let waited = false
+    while (this.#running && this.#full) {
+      waited = true
+      await this.#current.catch(() => undefined)
+    }
+    return waited
+  }
+
   async resume(): Promise<boolean> {
     this.#stopped = false
     const full = this.#full
@@ -80,7 +92,9 @@ export class InvalidationController {
         const fullGeneration = this.#fullGeneration
         let accepted = false
         try {
-          accepted = await this.#refresh(full)
+          const current = Promise.resolve(this.#refresh(full))
+          this.#current = current
+          accepted = await current
         } catch {
           // A bounded retry preserves event authority after transient failure.
         }
@@ -215,6 +229,7 @@ export class EventStreamController {
 interface RefreshSchedulerOptions {
   refresh: () => Promise<void> | void
   openEvents: () => void
+  closeEvents: () => void
   now?: () => Date
   timeZone?: () => string
   wallClockSensitive?: () => boolean
@@ -223,6 +238,7 @@ interface RefreshSchedulerOptions {
 export class RefreshScheduler {
   readonly #refresh: () => Promise<void> | void
   readonly #openEvents: () => void
+  readonly #closeEvents: () => void
   readonly #now: () => Date
   readonly #timeZone: () => string
   readonly #wallClockSensitive: () => boolean
@@ -237,6 +253,7 @@ export class RefreshScheduler {
   constructor(options: RefreshSchedulerOptions) {
     this.#refresh = options.refresh
     this.#openEvents = options.openEvents
+    this.#closeEvents = options.closeEvents
     this.#now = options.now ?? (() => new Date())
     this.#timeZone = options.timeZone ?? (() => Intl.DateTimeFormat().resolvedOptions().timeZone)
     this.#wallClockSensitive = options.wallClockSensitive ?? (() => false)
@@ -248,7 +265,7 @@ export class RefreshScheduler {
     this.#updates = updates
     this.#lastTimeZone = this.#timeZone()
     if (updates === 'sse') {
-      this.#openEvents()
+      if (this.#visible) this.#openEvents()
       this.#scheduleWallClock()
     } else this.#schedulePoll()
     this.#scheduleMidnight()
@@ -269,6 +286,10 @@ export class RefreshScheduler {
     if (this.#updates === 'poll') {
       if (this.#pollTimer !== undefined) clearTimeout(this.#pollTimer)
       this.#schedulePoll()
+    } else if (!this.#stopped) {
+      // A browser allows six HTTP/1.1 connections per address, so a hidden tab gives its back.
+      if (visible) this.#openEvents()
+      else this.#closeEvents()
     }
     if (visible) this.#refreshNow()
   }

@@ -1,7 +1,7 @@
 package db
 
 import (
-	"context"
+	"encoding/json/jsontext"
 	"errors"
 	"time"
 
@@ -28,6 +28,9 @@ type CronDefinition struct {
 	CreatedAt          time.Time         `json:"created_at"`
 	UpdatedAt          time.Time         `json:"updated_at"`
 	DeletedAt          *time.Time        `json:"deleted_at,omitempty"`
+
+	// UpdatedBy is derived from the winning event and is not a portable record field.
+	UpdatedBy *string `json:"-"`
 }
 
 // CronJob combines durable document provenance with a portable job.
@@ -39,12 +42,14 @@ type CronJob struct {
 // CronWorkflow combines durable document provenance with a portable workflow.
 type CronWorkflow struct {
 	CronDefinition
-	Definition cron.WorkflowDefinition `json:"definition"`
+	Definition    cron.WorkflowDefinition `json:"definition"`
+	RawDefinition jsontext.Value          `json:"-"`
 }
 
 // PutCronJob replaces a complete definition. Empty UID allocates an
 // identity; every edit, tombstone, or restore requires the winning event UID.
 type PutCronJob struct {
+	Access           CronAccessCheck
 	UID              string
 	ProjectID        int64
 	Name             string
@@ -56,6 +61,7 @@ type PutCronJob struct {
 
 // PutCronWorkflow replaces a complete workflow using its expected winning event.
 type PutCronWorkflow struct {
+	Access           CronAccessCheck
 	UID              string
 	ProjectID        int64
 	Name             string
@@ -71,12 +77,12 @@ type CronList struct {
 	IncludeDeleted bool
 }
 
-// CronDefinitions is the dormant shared configuration storage API.
-type CronDefinitions interface {
-	PutCronJob(context.Context, PutCronJob) (CronJob, []Event, error)
-	PutCronWorkflow(context.Context, PutCronWorkflow) (CronWorkflow, Event, error)
-	CronJob(context.Context, int64, string) (CronJob, error)
-	CronWorkflow(context.Context, int64, string) (CronWorkflow, error)
-	ListCronJobs(context.Context, CronList) ([]CronJob, error)
-	ListCronWorkflows(context.Context, CronList) ([]CronWorkflow, error)
+// CronWorkflowCatalog is one pass over a project's workflow rows. Workflows
+// matches what ListCronWorkflows returns. HeldUIDs names the rows that list
+// omits because current rules cannot represent them, and workflows whose
+// latest retained revision has no row for the same reason, under the same
+// tombstone policy as the list.
+type CronWorkflowCatalog struct {
+	Workflows []CronWorkflow
+	HeldUIDs  []string
 }

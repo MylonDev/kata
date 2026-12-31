@@ -1,7 +1,6 @@
 package tui
 
 import (
-	"context"
 	"encoding/json/jsontext"
 	"encoding/json/v2"
 	"errors"
@@ -12,6 +11,7 @@ import (
 	kataapi "go.kenn.io/kata/internal/api"
 	"go.kenn.io/kata/internal/cron"
 	"go.kenn.io/kata/internal/db"
+	"go.kenn.io/kata/internal/tui/tuiclient"
 	"go.kenn.io/kata/internal/uid"
 )
 
@@ -70,7 +70,11 @@ func (f *cronForm) workflowBuild() (string, cron.WorkflowDefinition, error) {
 		column := utf8.RuneCountInString(before[strings.LastIndex(before, "\n")+1:]) + 1
 		return "", def, fieldErr(cfDefinition, "line %d, column %d: /definition%s: %s", line, column, path, err)
 	}
-	if err := def.Validate(); err != nil {
+	raw := jsontext.Value(text)
+	if err := raw.Compact(); err != nil {
+		return "", def, fieldErr(cfDefinition, "%s", err)
+	}
+	if _, err := cron.ParseWorkflow(raw); err != nil {
 		return "", def, fieldErr(cfDefinition, "%s", err)
 	}
 	return strings.TrimSpace(f.val[cfName]), def, nil
@@ -86,6 +90,9 @@ type workflowOpenedMsg struct {
 func (m Model) routeCronWorkflowKey(key string, lines []cronLine, cursor int) (Model, tea.Cmd, bool) {
 	if !m.cronScope(cronWorkflows) || m.cron.data == nil {
 		return m, nil, false
+	}
+	if m.cron.action != nil {
+		return m, nil, true
 	}
 	if next, cmd, blocked := m.blockMutation(false); blocked {
 		return next, cmd, true
@@ -112,7 +119,7 @@ func (m Model) routeCronWorkflowKey(key string, lines []cronLine, cursor int) (M
 	m.cron.editSeq++
 	api, pid, conn, scope, seq := m.api, m.scope.projectID, m.connGen, m.scopeGen, m.cron.editSeq
 	return m, func() tea.Msg {
-		ctx, cancel := context.WithTimeout(context.Background(), defaultHTTPTimeout)
+		ctx, cancel := tuiclient.RequestContext(api)
 		defer cancel()
 		rec, err := api.ShowCronWorkflow(ctx, pid, selected)
 		return workflowOpenedMsg{conn: conn, scope: scope, seq: seq, uid: selected, record: rec, err: err}
@@ -127,7 +134,7 @@ func (m Model) workflowOpened(msg workflowOpenedMsg) (Model, tea.Cmd) {
 		return m.undoNotice("Could not open the workflow: "+msg.err.Error(), toastError)
 	}
 	if msg.record.DeletedAt != nil {
-		return m.undoNotice("The workflow was archived; use the CLI to restore it before editing", toastInfo)
+		return m.undoNotice("Workflow archived; restore it with x on the Workflows list (a shows archived)", toastInfo)
 	}
 	f, err := workflowFormFor(msg.record)
 	if err != nil {
@@ -142,7 +149,7 @@ func (m Model) workflowOpened(msg workflowOpenedMsg) (Model, tea.Cmd) {
 func (m Model) cronSaveWorkflowCmd(f cronForm) tea.Cmd {
 	api, pid, actor, conn, scope := m.api, m.scope.projectID, m.list.actor, m.connGen, m.scopeGen
 	return func() tea.Msg {
-		ctx, cancel := context.WithTimeout(context.Background(), defaultHTTPTimeout)
+		ctx, cancel := tuiclient.RequestContext(api)
 		defer cancel()
 		fail := func(err error) tea.Msg { return cronSavedMsg{conn: conn, scope: scope, err: err} }
 		name, def, err := f.workflowBuild()
@@ -155,8 +162,8 @@ func (m Model) cronSaveWorkflowCmd(f cronForm) tea.Cmd {
 			write.ExpectedEventUID, notice = f.expected, "Saved "+name
 		}
 		if err := api.PutCronWorkflow(ctx, pid, f.uid, write); err != nil {
-			if raw, ok := cronConflictCurrent(err); ok {
-				current, readErr := decodeCronWorkflow(raw)
+			if raw, ok := tuiclient.CronConflictCurrent(err); ok {
+				current, readErr := tuiclient.DecodeCronWorkflow(raw)
 				if readErr == nil {
 					readErr = current.Definition.Validate()
 				}

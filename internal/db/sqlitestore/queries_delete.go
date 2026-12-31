@@ -12,16 +12,17 @@ import (
 	katauid "go.kenn.io/kata/internal/uid"
 )
 
-// SoftDeleteIssue sets deleted_at on the issue and emits issue.soft_deleted.
+// SoftDeleteIssue sets deleted_at on the issue and emits issue.soft_deleted,
+// whose payload carries reason when it is non-empty.
 // Already-deleted issues are returned as a no-op envelope (nil event,
 // changed=false). Unknown issues return ErrNotFound.
-func (d *Store) SoftDeleteIssue(ctx context.Context, issueID int64, actor string) (db.Issue, *db.Event, bool, error) {
+func (d *Store) SoftDeleteIssue(ctx context.Context, issueID int64, actor, reason string) (db.Issue, *db.Event, bool, error) {
 	return retryWrite3(ctx, d, func() (db.Issue, *db.Event, bool, error) {
-		return d.softDeleteIssue(ctx, issueID, actor)
+		return d.softDeleteIssue(ctx, issueID, actor, reason)
 	})
 }
 
-func (d *Store) softDeleteIssue(ctx context.Context, issueID int64, actor string) (db.Issue, *db.Event, bool, error) {
+func (d *Store) softDeleteIssue(ctx context.Context, issueID int64, actor, reason string) (db.Issue, *db.Event, bool, error) {
 	tx, err := d.BeginTx(ctx, nil)
 	if err != nil {
 		return db.Issue{}, nil, false, err
@@ -36,6 +37,9 @@ func (d *Store) softDeleteIssue(ctx context.Context, issueID int64, actor string
 		return db.Issue{}, nil, false, err
 	}
 	if err := ensureProjectWritableTx(ctx, tx, issue.ProjectID); err != nil {
+		return db.Issue{}, nil, false, err
+	}
+	if err := publications.EnsureNoPending(ctx, tx, issue.ProjectID, issue.ID); err != nil {
 		return db.Issue{}, nil, false, err
 	}
 	if issue.DeletedAt != nil {
@@ -78,7 +82,8 @@ func (d *Store) softDeleteIssue(ctx context.Context, issueID int64, actor string
 	}
 	payload, err := json.Marshal(struct {
 		DeletedAt string `json:"deleted_at"`
-	}{DeletedAt: deletedAt})
+		Reason    string `json:"reason,omitzero"`
+	}{DeletedAt: deletedAt, Reason: reason})
 	if err != nil {
 		return db.Issue{}, nil, false, fmt.Errorf("soft delete payload: %w", err)
 	}
@@ -236,6 +241,9 @@ func (d *Store) purgeIssue(ctx context.Context, issueID int64, actor string, rea
 	if err != nil {
 		return db.PurgeLog{}, err
 	}
+	if err := publications.EnsureNoPending(ctx, conn, issue.ProjectID, issue.ID); err != nil {
+		return db.PurgeLog{}, err
+	}
 	// The issue may have moved since the request resolved it; its current
 	// project decides whether the caller may purge it.
 	if err := db.CheckProjectAccessTransaction(ctx, conn, issue.ProjectUID); err != nil {
@@ -250,12 +258,8 @@ func (d *Store) purgeIssue(ctx context.Context, issueID int64, actor string, rea
 	// A live peer's emitted manifest must remain downloadable. Permanent
 	// deletion waits for its current namespace to drain; retired epochs and
 	// explicitly revoked enrollments retain history without blocking cleanup.
-	var pendingRelay bool
-	if err := conn.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM federation_relay_outbox o JOIN federation_enrollments e ON e.relay_binding_uid=o.binding_uid AND e.relay_reset_epoch=o.reset_epoch WHERE o.project_uid=? AND o.acknowledged=0 AND e.revoked_at IS NULL) OR EXISTS(SELECT 1 FROM federation_enrollments e JOIN meta m ON m.key=? || e.relay_binding_uid WHERE e.project_id=? AND e.revoked_at IS NULL AND json_extract(m.value,'$.translation.authority.epoch')>e.relay_reset_epoch)`, issue.ProjectUID, db.RelayResetMetadataPrefix+issue.ProjectUID+".", issue.ProjectID).Scan(&pendingRelay); err != nil {
+	if err := rejectPendingRelayResetTx(ctx, conn, db.Project{ID: issue.ProjectID, UID: issue.ProjectUID}); err != nil {
 		return db.PurgeLog{}, err
-	}
-	if pendingRelay {
-		return db.PurgeLog{}, db.ErrFederationResetBlockedByPendingPush
 	}
 
 	purgeLogID, err := purgeCascade(ctx, conn, issue, projectName, actor, reason, d.instanceUID)
@@ -376,6 +380,10 @@ func purgeCascade(
 	if err != nil {
 		return 0, fmt.Errorf("collect affected federation streams: %w", err)
 	}
+	unlinkedProjects, err := db.PurgeUnlinkedProjects(ctx, c, issue.ProjectID, issue.ID)
+	if err != nil {
+		return 0, fmt.Errorf("collect unlinked projects: %w", err)
+	}
 
 	// Step 4: cascade-delete dependents. Order is bounded by foreign keys —
 	// events (which can reference issues via issue_id/related_issue_id) and
@@ -435,6 +443,9 @@ func purgeCascade(
 		`DELETE FROM issue_claims WHERE issue_id = ?`, issue.ID); err != nil {
 		return 0, fmt.Errorf("delete issue claims: %w", err)
 	}
+	if err := db.DeletePrivateIssueMark(ctx, c, issue.UID); err != nil {
+		return 0, err
+	}
 	if issue.RecurrenceID != nil {
 		if _, err := c.ExecContext(ctx, `UPDATE recurrences
 			   SET last_materialized_uid = (
@@ -460,6 +471,9 @@ func purgeCascade(
 
 	if err := db.RecordProjectStreamResets(ctx, c, affectedProjects, reservedCursor.Int64); err != nil {
 		return 0, fmt.Errorf("invalidate former federation streams: %w", err)
+	}
+	if err := db.RecordProjectUnlinkResets(ctx, c, unlinkedProjects, reservedCursor.Int64); err != nil {
+		return 0, fmt.Errorf("invalidate unlinked projects: %w", err)
 	}
 
 	purgeUID, err := katauid.New()

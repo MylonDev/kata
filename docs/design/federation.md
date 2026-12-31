@@ -151,8 +151,9 @@ An account token cannot mint a legacy enrollment that would outlive its authorit
 [the direct-spoke setup](../operations/federation.md#hub-setup).
 
 Adopting an existing project is a current-state cutover, not a history merge. It preserves
-current issues, comments, labels and links through fresh snapshot events and replaces the
-pre-adoption event timeline. A direct-spoke enrollment's historical-author permission spans the
+current issues, comments, labels and links through fresh snapshot events that replace the
+pre-adoption event timeline, except for closing records. Those stay on the spoke and are sent
+to the hub on sync. A direct-spoke enrollment's historical-author permission spans the
 entire initial baseline, including retries, and is consumed only after its terminal chunk
 commits. Negotiated relay adoption accepts links within the same group and root authority. Export the old timeline before
 adoption when it is needed for audit. The
@@ -266,8 +267,8 @@ Federation compatibility is asymmetric during rolling upgrades:
 - **Newer spoke, older hub:** push is rejected with
   `unsupported_federation_schema`. The spoke treats that as transient version
   skew: it records the sync error, leaves the push cursor unchanged, does not
-  create quarantine, and retries on later sync passes. Once the hub is upgraded,
-  the same pending events are sent again.
+  create quarantine, and retries on later sync passes. Pulls continue while the
+  push waits. Once the hub is upgraded, the same pending events are sent again.
 - **Malformed schema declarations:** missing schema versions fail request
   validation, and explicit non-positive versions fail with
   `invalid_federation_schema`. These are protocol errors, not rolling-upgrade
@@ -423,6 +424,13 @@ projects through the same hub to project the edge locally. Different DNS names
 and IP aliases are deliberately different spoke groups even if they route to
 the same daemon.
 
+### Relay receipt recovery
+
+Relay peers advertise `relay_receipt_revision_v1` when they can receive a
+reissued signed receipt. A peer without it receives `409 unsupported_event_features`
+before an offer containing a revised receipt, and a sender checks the receiver's
+features before pushing one. The receipt stream waits until the peer upgrades.
+
 ## Leases And Write Gates
 
 The root arbitrates leases, while replicas accept ordinary edits locally.
@@ -485,28 +493,59 @@ the original winning definition event UID and HLC. Enabling federation,
 adopting a project, joining a second peer, and rebuilding after a purge all carry
 pre-existing cron definitions and portable run history.
 
-Upgrade hubs before publishing cron. Federation clients advertise
-`X-Kata-Event-Features: cron_v1`. Successful metadata, event-poll, and
-ingest responses advertise server support in that same header. A project's
-`X-Kata-Required-Event-Features: cron_v1` header instead means that its
-history requires the feature. This requirement latches after the first event
-requiring `cron_v1` and survives deletion of its definitions. Missing support causes
-HTTP 409 `unsupported_event_features` before returning events or a reset cursor,
-or accepting a push. An unknown required response feature stops the new client
-before it accepts any response cursor. An empty requirement from an unused old
-hub does not prove support: cron publication first fetches metadata and
-requires the server's positive support advertisement.
+Upgrade hubs before publishing cron. Federation clients list every event
+format they support in `X-Kata-Event-Features`, including `cron_v1` and
+`cron_run_summary_v2`.
+Successful metadata, event-poll and ingest responses advertise server support in
+that same header. A project's `X-Kata-Required-Event-Features` header reports
+its exact requirements from retained events and current projections. Cron
+history requires `cron_v1`; structured run evidence additionally requires
+`cron_run_summary_v2`. Retained v2 events still require that feature after a
+v1 replacement. A baseline that removes the last evidence can remove a
+requirement; it is not a persisted latch.
+
+Metadata reads, event polls and ingest compute this requirement for every
+cron project; relay offers and resets do the same for peers without v2 support.
+Schema 60 keeps the cost independent of run history. Two partial indexes,
+`idx_events_cron_summary_v2` and `idx_cron_runs_summary_v2`, hold only rows
+whose summary has a structured member (`reason`, `trigger`, `usage`, `steps` or
+`log_ref`); JSON path lookups decode escaped member names. One statement reads
+both indexes for the project, so retained events and current rows share a
+snapshot, and v1 history is never read. Each candidate is still classified by
+the same Go summary decoder. Because the database maintains the indexes in the
+writing transaction, removing the last structured evidence removes the
+requirement at commit, and a rollback keeps it. Adding a structured summary
+member requires a migration that rebuilds both indexes.
+
+Missing support causes HTTP 409 `unsupported_event_features` before returning
+events or a reset cursor, accepting a push, or advancing relay progress.
+Relay offers, retained envelopes and checkpoints refuse peers missing
+`cron_run_summary_v2` when they would disclose structured evidence. V1 relay
+reads retain their existing behavior, including for peers without feature headers.
+An unknown required response feature stops the client before it accepts any
+response cursor. An empty requirement from an unused old hub does not prove
+support: cron publication first fetches metadata and requires the server's
+positive support advertisement.
+
+Before an adapter writes v2, upgrade every peer of the project, including
+sibling spokes and relays. Admission checks the configured upstream hub; it
+does not certify other peers. Older peers cannot synchronize the project once
+its history requires v2, including issue events. See the
+[cron upgrade and retry contract](../reference/cron.md#structured-run-summaries).
 
 Wire envelope compatibility is independent of database schema upgrades.
 `db.FederationEventWireVersion` explicitly maps the supported legacy publication
 events to envelope version 30 and cron events to version 31 plus
-`cron_v1`. Future event types require a new mapping before publication;
+`cron_v1`. Cron run events with status `skipped` additionally require
+`cron_run_skipped_v1`; peers without it refuse them with the usual
+unsupported-feature response. A spoke whose hub lacks it holds that project's
+pushes until the hub upgrades, so upgrade the hub first. Future event types require a new mapping before publication;
 a future storage version does not automatically change existing wire contents.
 This keeps ordinary traffic compatible with actual schema30 daemons, whose
 ingest handler refuses newer envelope versions before inspecting their events.
 
 `Storage.ReadFederation(ctx, db.FederationReadParams)` captures the project,
-binding, required feature latch, purge boundary, baseline and event cursor in one
+binding, required features, purge boundary, baseline and event cursor in one
 backend transaction. It also checks the features of the actual event page.
 The result is a consistent read. Scheduling and execution remain local to the
 plugin.
@@ -553,10 +592,9 @@ scheduler or process launcher.
 
 ## Recurrences, Merge, And Other Boundaries
 
-Recurrences remain hub-owned for federated projects. Spoke recurrence mutation
-is blocked rather than partially synchronized. Project merge refuses projects
-with federation bindings because local integer identities, remote UIDs, and
-federation cursors would otherwise become ambiguous.
+[Recurrence rules stay local](../operations/federation.md). Project merge refuses
+projects with federation bindings because local integer identities, remote UIDs,
+and federation cursors would otherwise become ambiguous.
 
 Federation does not add a global user registry. Actor strings remain audit
 metadata. Origin instance UIDs disambiguate daemon identity.
@@ -643,9 +681,17 @@ JSON-pointer paths and resolves each leaf as an LWW register. Deletion keys off
 **structural absence, never off JSON `null`**: a path present in `from` but
 absent in `to` is a tombstone (covering the whole subtree if it was an object),
 while a leaf whose value is `null` in `to` is a real null value and is preserved.
-Arrays are atomic leaves, with no element-level array CRDT, so a checklist is
-replaced wholesale. The only place `null` acts as a marker is the top-level
-"clear this key" convention, which surfaces as structural absence anyway.
+Arrays are atomic leaves, except an issue's `checklist`, which merges by item ID:
+concurrent additions are kept, edits to one item merge by field, and a stale edit
+cannot restore a removed item. A reorder is kept only when nothing else changed
+the list first. A checklist with missing or duplicate item IDs is replaced
+wholesale. A change merges this way only when its diff entry says
+`"merge":"item_id"`. Changes recorded before upgrading carry no mark and still
+replace the whole list. Older builds ignore the mark and replace every checklist
+wholesale, so copies on mixed versions can disagree until the older one is
+upgraded and then receives a later change to that task. The only place `null`
+acts as a marker is the top-level "clear this key" convention, which surfaces as
+structural absence anyway.
 
 ### Why Leases Are Optional Coordination, Not An Edit Gate
 
@@ -677,9 +723,9 @@ exclusivity, never as proof that exclusivity still holds.
 
 Hard purge of federated history is hub-admin-only and establishes a reset
 boundary rather than being routine, because deleting replay history fights
-event-truth. Recurrence materialization stays hub-only: running the scheduler on
-multiple spokes would each materialize duplicate occurrences, since the
-occurrence-uniqueness constraint is per-database and UIDs differ across nodes.
+event-truth. Only the daemon holding a recurrence rule materializes its
+occurrences: running one rule on several daemons would create duplicates, since
+the occurrence-uniqueness constraint is per-database and UIDs differ across nodes.
 Cross-project issue moves are supported within one active hub federation group.
 Spokes join both projects and use their existing project credentials to prove
 push authority at both endpoints. Fresh events authored under a former project
@@ -692,9 +738,9 @@ authority. Moves across different hubs, paused bindings, and mixed
 local/federated projects remain unsupported. Source leave and archive refuse
 known pending moves until the destination acknowledges them, retaining the
 source credential needed for delivery. Deferred work includes
-element-level array CRDTs for metadata,
+element-level merging of metadata arrays other than `checklist`,
 HLC skew-guard thresholds, a snapshot fast-path for very large projects, and
-federated authoring of recurrences from spokes.
+starting or changing recurrences from spokes.
 
 ## Consistency Limitations
 
@@ -743,7 +789,8 @@ time.
 
 A validation error, hash conflict, or other permanently poisoned push batch can
 quarantine direct-spoke push or stop a relay project's sync. An operator must
-resolve the cause and retry the retained batch; reset can also remain blocked.
+resolve the cause and retry the retained batch. Direct spokes continue pulling
+while push is quarantined, but a reset stays blocked.
 Only legacy push supports skipping. A skip leaves the local events in place
 but deliberately prevents their delivery to the hub.
 
@@ -779,6 +826,21 @@ An enrolled federation peer remains trusted with the projects it is authorized
 to exchange. Project policy does not turn a personal spoke into an adversarial
 sandbox or provide a global identity directory. Daemon-owner authority controls
 local policy, credentials and backup restore.
+
+When triaging security findings against this boundary:
+
+- **Out of scope: a hostile federated hub already trusted with that project.**
+  For example, a hub "forging" a project UID it already knows is not a defended
+  attack—UIDs are unguessable ULIDs, so UID equality means the same project.
+  Document the boundary inline where reviews re-flag it (see the rejoin note in
+  `internal/daemon/replica/federation_replica_service.go`).
+- **In scope (fix these): credential misrouting and partial/stranded state.**
+  A bearer token must reach only the origin it was configured for: the local
+  daemon's global token must never go to a hub, and a catalog entry's admin
+  token must never go to a different hub origin (`--hub-token-env` is the only
+  deliberate cross-origin path). Teardown and retry paths must not strand state
+  (archive before detach; `leave`'s idempotent resume must still run daemon-side
+  credential cleanup).
 
 ## Historical Design Context
 

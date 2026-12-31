@@ -1,9 +1,12 @@
 package federation
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
 	"io"
 	"log"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"net/http/httputil"
@@ -16,10 +19,12 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+
 	clientpkg "go.kenn.io/kata/internal/client"
 	"go.kenn.io/kata/internal/config"
 	"go.kenn.io/kata/internal/db"
 	"go.kenn.io/kata/internal/federationcoord"
+	"go.kenn.io/kata/internal/testfix"
 )
 
 func TestFederationRunnerAppliesHubEventsBeforeItsNextInterval(t *testing.T) {
@@ -37,31 +42,75 @@ func TestFederationRunnerAppliesHubEventsBeforeItsNextInterval(t *testing.T) {
 		5*time.Second, 20*time.Millisecond, "the spoke waited for its interval instead of the held poll")
 }
 
+// startCountedRunner starts a runner and returns a function that waits for it to
+// finish that many more passes over the binding.
+func (h *hubSpokeHarness) startCountedRunner(t *testing.T, interval time.Duration) func(int) {
+	t.Helper()
+	turns := make(chan struct{}, 4)
+	h.startConfiguredRunner(t, &Runner{DB: h.spokeDB, Interval: interval, OnSpokeResult: func(int64, error) {
+		select {
+		case turns <- struct{}{}:
+		default:
+		}
+	}})
+	return func(count int) {
+		t.Helper()
+		// Passes that finished before this call do not count.
+		for len(turns) > 0 {
+			<-turns
+		}
+		for range count {
+			select {
+			case <-turns:
+			case <-time.After(10 * time.Second):
+				t.Fatal("the runner stopped its passes")
+			}
+		}
+	}
+}
+
 func TestFederationRunnerSkipsIntervalPullsWhileTheHubHoldsItsPoll(t *testing.T) {
 	h := newHubSpokeHarness(t, false)
 	h.holdForever.Store(true)
-	h.startRunner(t, 200*time.Millisecond)
+	awaitPasses := h.startCountedRunner(t, 50*time.Millisecond)
 	//nolint:kennlint // sleeptest: the runner and hub exchange held polls over real HTTP.
 	require.Eventually(t, func() bool { return h.pollsWithWait.Load() > 0 },
 		10*time.Second, 20*time.Millisecond, "the spoke never held a poll at the hub")
 	// Let the first held poll prove that the hub holds it.
-	//nolint:kennlint // sleeptest: the runner and hub exchange held polls over real HTTP.
-	time.Sleep(time.Second)
+	awaitPasses(3)
 	before := h.pollsWithoutWait.Load()
 	lastPull := h.lastPullSuccess(t)
-	//nolint:kennlint // sleeptest: the runner and hub exchange held polls over real HTTP.
-	time.Sleep(2 * time.Second)
+	awaitPasses(10)
 	assert.Equal(t, before, h.pollsWithoutWait.Load(), "interval passes polled a hub that was already holding a poll")
 	assert.Equal(t, lastPull, h.lastPullSuccess(t), "an interval pass recorded a pull the hub never answered")
 	assert.LessOrEqual(t, h.pollsWithWait.Load(), int64(3))
 }
 
+// A pass can poll the hub in the moment between two held polls and move the
+// binding's cursor after the watcher has read it, so the next held poll goes
+// out at the older cursor. The hub answers that poll as soon as anything after
+// the older cursor is visible, so later passes still skip the binding's pull.
+func TestFederationRunnerSkipsIntervalPullsWhenItsCursorPassedTheHeldPoll(t *testing.T) {
+	h := newHubSpokeHarness(t, false)
+	h.holdForever.Store(true)
+	awaitPasses := h.startCountedRunner(t, 100*time.Millisecond)
+	awaitPasses(3)
+	require.Equal(t, int64(1), h.pollsWithWait.Load(), "the spoke did not hold one poll at the hub")
+	binding, err := h.spokeDB.FederationBindingByProject(t.Context(), h.spokeProject.ID)
+	require.NoError(t, err)
+	require.NoError(t, h.spokeDB.AdvanceFederationPullCursor(t.Context(), h.spokeProject.ID, binding.PullCursorEventID+1))
+
+	before := h.pollsWithoutWait.Load()
+	awaitPasses(10)
+	require.Equal(t, before, h.pollsWithoutWait.Load(), "interval passes polled a hub that holds a poll at an older cursor")
+}
+
 func TestFederationRunnerKeepsIntervalPullsForHubsWithoutLongPoll(t *testing.T) {
 	h := newHubSpokeHarness(t, true)
-	h.startRunner(t, 200*time.Millisecond)
+	h.startRunner(t, 50*time.Millisecond)
 	//nolint:kennlint // sleeptest: the runner and hub exchange held polls over real HTTP.
-	time.Sleep(2 * time.Second)
-	assert.GreaterOrEqual(t, h.pollsWithoutWait.Load(), int64(5), "a spoke must keep its interval when the hub cannot hold polls")
+	require.Eventually(t, func() bool { return h.pollsWithoutWait.Load() >= 5 },
+		10*time.Second, 10*time.Millisecond, "a spoke must keep its interval when the hub cannot hold polls")
 	assert.LessOrEqual(t, h.pollsWithWait.Load(), int64(1), "a spoke must stop asking a hub that does not advertise long polls")
 
 	h.createHubIssue(t, "Delivered on the interval")
@@ -70,21 +119,118 @@ func TestFederationRunnerKeepsIntervalPullsForHubsWithoutLongPoll(t *testing.T) 
 		5*time.Second, 20*time.Millisecond)
 }
 
+// debugLog collects the default logger's records, debug level included,
+// written from the runner's goroutines.
+type debugLog struct {
+	testfix.SyncBuffer
+}
+
+// captureDebugLog sends the default logger to a debugLog at debug level until
+// the test ends.
+func captureDebugLog(t *testing.T) *debugLog {
+	t.Helper()
+	logs := &debugLog{}
+	original, output, flags := slog.Default(), log.Writer(), log.Flags()
+	slog.SetDefault(slog.New(slog.NewJSONHandler(logs, &slog.HandlerOptions{Level: slog.LevelDebug})))
+	t.Cleanup(func() {
+		// Restoring the default handler leaves the standard logger writing
+		// to the replaced one, so restore it too.
+		slog.SetDefault(original)
+		log.SetOutput(output)
+		log.SetFlags(flags)
+	})
+	return logs
+}
+
+// hubPoll is a plain poll a pass sent, as its debug line reports it.
+type hubPoll struct {
+	projectID int64
+	reason    string
+}
+
+// hubPolls returns, in order, the plain polls that passes logged.
+func (l *debugLog) hubPolls(t *testing.T) []hubPoll {
+	t.Helper()
+	var polls []hubPoll
+	for line := range bytes.Lines([]byte(l.String())) {
+		var record struct {
+			Level     string `json:"level"`
+			Msg       string `json:"msg"`
+			ProjectID int64  `json:"project_id"`
+			Reason    string `json:"reason"`
+		}
+		require.NoError(t, json.Unmarshal(line, &record))
+		if record.Msg == "federation pass polls the hub" {
+			require.Equal(t, "DEBUG", record.Level)
+			polls = append(polls, hubPoll{projectID: record.ProjectID, reason: record.Reason})
+		}
+	}
+	return polls
+}
+
+// A pass that sends a plain poll says why at debug level, and a pass that a
+// held poll covers says nothing. A one-off pass holds no polls, a runner's
+// first pass comes before the binding has a watcher, and a pull that started
+// and never finished is retried even while a held poll covers the binding.
+func TestFederationPassLogsWhyItPollsTheHub(t *testing.T) {
+	logs := captureDebugLog(t)
+	h := newHubSpokeHarness(t, false)
+	reasons := func() []string {
+		var reasons []string
+		for _, poll := range logs.hubPolls(t) {
+			if poll.projectID == h.spokeProject.ID {
+				reasons = append(reasons, poll.reason)
+			}
+		}
+		return reasons
+	}
+
+	require.NoError(t, (&Runner{DB: h.spokeDB}).RunOnce(t.Context()))
+	require.Equal(t, []string{"held polls off"}, reasons())
+
+	h.holdForever.Store(true)
+	turns := make(chan int64, 4)
+	h.startConfiguredRunner(t, &Runner{DB: h.spokeDB, Interval: 100 * time.Millisecond, OnSpokeResult: func(id int64, _ error) {
+		select {
+		case turns <- id:
+		default:
+		}
+	}})
+	awaitPasses := func(count int) {
+		for range count {
+			select {
+			case <-turns:
+			case <-time.After(10 * time.Second):
+				t.Fatal("the runner stopped its interval passes")
+			}
+		}
+	}
+	awaitPasses(3)
+	require.Equal(t, int64(1), h.pollsWithWait.Load(), "the spoke did not hold one poll at the hub")
+	require.Equal(t, []string{"held polls off", "no watcher"}, reasons())
+
+	require.NoError(t, h.spokeDB.RecordFederationSyncPullStarted(t.Context(), h.spokeProject.ID, time.Now().UTC()))
+	awaitPasses(3)
+	require.Equal(t, []string{"held polls off", "no watcher", "pull interrupted"}, reasons())
+}
+
 // front starts a server that sends each request to serve along with a proxy
 // to the hub, and returns its URL.
-func (h *hubSpokeHarness) front(t *testing.T, serve func(http.ResponseWriter, *http.Request, http.Handler)) string {
+func frontFederationHub(t *testing.T, hubURL string, modify func(*http.Response) error, serve func(http.ResponseWriter, *http.Request, http.Handler)) string {
 	t.Helper()
-	target, err := url.Parse(h.hubURL)
+	target, err := url.Parse(hubURL)
 	require.NoError(t, err)
 	proxy := httputil.NewSingleHostReverseProxy(target)
 	proxy.ErrorLog = log.New(io.Discard, "", 0)
-	proxy.ModifyResponse = func(response *http.Response) error {
-		h.hideWatch(response)
-		return nil
-	}
+	proxy.ModifyResponse = modify
 	front := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { serve(w, r, proxy) }))
 	t.Cleanup(front.Close)
 	return front.URL
+}
+
+func (h *hubSpokeHarness) front(t *testing.T, serve func(http.ResponseWriter, *http.Request, http.Handler)) string {
+	t.Helper()
+	return frontFederationHub(t, h.hubURL, func(response *http.Response) error { h.hideWatch(response); return nil }, serve)
 }
 
 // bindThrough points the spoke's binding and credential at a front server, as
@@ -240,10 +386,12 @@ func TestHeldPollSendsItsBearerInsideTheEndpointGate(t *testing.T) {
 	key := federationcoord.Key(h.spokeDB.InstanceUID(), h.spokeProject.ID)
 	finishRebind, err := federationcoord.BeginRebind(t.Context(), key, h.spokeDB, h.spokeProject.ID)
 	require.NoError(t, err)
-	h.startWatcher(t, time.Hour)
+	polls := h.startWatcher(t, time.Hour)
 	//nolint:kennlint // sleeptest: gives a watcher that ignores the gate time to reach the old hub over real HTTP.
 	time.Sleep(300 * time.Millisecond)
 	moved := h.newFront(t)
+	// Closing the new front waits for requests in flight, so end the held poll first.
+	t.Cleanup(polls.stopAll)
 	h.moveTo(t, moved)
 	finishRebind()
 	//nolint:kennlint // sleeptest: the watcher holds its poll over real HTTP.
@@ -258,7 +406,8 @@ func TestCredentialRotationEndsTheSkipForTheOldHeldPoll(t *testing.T) {
 	ctx := context.WithoutCancel(t.Context())
 	var held, pulls atomic.Int64
 	hubURL := h.bindThrough(t, func(w http.ResponseWriter, r *http.Request, hub http.Handler) {
-		if isHeldPoll(r) {
+		// Only the old credential's poll is held indefinitely; the new one can receive work.
+		if isHeldPoll(r) && r.Header.Get("Authorization") == "Bearer "+h.pullToken {
 			held.Add(1)
 			<-r.Context().Done()
 			return
@@ -294,6 +443,26 @@ func TestAnsweredHeldPollRecordsAPullSuccess(t *testing.T) {
 	//nolint:kennlint // sleeptest: the hub answers a one-second hold over real HTTP.
 	require.Eventually(t, func() bool { return h.lastPullSuccess(t).After(before) },
 		10*time.Second, 20*time.Millisecond, "an answered held poll did not record its pull")
+}
+
+func TestHeldPollReportsRestoredHub(t *testing.T) {
+	h := newHubSpokeHarness(t, false)
+	h.holdSeconds.Store(1)
+	h.startRunner(t, time.Hour)
+	h.waitForFirstPull(t)
+	//nolint:kennlint // sleeptest: wait for the first held HTTP poll.
+	require.Eventually(t, func() bool { return h.pollsWithWait.Load() > 0 }, 10*time.Second, 20*time.Millisecond)
+	before := h.lastPullSuccess(t)
+	binding, err := h.spokeDB.FederationBindingByProject(t.Context(), h.spokeProject.ID)
+	require.NoError(t, err)
+	require.NoError(t, h.spokeDB.AdvanceFederationPullCursor(t.Context(), h.spokeProject.ID, binding.PullCursorEventID+100))
+
+	//nolint:kennlint // sleeptest: the runner reports a held poll over real HTTP.
+	require.Eventually(t, func() bool {
+		status, err := h.spokeDB.FederationSyncStatusByProject(t.Context(), h.spokeProject.ID)
+		return err == nil && status.LastError != nil && strings.Contains(*status.LastError, "this project last synced with newer data than the server currently has")
+	}, 5*time.Second, 20*time.Millisecond)
+	assert.Equal(t, before, h.lastPullSuccess(t))
 }
 
 // A pass that keeps failing before its pull leaves the hub's page unread. The
@@ -367,6 +536,24 @@ func TestHeldPollDoesNotFollowRedirect(t *testing.T) {
 	require.Zero(t, redirected.Load())
 }
 
+func TestHeldPollUnavailableRecordsRetry(t *testing.T) {
+	h := newHubSpokeHarness(t, false)
+	h.bindThrough(t, func(w http.ResponseWriter, r *http.Request, hub http.Handler) {
+		if isHeldPoll(r) {
+			w.WriteHeader(http.StatusInternalServerError)
+			return
+		}
+		hub.ServeHTTP(w, r)
+	})
+	retries := NewSyncRetries()
+	h.startConfiguredRunner(t, &Runner{DB: h.spokeDB, Interval: time.Second, Retries: retries})
+	//nolint:kennlint // sleeptest: the held poll runs over HTTP.
+	require.Eventually(t, func() bool {
+		retry, ok := retries.FederationSyncRetry(h.spokeProject.ID, "")
+		return ok && retry.Reason == syncRetryUnavailable && retry.HTTPStatus == http.StatusInternalServerError
+	}, 5*time.Second, 20*time.Millisecond)
+}
+
 func TestHeldPollThrottleDelaysIntervalSync(t *testing.T) {
 	for _, status := range []int{http.StatusTooManyRequests, http.StatusServiceUnavailable} {
 		t.Run(http.StatusText(status), func(t *testing.T) {
@@ -398,20 +585,20 @@ func TestHeldPollThrottleDelaysIntervalSync(t *testing.T) {
 			}
 			//nolint:kennlint // sleeptest: the response crosses a real HTTP connection.
 			require.Eventually(t, func() bool {
-				_, ok := retries.FederationSyncRetry(h.spokeProject.ID)
+				_, ok := retries.FederationSyncRetry(h.spokeProject.ID, "")
 				return ok
 			}, 5*time.Second, 20*time.Millisecond, "the hub's delay was not shared with the runner")
 			before := interval.Load()
-			h.wake <- struct{}{}
+			h.wake.WakeAll()
 			//nolint:kennlint // sleeptest: allow several runner intervals and a wake.
 			time.Sleep(time.Second)
 			assert.Equal(t, before, interval.Load(), "the spoke polled before Retry-After")
 			assert.Equal(t, int64(1), held.Load(), "the spoke retried the held poll before Retry-After")
 			h.rebindTo(t, h.hubURL)
-			h.wake <- struct{}{}
+			h.wake.WakeAll()
 			//nolint:kennlint // sleeptest: the runner reads the changed binding after a wake.
 			require.Eventually(t, func() bool {
-				_, ok := retries.FederationSyncRetry(h.spokeProject.ID)
+				_, ok := retries.FederationSyncRetry(h.spokeProject.ID, "")
 				return !ok
 			}, 5*time.Second, 20*time.Millisecond, "the changed endpoint did not clear the delay")
 		})

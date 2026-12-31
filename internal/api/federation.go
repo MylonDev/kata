@@ -119,6 +119,7 @@ type FederationProjectMetadataRequest struct {
 // ProjectFederationBody is the hub metadata a trusted spoke needs before it
 // begins project-scoped event polling.
 type ProjectFederationBody struct {
+	ClaimNextReady         bool            `json:"claim_next_ready,omitempty" doc:"Supports claiming the next ready issue from a spoke."`
 	NativeCronWrites       bool            `json:"native_cron_writes,omitempty" doc:"Supports native recurring job writes using direct project-scoped push enrollments."`
 	Relay                  *RelayHandshake `json:"relay,omitempty"`
 	ProjectID              int64           `json:"project_id"`
@@ -154,59 +155,74 @@ type FederationStatusBody struct {
 
 // FederationProjectStatus summarizes one local project's federation health.
 type FederationProjectStatus struct {
-	Embedding                   *FederationEmbeddingStatus    `json:"embedding,omitempty"`
-	ProjectID                   int64                         `json:"project_id"`
-	ProjectUID                  string                        `json:"project_uid"`
-	ProjectName                 string                        `json:"project_name"`
-	Role                        string                        `json:"role"`
-	Enabled                     bool                          `json:"enabled"`
-	PushEnabled                 bool                          `json:"push_enabled"`
-	BoundActor                  string                        `json:"bound_actor,omitempty"`
-	HubURL                      string                        `json:"hub_url,omitempty"`
-	HubProjectID                int64                         `json:"hub_project_id,omitempty,omitzero"`
-	HubProjectUID               string                        `json:"hub_project_uid,omitempty"`
-	Capabilities                string                        `json:"capabilities,omitempty"`
-	AllowInsecure               bool                          `json:"allow_insecure,omitempty,omitzero"`
-	CredentialStatus            string                        `json:"credential_status,omitempty"`
-	ProviderStatus              string                        `json:"provider_status,omitempty"`
-	CredentialExpiresAt         *time.Time                    `json:"credential_expires_at,omitempty"`
-	PullCursorEventID           int64                         `json:"pull_cursor_event_id"`
-	PushCursorEventID           int64                         `json:"push_cursor_event_id"`
-	PendingPushCount            int64                         `json:"pending_push_count"`
-	PendingPushHighWaterEventID int64                         `json:"pending_push_high_water_event_id"`
-	EnrollmentCount             int64                         `json:"enrollment_count"`
-	LiveClaimCount              int64                         `json:"live_claim_count"`
-	PendingClaimCount           int64                         `json:"pending_claim_count"`
-	ActiveQuarantineCount       int64                         `json:"active_quarantine_count"`
-	ActiveQuarantines           []FederationQuarantineSummary `json:"active_quarantines"`
-	ResetBlocker                string                        `json:"reset_blocker,omitempty"`
-	RootSigningKey              string                        `json:"root_signing_key,omitempty" enum:"available,unavailable"`
-	RelayCheckpointBytes        int64                         `json:"relay_checkpoint_bytes,omitempty,omitzero" doc:"Measured size in bytes of the signed relay reset checkpoint this root would build for the project now. Present only for hub projects rooted on this daemon."`
-	RelayCheckpointCapacity     int64                         `json:"relay_checkpoint_capacity_bytes,omitempty,omitzero" doc:"Largest relay reset checkpoint this root builds. New relay enrollments are refused with 409 relay_project_too_large once relay_checkpoint_bytes exceeds it. Present only for hub projects rooted on this daemon."`
-	RelayCheckpointError        string                        `json:"relay_checkpoint_error,omitempty" doc:"Why the relay checkpoint could not be measured for this status read. The size fields are omitted while it is set."`
-	UnresolvedViolationCount    int64                         `json:"unresolved_violation_count"`
-	RecentViolationCount        int64                         `json:"recent_violation_count"`
-	RecentViolations            []FederationViolationSummary  `json:"recent_violations"`
-	LastSyncAt                  *time.Time                    `json:"last_sync_at,omitempty"`
-	LastSuccessfulSyncAt        *time.Time                    `json:"last_successful_sync_at,omitempty"`
-	LastPullStartedAt           *time.Time                    `json:"last_pull_started_at,omitempty"`
-	LastPullSuccessAt           *time.Time                    `json:"last_pull_success_at,omitempty"`
-	LastPushStartedAt           *time.Time                    `json:"last_push_started_at,omitempty"`
-	LastPushSuccessAt           *time.Time                    `json:"last_push_success_at,omitempty"`
-	LastErrorAt                 *time.Time                    `json:"last_error_at,omitempty"`
-	LastError                   *string                       `json:"last_error,omitempty"`
-	HasSyncError                bool                          `json:"has_sync_error,omitempty" doc:"True when a sync error was recorded and omit_errors removed its text."`
-	LastResetAt                 *time.Time                    `json:"last_reset_at,omitempty"`
-	SyncRetry                   *FederationSyncRetry          `json:"sync_retry,omitempty" doc:"Present while this daemon's federation runner waits before it contacts the hub for this spoke binding again."`
+	Embedding                   *FederationEmbeddingStatus            `json:"embedding,omitempty"`
+	ProjectID                   int64                                 `json:"project_id"`
+	ProjectUID                  string                                `json:"project_uid"`
+	ProjectName                 string                                `json:"project_name"`
+	Role                        string                                `json:"role"`
+	Enabled                     bool                                  `json:"enabled"`
+	PushEnabled                 bool                                  `json:"push_enabled"`
+	BoundActor                  string                                `json:"bound_actor,omitempty"`
+	HubURL                      string                                `json:"hub_url,omitempty"`
+	HubCatalog                  string                                `json:"hub_catalog,omitempty" doc:"Name of the hub in this daemon's catalog, recorded when the project joined or was last rebound to a new hub address. Returned only to daemon owners, and only while the stored credential matches the bound hub and hub project."`
+	HubProjectID                int64                                 `json:"hub_project_id,omitempty,omitzero"`
+	HubProjectUID               string                                `json:"hub_project_uid,omitempty"`
+	Capabilities                string                                `json:"capabilities,omitempty"`
+	AllowInsecure               bool                                  `json:"allow_insecure,omitempty,omitzero"`
+	CredentialStatus            string                                `json:"credential_status,omitempty"`
+	ProviderStatus              string                                `json:"provider_status,omitempty"`
+	CredentialExpiresAt         *time.Time                            `json:"credential_expires_at,omitempty"`
+	PullCursorEventID           int64                                 `json:"pull_cursor_event_id"`
+	PushCursorEventID           int64                                 `json:"push_cursor_event_id"`
+	PendingPushCount            int64                                 `json:"pending_push_count"`
+	PendingPushHighWaterEventID int64                                 `json:"pending_push_high_water_event_id"`
+	EnrollmentCount             int64                                 `json:"enrollment_count"`
+	LiveClaimCount              int64                                 `json:"live_claim_count"`
+	PendingClaimCount           int64                                 `json:"pending_claim_count"`
+	ActiveQuarantineCount       int64                                 `json:"active_quarantine_count"`
+	ActiveQuarantines           []FederationQuarantineSummary         `json:"active_quarantines"`
+	ResetBlocker                string                                `json:"reset_blocker,omitempty"`
+	RootSigningKey              string                                `json:"root_signing_key,omitempty" enum:"available,unavailable"`
+	RelayCheckpointBytes        int64                                 `json:"relay_checkpoint_bytes,omitempty,omitzero" doc:"Measured size in bytes of the signed relay reset checkpoint this root would build for the project now. Present only for hub projects rooted on this daemon."`
+	RelayCheckpointCapacity     int64                                 `json:"relay_checkpoint_capacity_bytes,omitempty,omitzero" doc:"Largest relay reset checkpoint this root builds. New relay enrollments are refused with 409 relay_project_too_large once relay_checkpoint_bytes exceeds it. Present only for hub projects rooted on this daemon."`
+	RelayCheckpointError        string                                `json:"relay_checkpoint_error,omitempty" doc:"Why the relay checkpoint could not be measured for this status read. The size fields are omitted while it is set."`
+	UnresolvedViolationCount    int64                                 `json:"unresolved_violation_count"`
+	RecentViolationCount        int64                                 `json:"recent_violation_count"`
+	RecentViolations            []FederationViolationSummary          `json:"recent_violations"`
+	HistoryStartsAt             *time.Time                            `json:"history_starts_at,omitempty" doc:"When this spoke's copy of the project's history starts. The hub may have older history. Omitted for hubs, relay spokes, and spokes that have not pulled the project yet."`
+	LastSyncAt                  *time.Time                            `json:"last_sync_at,omitempty"`
+	LastSuccessfulSyncAt        *time.Time                            `json:"last_successful_sync_at,omitempty"`
+	LastPullStartedAt           *time.Time                            `json:"last_pull_started_at,omitempty"`
+	LastPullSuccessAt           *time.Time                            `json:"last_pull_success_at,omitempty"`
+	LastPushStartedAt           *time.Time                            `json:"last_push_started_at,omitempty"`
+	LastPushSuccessAt           *time.Time                            `json:"last_push_success_at,omitempty"`
+	LastErrorAt                 *time.Time                            `json:"last_error_at,omitempty"`
+	LastError                   *string                               `json:"last_error,omitempty"`
+	LastHubErrors               []ErrorBody                           `json:"last_hub_errors,omitempty" doc:"Hub error responses in the last sync error, in order, with the code, message, hint, and data each hub sent. Absent when that error holds no hub error response or when omit_errors removed the error text."`
+	HasSyncError                bool                                  `json:"has_sync_error,omitempty" doc:"True when a sync error was recorded and omit_errors removed its text."`
+	LastResetAt                 *time.Time                            `json:"last_reset_at,omitempty"`
+	SyncRetry                   *FederationSyncRetry                  `json:"sync_retry,omitempty" doc:"Present while the federation runner for this database waits to retry this spoke binding, or while a hub-wide pause after a 429 or 503 holds its downloads. Uploads may continue during a hub-wide pause when the project has no failures of its own."`
+	Reconciliation              *FederationConfigReconciliationStatus `json:"reconciliation,omitempty" doc:"Present while this daemon's declarative federation reconciler has not yet converged this project's mapping."`
+}
+
+// FederationConfigReconciliationStatus reports one configured mapping's
+// sanitized convergence state while it is pending or conflicted.
+type FederationConfigReconciliationStatus struct {
+	State             string     `json:"state" enum:"pending,conflict" doc:"pending: awaiting an attempt or retrying a runtime failure. conflict: incompatible configuration, credentials, local binding, or terminal provider decision."`
+	LastAttemptAt     *time.Time `json:"last_attempt_at,omitempty"`
+	NextAttemptAt     *time.Time `json:"next_attempt_at,omitempty"`
+	LastErrorCategory string     `json:"last_error_category,omitempty"`
+	LastErrorStatus   int        `json:"last_error_status,omitempty,omitzero"`
 }
 
 // FederationSyncRetry is a spoke binding's automatic retry schedule after the
-// hub refused, throttled, or could not serve its last attempt.
+// hub refused, throttled, or could not serve its last attempt, or while a
+// hub-wide pause holds its downloads.
 type FederationSyncRetry struct {
-	Reason        string    `json:"reason" enum:"refused,unavailable,relay_cross_project_links" doc:"refused: the hub rejected the credential (401 or 403); it waits up to 15 minutes between attempts, or longer when the hub also sent Retry-After, and retries at once when the credential or binding changes. unavailable: the hub throttled the request or was unavailable (429 or 503); it waits up to 5 minutes, or longer when the hub sent Retry-After. relay_cross_project_links: a relay hub refused the project's cross-project issue links."`
-	HTTPStatus    int       `json:"http_status" doc:"Hub response status of the last attempt."`
-	Failures      int       `json:"failures" doc:"Consecutive attempts that ended for this reason."`
-	NextAttemptAt time.Time `json:"next_attempt_at" doc:"Earliest time the runner contacts the hub again. The attempt happens on the runner's first pass at or after this time."`
+	Reason        string    `json:"reason" enum:"refused,unavailable,relay_cross_project_links" doc:"refused: the hub rejected the credential (401 or 403); it waits up to 15 minutes between attempts, or longer when the hub also sent Retry-After, and retries at once when the credential or binding changes. unavailable: the hub gave no answer or returned 429, 500, 502, 503, or 504; it waits one sync interval after a refused or reset connection or a 502. After anything else, including a timeout or a 504, the wait grows up to 5 minutes. Either wait is longer when the sync interval or the hub's Retry-After is longer. relay_cross_project_links: a relay hub refused the project's cross-project issue links."`
+	HTTPStatus    int       `json:"http_status" doc:"Hub response status of the last attempt, or 0 when no answer arrived. When failures is 0, the status of the refusal that set the current hub-wide pause deadline."`
+	Failures      int       `json:"failures" doc:"Consecutive attempts by this binding that ended for this reason. 0 when only a hub-wide pause holds it."`
+	NextAttemptAt time.Time `json:"next_attempt_at" doc:"When the current wait ends. The next attempt is on the runner's first pass at or after this time, except that after a refused or reset connection, or a 502 without Retry-After, the next scheduled pass tries even if it comes earlier. When failures is 0, a hub-wide pause holds only downloads, and uploads may continue before it."`
 }
 
 // FederationQuarantineSummary is an unresolved poisoned federation batch shown
@@ -305,6 +321,7 @@ type RelayResetRequest struct {
 	EventFeatures string `header:"X-Kata-Event-Features"`
 	ProjectID     int64  `path:"project_id"`
 	Authorization string `header:"Authorization"`
+	Epoch         int64  `query:"epoch" minimum:"0"`
 }
 
 // RelayResetResponse returns the retained signed checkpoint and its hop translation.
@@ -313,6 +330,35 @@ type RelayResetResponse struct {
 	RequiredEventFeatures string `header:"X-Kata-Required-Event-Features"`
 	Body                  db.RelayResetCheckpoint
 }
+
+// RelayRootKeyTransitionsRequest offers retained signed rotations to a restored root.
+type RelayRootKeyTransitionsRequest struct {
+	ProjectID     int64  `path:"project_id"`
+	Authorization string `header:"Authorization"`
+	Body          struct {
+		Transitions []RelayRootKeyTransition `json:"transitions"`
+	}
+}
+
+// RelayRootKeyPin identifies a root authority's public key.
+type RelayRootKeyPin struct {
+	ProjectUID   string `json:"project_uid"`
+	AuthorityUID string `json:"authority_uid"`
+	KeyID        string `json:"key_id"`
+	PublicKey    []byte `json:"public_key"`
+	Retired      bool   `json:"retired,omitzero"`
+}
+
+// RelayRootKeyTransition carries a signed change to a root authority's key.
+type RelayRootKeyTransition struct {
+	Version       int             `json:"version"`
+	PreviousKeyID string          `json:"previous_key_id"`
+	Next          RelayRootKeyPin `json:"next"`
+	Signature     []byte          `json:"signature,omitzero"`
+}
+
+// RelayRootKeyTransitionsResponse confirms that transitions were accepted.
+type RelayRootKeyTransitionsResponse struct{}
 
 // RelayOfferResponse returns the emitted prefix retained for retry.
 type RelayOfferResponse struct {
@@ -444,30 +490,32 @@ type RevokeFederationEnrollmentResponse struct {
 // CreateFederationReplicaRequest creates a local spoke project bound to a hub.
 type CreateFederationReplicaRequest struct {
 	Body struct {
-		HubURL                 string `json:"hub_url"`
-		HubProjectID           int64  `json:"hub_project_id"`
-		HubProjectUID          string `json:"hub_project_uid"`
-		ProjectName            string `json:"project_name"`
-		ReplayHorizonEventID   int64  `json:"replay_horizon_event_id"`
-		BaselineThroughEventID int64  `json:"baseline_through_event_id,omitempty,omitzero"`
-		SigningKeyID           string `json:"signing_key_id,omitempty"`
-		SigningKeyFile         string `json:"signing_key_file,omitempty"`
-		SigningKeyEnv          string `json:"signing_key_env,omitempty"`
-		Token                  string `json:"token,omitempty"`
-		Capabilities           string `json:"capabilities,omitempty"`
-		Actor                  string `json:"actor,omitempty"`
-		AllowInsecure          bool   `json:"allow_insecure,omitempty,omitzero"`
-		PushEnabled            bool   `json:"push_enabled,omitempty,omitzero"`
-		AdoptExisting          bool   `json:"adopt_existing,omitempty,omitzero"`
+		HubURL                 string  `json:"hub_url"`
+		Certificate            *string `json:"certificate,omitempty" doc:"PEM certificates to trust instead of system roots for this HTTPS hub."`
+		HubProjectID           int64   `json:"hub_project_id"`
+		HubProjectUID          string  `json:"hub_project_uid"`
+		ProjectName            string  `json:"project_name"`
+		ReplayHorizonEventID   int64   `json:"replay_horizon_event_id"`
+		BaselineThroughEventID int64   `json:"baseline_through_event_id,omitempty,omitzero"`
+		SigningKeyID           string  `json:"signing_key_id,omitempty"`
+		SigningKeyFile         string  `json:"signing_key_file,omitempty"`
+		SigningKeyEnv          string  `json:"signing_key_env,omitempty"`
+		Token                  string  `json:"token,omitempty"`
+		Capabilities           string  `json:"capabilities,omitempty"`
+		Actor                  string  `json:"actor,omitempty"`
+		AllowInsecure          bool    `json:"allow_insecure,omitempty,omitzero"`
+		PushEnabled            bool    `json:"push_enabled,omitempty,omitzero"`
+		AdoptExisting          bool    `json:"adopt_existing,omitempty,omitzero"`
 	}
 }
 
 // CreateFederationReplicaResponseBody is returned after binding a local spoke project.
 type CreateFederationReplicaResponseBody struct {
-	Project               ProjectOut           `json:"project"`
-	Binding               FederationBindingOut `json:"binding"`
-	Adopted               bool                 `json:"adopted,omitempty,omitzero"`
-	AdoptionSnapshotCount int64                `json:"adoption_snapshot_count,omitempty,omitzero"`
+	Project               ProjectOut                `json:"project"`
+	Binding               FederationBindingOut      `json:"binding"`
+	Adopted               bool                      `json:"adopted,omitempty,omitzero"`
+	AdoptionSnapshotCount int64                     `json:"adoption_snapshot_count,omitempty,omitzero"`
+	MovedIssues           []FederationMovedIssueOut `json:"moved_issues,omitempty" doc:"Issues that moved to another local project while this project was disconnected. They stay there and do not sync with the hub."`
 }
 
 // CreateFederationReplicaResponse wraps CreateFederationReplicaResponseBody.
@@ -581,10 +629,11 @@ type FederationWatchEventsBody struct {
 // FederationIngestEventsRequest is the enrollment-authenticated push transport
 // route.
 type FederationIngestEventsRequest struct {
-	EventFeatures string `header:"X-Kata-Event-Features"`
-	ProjectID     int64  `path:"project_id"`
-	Authorization string `header:"Authorization"`
-	Body          FederationIngestEventsRequestBody
+	EventFeatures      string `header:"X-Kata-Event-Features"`
+	ProjectID          int64  `path:"project_id"`
+	Authorization      string `header:"Authorization"`
+	PartialNotEnrolled bool   `query:"partial_not_enrolled,omitempty" doc:"When true on a non-adoption push batch, accept authorized events and return refused_events for events touching issues in unenrolled projects instead of rejecting the entire batch with 403."`
+	Body               FederationIngestEventsRequestBody
 }
 
 // FederationIngestEventsRequestBody carries an all-or-nothing push batch.
@@ -628,6 +677,18 @@ type FederationIngestEventEnvelope struct {
 	CreatedAt         time.Time      `json:"created_at"`
 }
 
+// FederationIngestRefusedEvent describes one event withheld from a
+// partial_not_enrolled push batch because an affected issue currently belongs
+// to a project where the spoke lacks push enrollment with the same actor (or
+// because the event depends on such a withheld event in the same batch).
+type FederationIngestRefusedEvent struct {
+	EventID  int64  `json:"event_id"`
+	EventUID string `json:"event_uid"`
+	Code     string `json:"code"`
+	IssueUID string `json:"issue_uid,omitempty"`
+	Message  string `json:"message"`
+}
+
 // FederationIngestEventsBody summarizes an accepted push batch. Duplicates are
 // same-hash retries and still advance PushCursorEventID.
 type FederationIngestEventsBody struct {
@@ -638,6 +699,11 @@ type FederationIngestEventsBody struct {
 	// store because its project already holds the issue. The spoke deletes
 	// them and takes the hub's state on its next pull.
 	SupersededEventUIDs []string `json:"superseded_event_uids,omitempty"`
+	// RefusedEvents lists events withheld from a partial_not_enrolled push
+	// batch because an affected issue now belongs to an unenrolled project.
+	// PushCursorEventID advances only through the contiguous non-refused prefix
+	// (0 when the first event in the batch was refused).
+	RefusedEvents []FederationIngestRefusedEvent `json:"refused_events,omitempty"`
 }
 
 // FederationIngestEventsResponse wraps FederationIngestEventsBody.
@@ -660,14 +726,15 @@ type ClaimActionRequest struct {
 // holder_instance_uid is intentionally absent; the daemon derives it from the
 // resolved local or federation principal.
 type ClaimActionBody struct {
-	_          struct{} `json:"-" additionalProperties:"true"`
-	Holder     string   `json:"holder,omitempty"`
-	ClientKind string   `json:"client_kind,omitempty"`
-	ClaimKind  string   `json:"claim_kind,omitempty"`
-	TTLSeconds int64    `json:"ttl_seconds,omitempty,omitzero"`
-	Purpose    string   `json:"purpose,omitempty"`
-	Reason     string   `json:"reason,omitempty"`
-	Actor      string   `json:"actor,omitempty"`
+	_                struct{} `json:"-" additionalProperties:"true"`
+	Holder           string   `json:"holder,omitempty"`
+	ClientKind       string   `json:"client_kind,omitempty"`
+	ClaimKind        string   `json:"claim_kind,omitempty"`
+	TTLSeconds       int64    `json:"ttl_seconds,omitempty,omitzero"`
+	QueuedAgeSeconds int64    `json:"queued_age_seconds,omitempty,omitzero"`
+	Purpose          string   `json:"purpose,omitempty"`
+	Reason           string   `json:"reason,omitempty"`
+	Actor            string   `json:"actor,omitempty"`
 }
 
 // ClaimStatusRequest reads the currently live claim for one issue.
@@ -711,11 +778,12 @@ type ClaimStatusResponse struct {
 
 // ClaimStatusBody is the read-only claim status payload.
 type ClaimStatusBody struct {
-	Held   bool              `json:"held"`
-	Holder ClaimPrincipalOut `json:"holder"`
-	Lease  *IssueClaimOut    `json:"lease,omitempty"`
-	Claim  *IssueClaimOut    `json:"claim,omitempty"`
-	HubNow time.Time         `json:"hub_now"`
+	TimedClaimActor string            `json:"timed_claim_actor,omitempty" doc:"Actor the hub assigns to a forwarded timed claim."`
+	Held            bool              `json:"held"`
+	Holder          ClaimPrincipalOut `json:"holder"`
+	Lease           *IssueClaimOut    `json:"lease,omitempty"`
+	Claim           *IssueClaimOut    `json:"claim,omitempty"`
+	HubNow          time.Time         `json:"hub_now"`
 }
 
 // MirrorDeprecatedClaimFields copies the canonical Lease field onto its

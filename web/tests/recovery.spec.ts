@@ -1,4 +1,6 @@
-import { expect, test } from './fixtures'
+import type { Page } from '@playwright/test'
+
+import { expect, storedCredentials, test } from './fixtures'
 
 test.use({ trace: 'off' })
 
@@ -18,6 +20,40 @@ test('SSE disruption surfaces reconnecting state and resumes authority', async (
   expect(connectedHeader?.height).toBe(reconnectingHeader?.height)
   expect(connectedHeader?.y).toBe(0)
   expect(connectedLayout!.y).toBeLessThan(reconnectingLayout!.y)
+})
+
+// Playwright reports every tab as visible, so the test reports the change itself.
+async function setTabHidden(page: Page, hidden: boolean): Promise<void> {
+  await page.evaluate((hidden) => {
+    Object.defineProperty(document, 'hidden', { configurable: true, get: () => hidden })
+    Object.defineProperty(document, 'visibilityState', {
+      configurable: true,
+      get: () => (hidden ? 'hidden' : 'visible'),
+    })
+    document.dispatchEvent(new Event('visibilitychange'))
+  }, hidden)
+}
+
+test('hidden tabs leave connections free for the tab in use', async ({ page, context, kata }) => {
+  // A browser allows six HTTP/1.1 connections to one address.
+  const hiddenTabs = [page]
+  while (hiddenTabs.length < 6) hiddenTabs.push(await context.newPage())
+  for (const tab of hiddenTabs) {
+    const streaming = tab.waitForResponse((response) =>
+      response.url().includes('/api/v1/events/stream'),
+    )
+    await kata.launch(tab)
+    await streaming
+    await setTabHidden(tab, true)
+  }
+
+  const current = await context.newPage()
+  await kata.launch(current)
+  await current.getByRole('button', { name: 'New task' }).first().click()
+  const dialog = current.getByRole('dialog', { name: 'New task' })
+  await dialog.getByRole('textbox', { name: 'Quick capture' }).fill('Seventh tab task')
+  await dialog.getByRole('button', { name: 'Add', exact: true }).click()
+  await expect(current.getByRole('button', { name: /Seventh tab task/ })).toBeVisible()
 })
 
 test('a 412 refresh preserves the current checklist draft for explicit retry', async ({
@@ -54,9 +90,15 @@ test('daemon restart keeps an old draft visible but unsubmittable', async ({ pag
   await page.goto(`${kata.origin}/kata?issue=${issue.uid}`)
   await page.getByRole('button', { name: 'Add comment' }).click()
   await page.getByRole('textbox', { name: 'Comment' }).fill('Draft survives process restart')
+  // The controls can stay enabled throughout a reload. Wait for a snapshot
+  // fetched with the new session before checking the old draft.
+  const renewedSnapshot = page.waitForResponse(async (response) => {
+    if (!response.url().includes('/api/v1/ui/snapshot') || !response.ok()) return false
+    const session = response.request().headers()['x-kata-web-session']
+    return session !== credentials.session && session === (await storedCredentials(page)).session
+  })
   await kata.restart()
-  // Wait for the renewed session to restore writable authority, so the comment
-  // box is editable again and only the draft fence can keep the old draft back.
+  await renewedSnapshot
   await expect(page.getByRole('button', { name: 'New task' })).toBeEnabled()
   await expect(page.getByRole('textbox', { name: 'Comment' })).toBeEnabled()
   await expect(page.getByRole('textbox', { name: 'Comment' })).toHaveValue(
@@ -159,11 +201,43 @@ test('uncertain writes refresh authority before preserving an editable draft', a
   )
 })
 
-async function storedCredentials(page: import('@playwright/test').Page) {
-  return page.evaluate(() =>
-    JSON.parse(sessionStorage.getItem('kata.web.session.v1')!),
-  ) as Promise<{
-    session: string
-    csrf: string
-  }>
-}
+test('parked drafts survive reload and save against the refreshed revision', async ({
+  page,
+  kata,
+}) => {
+  const credentials = await kata.launch(page, '/kata?view=all-open')
+  const issue = await kata.seedIssue(page, credentials, {
+    title: 'Draft task',
+    body: 'Original description',
+  })
+  await page.reload()
+  await page.getByRole('button', { name: /Draft task/ }).focus()
+  await page.getByRole('button', { name: /Draft task/ }).press('Enter')
+  await page.getByRole('button', { name: 'Edit description' }).click()
+  await page.getByRole('textbox', { name: 'Edit description' }).fill('My description draft')
+  await page.getByRole('button', { name: 'Add comment' }).click()
+  await page.getByRole('textbox', { name: 'Comment' }).fill('My comment draft')
+
+  const external = await kata.request(
+    page,
+    credentials,
+    'PATCH',
+    `/api/v1/projects/${kata.projectID}/issues/${issue.short_id}`,
+    { actor: 'user-a', body: 'Someone else edited this' },
+    { 'If-Match': `"rev-${issue.revision}"` },
+  )
+  expect(external.ok()).toBe(true)
+  await page.reload()
+  await page.getByRole('button', { name: /Draft task/ }).focus()
+  await page.getByRole('button', { name: /Draft task/ }).press('Enter')
+  await expect(page.getByRole('textbox', { name: 'Edit description' })).toHaveValue(
+    'My description draft',
+  )
+  await expect(page.getByRole('textbox', { name: 'Comment' })).toHaveValue('My comment draft')
+  await page.getByRole('button', { name: 'Save', exact: true }).click()
+  await expect(page.getByRole('region', { name: 'Description' })).toContainText(
+    'My description draft',
+  )
+  await page.getByRole('button', { name: 'Add comment' }).click()
+  await expect(page.getByText('My comment draft', { exact: true })).toBeVisible()
+})

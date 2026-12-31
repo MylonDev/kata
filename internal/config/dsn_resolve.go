@@ -11,7 +11,7 @@ import (
 // KataDSN returns the effective database DSN honoring (in precedence order)
 // $KATA_DSN, $KATA_DB (legacy env override), [storage].dsn from
 // <KATA_HOME>/config.toml, and the <KATA_HOME>/kata.db default. The returned
-// string is whatever the user supplied: a bare path, sqlite:// DSN, or
+// string is a resolved DSN: a bare path, sqlite:// DSN, or
 // postgres:// DSN. Callers pass it directly to storeopen.Open. Shape
 // validation rejects unknown schemes and libpq query params on sqlite/bare
 // DSNs with credential-free errors; validation is shape-only and never dials.
@@ -31,19 +31,10 @@ import (
 // not dispatch on it.
 func KataDSN(ctx context.Context) (string, error) {
 	_ = ctx
-	if v := strings.TrimSpace(os.Getenv("KATA_DSN")); v != "" {
-		if err := validateDSN(v); err != nil {
-			return "", err
-		}
-		return v, nil
+	if v, err := ExplicitKataDSN(); err != nil || v != "" {
+		return v, err
 	}
-	if v := strings.TrimSpace(os.Getenv("KATA_DB")); v != "" {
-		if err := validateDSN(v); err != nil {
-			return "", err
-		}
-		return v, nil
-	}
-	storage, err := readStorageConfig()
+	storage, path, err := readStorageConfig()
 	if err != nil {
 		return "", err
 	}
@@ -51,7 +42,11 @@ func KataDSN(ctx context.Context) (string, error) {
 		if err := validateDSN(v); err != nil {
 			return "", err
 		}
-		return v, nil
+		dsn, err := configuredDSN(v)
+		if err != nil {
+			return "", fmt.Errorf("%s: %w", path, err)
+		}
+		return dsn, nil
 	}
 	home, err := KataHome()
 	if err != nil {
@@ -60,13 +55,28 @@ func KataDSN(ctx context.Context) (string, error) {
 	return filepath.Join(home, "kata.db"), nil
 }
 
+// ExplicitKataDSN returns the validated environment override, or an empty
+// string when neither KATA_DSN nor KATA_DB selects a database.
+func ExplicitKataDSN() (string, error) {
+	v := strings.TrimSpace(os.Getenv("KATA_DSN"))
+	if v == "" {
+		v = strings.TrimSpace(os.Getenv("KATA_DB"))
+	}
+	if v != "" {
+		if err := validateDSN(v); err != nil {
+			return "", err
+		}
+	}
+	return v, nil
+}
+
 // KataPostgresStorageConfig returns the Postgres-specific [storage.postgres]
 // settings with environment overrides applied. It uses the same narrow
 // [storage]-only reader as KataDSN so unrelated daemon settings cannot block a
 // direct storage operation.
 func KataPostgresStorageConfig(ctx context.Context) (PostgresStorageConfig, error) {
 	_ = ctx
-	storage, err := readStorageConfig()
+	storage, _, err := readStorageConfig()
 	if err != nil {
 		return PostgresStorageConfig{}, err
 	}
@@ -138,4 +148,27 @@ func firstPGOnlyQueryParam(dsn string) (string, bool) {
 		}
 	}
 	return "", false
+}
+
+// IsPostgresDSN reports whether the DSN uses a PostgreSQL scheme.
+func IsPostgresDSN(dsn string) bool {
+	return strings.HasPrefix(dsn, "postgres://") || strings.HasPrefix(dsn, "postgresql://")
+}
+
+func configuredDSN(dsn string) (string, error) {
+	if IsPostgresDSN(dsn) {
+		return dsn, nil
+	}
+	path, sqlite := strings.CutPrefix(dsn, "sqlite://")
+	path, err := expandHome(path)
+	if err != nil {
+		return "", fmt.Errorf("expand storage.dsn: %w", err)
+	}
+	if !filepath.IsAbs(path) {
+		return "", fmt.Errorf("storage.dsn must be an absolute path or start with ~/; if you already have a database, use the full path of its file")
+	}
+	if sqlite {
+		return "sqlite://" + path, nil
+	}
+	return path, nil
 }

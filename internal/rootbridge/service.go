@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"slices"
 	"strings"
 	"time"
@@ -14,6 +15,8 @@ import (
 )
 
 var (
+	// ErrUnsupportedKataField reports a field without a bridge codec.
+	ErrUnsupportedKataField = errors.New("unsupported Kata field")
 	// ErrExternalFieldNotFound reports an unknown external field selector.
 	ErrExternalFieldNotFound = errors.New("external field not found")
 	// ErrExternalFieldAmbiguous reports a selector that matches multiple fields.
@@ -59,20 +62,21 @@ func NewServiceWithEventSink(
 	reconcile ImmediateClaimedReconcileFunc,
 	eventSink func(db.Event),
 ) *Service {
-	return NewServiceWithEventSinkAndDefaultTimezone(store, registry, reconcile, eventSink, "")
+	return NewServiceWithEventSinkAndDefaultTimezone(store, registry, reconcile, eventSink, nil)
 }
 
 // NewServiceWithEventSinkAndDefaultTimezone constructs the lifecycle service
-// with the daemon's civil-time fallback for planning-field synchronization.
+// with the daemon's civil-time fallback for planning-field synchronization,
+// read at each operation. Nil means UTC.
 func NewServiceWithEventSinkAndDefaultTimezone(
 	store db.Storage,
 	registry *Registry,
 	reconcile ImmediateClaimedReconcileFunc,
 	eventSink func(db.Event),
-	defaultTimezone string,
+	defaultTimezone func() string,
 ) *Service {
 	codecs := fieldCodecs
-	if strings.TrimSpace(defaultTimezone) != "" {
+	if defaultTimezone != nil {
 		codecs = fieldCodecsForTimezone(defaultTimezone)
 	}
 	return &Service{
@@ -481,7 +485,7 @@ func (s *Service) UnmapField(ctx context.Context, connectorInstance, kataField s
 	connectorInstance = strings.TrimSpace(connectorInstance)
 	kataField = strings.TrimSpace(kataField)
 	if _, ok := s.fieldCodecs[kataField]; !ok {
-		return db.ExternalFieldMapping{}, fmt.Errorf("%w: unsupported Kata field", db.ErrExternalFieldMappingValidation)
+		return db.ExternalFieldMapping{}, s.unsupportedKataField(kataField)
 	}
 	if _, err := s.requireInstance(connectorInstance); err != nil {
 		return db.ExternalFieldMapping{}, err
@@ -824,4 +828,8 @@ func resolveExternalField(fields []connector.FieldDescriptor, selector string) (
 	default:
 		return connector.FieldDescriptor{}, fmt.Errorf("%w: display name %q", ErrExternalFieldAmbiguous, selector)
 	}
+}
+
+func (s *Service) unsupportedKataField(field string) error {
+	return fmt.Errorf("%w %q: use %s", ErrUnsupportedKataField, field, strings.Join(slices.Sorted(maps.Keys(s.fieldCodecs)), " or "))
 }

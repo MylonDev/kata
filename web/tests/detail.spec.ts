@@ -1,6 +1,36 @@
+import { commandWidthExcess } from './copy-command'
+import type { Page } from '@playwright/test'
+
 import { expect, test } from './fixtures'
 
 test.use({ trace: 'off' })
+
+test('fits the large attachment command to its text', async ({ page, kata }) => {
+  await page.setViewportSize({ width: 1920, height: 900 })
+  const credentials = await kata.launch(page)
+  const issue = await kata.seedIssue(page, credentials, {
+    title: 'Example file',
+    metadata: {
+      'attachment.01JB3Z6V2K8M4Q9T1X5W7Y0RNA': {
+        name: 'example.pdf',
+        media_type: 'application/pdf',
+        size: 101 * 1024 * 1024,
+        docbank_version: '6f1c2e8a-2222-4222-8222-222222222222',
+      },
+    },
+  })
+  await page.route('**/api/v1/ui/snapshot?*', async (route) => {
+    const response = await route.fetch()
+    if (response.status() !== 200) return route.fulfill({ response })
+    const snapshot = (await response.json()) as { capabilities: Record<string, unknown> }
+    snapshot.capabilities.attachments = true
+    return route.fulfill({ response, json: snapshot })
+  })
+  await page.goto(`${kata.origin}/kata?issue=${issue.uid}`)
+  const command = page.getByRole('button', { name: /^Copy download command for example.pdf:/ })
+  await expect(command).toBeVisible()
+  expect(Math.abs(await commandWidthExcess(command))).toBeLessThan(2)
+})
 
 test('detail editing and close reasons round-trip through live Kata authority', async ({
   page,
@@ -30,8 +60,14 @@ test('detail editing and close reasons round-trip through live Kata authority', 
     'Updated description',
   )
 
+  // A local session completes a task with nothing filled in.
   await page.getByRole('button', { name: 'Complete…' }).click()
   const dialog = page.getByRole('dialog', { name: 'Complete task' })
+  await dialog.getByRole('button', { name: 'Complete' }).click()
+  await expect(page.getByRole('button', { name: 'Reopen' })).toBeVisible()
+  await page.getByRole('button', { name: 'Reopen' }).click()
+
+  await page.getByRole('button', { name: 'Complete…' }).click()
   await dialog
     .getByLabel('Completion note')
     .fill('Completed the example workflow and confirmed the browser behavior works as intended.')
@@ -46,6 +82,45 @@ test('detail editing and close reasons round-trip through live Kata authority', 
   await wontDo.getByRole('radio', { name: /Won't do/ }).click()
   await wontDo.getByRole('button', { name: 'Complete' }).click()
   await expect(page.getByRole('button', { name: 'Reopen' })).toBeVisible()
+
+  // A refusal shows in the form, over the page.
+  await page.getByRole('button', { name: 'Reopen' }).click()
+  await page.getByRole('button', { name: 'Complete…' }).click()
+  await dialog.getByLabel('Evidence type').selectOption('commit')
+  await dialog.getByLabel('Evidence value').fill('fixed')
+  await dialog.getByRole('button', { name: 'Complete' }).click()
+  await expect(dialog.getByRole('alert')).toContainText('commit')
+})
+
+test('a duplicate close finds its target by title from the keyboard', async ({ page, kata }) => {
+  const credentials = await kata.launch(page)
+  const target = await kata.seedIssue(page, credentials, { title: 'Canonical example task' })
+  const source = await kata.seedIssue(page, credentials, { title: 'Repeated example task' })
+  await page.goto(`${kata.origin}/kata?issue=${source.uid}`)
+  await page.getByRole('button', { name: 'Complete…' }).click()
+  const dialog = page.getByRole('dialog', { name: 'Complete task' })
+  await dialog.getByRole('radio', { name: /Duplicate/ }).click()
+
+  const picker = dialog.getByRole('button', { name: /^Target issue/ })
+  const search = dialog.getByRole('combobox', { name: 'Target issue' })
+  const option = dialog.getByRole('option', { name: /Canonical example task/ })
+  await picker.press('ArrowDown')
+  await search.fill('Canonical')
+  await expect(option).toBeVisible()
+  await search.press('Enter')
+  await expect(picker).toHaveAccessibleName(
+    `Target issue: example-project#${target.short_id} Canonical example task`,
+  )
+  await dialog
+    .getByLabel('Completion note')
+    .fill('The canonical example task already tracks this work.')
+  await dialog.getByRole('button', { name: 'Complete' }).click()
+  await expect(page.getByRole('button', { name: 'Reopen' })).toBeVisible()
+
+  await page.reload()
+  await expect(page.getByRole('region', { name: 'Task detail' })).toContainText(
+    `Duplicate of ${target.uid}`,
+  )
 })
 
 test('comments, links, checklist, and history update without API fan-out', async ({
@@ -77,3 +152,91 @@ test('comments, links, checklist, and history update without API fan-out', async
   await expect(page.getByRole('region', { name: 'Links' })).toContainText(peer.short_id)
   await expect(page.getByRole('heading', { name: 'History' })).toBeVisible()
 })
+
+test.describe('on a phone', () => {
+  test.use({ viewport: { width: 390, height: 844 }, isMobile: true, hasTouch: true })
+
+  test("gives a file's failure the row's full width and keeps its command on one line", async ({
+    page,
+    kata,
+  }) => {
+    const credentials = await kata.launch(page)
+    const issue = await kata.seedIssue(page, credentials, {
+      title: 'Example file',
+      metadata: { [`attachment.${fileA}`]: fileEntry('diagram.png') },
+    })
+    await failAttachments(
+      page,
+      'docbank_hub_not_configured',
+      "run `kata docbank setup` on the project's root hub",
+    )
+    await page.goto(`${kata.origin}/kata?issue=${issue.uid}`)
+    await page.getByRole('button', { name: 'Preview diagram.png' }).click()
+    const failure = page.getByRole('alert').filter({ hasText: "The project's hub" })
+    await expect(failure).toBeVisible()
+    const row = (await page.locator(`[id="kata-attachment-${fileA}"]`).boundingBox())!
+    const box = (await failure.boundingBox())!
+    expect(box.width).toBeGreaterThan(row.width - 2)
+    const command = page.locator('code', { hasText: 'kata docbank setup' })
+    // Wherever the sentence wraps, it wraps around the command.
+    for (const width of [320, 375, 430]) {
+      await page.setViewportSize({ width, height: 844 })
+      expect(await command.evaluate((node) => node.getClientRects().length), `at ${width}px`).toBe(
+        1,
+      )
+    }
+  })
+})
+
+test("sets a file's failure apart from the next file", async ({ page, kata }) => {
+  const credentials = await kata.launch(page)
+  const issue = await kata.seedIssue(page, credentials, {
+    title: 'Example files',
+    metadata: {
+      [`attachment.${fileA}`]: fileEntry('diagram.png'),
+      [`attachment.${fileB}`]: fileEntry('release-notes.png'),
+    },
+  })
+  await failAttachments(
+    page,
+    'docbank_hub_not_configured',
+    "run `kata docbank setup` on the project's root hub",
+  )
+  await page.goto(`${kata.origin}/kata?issue=${issue.uid}`)
+  const files = page.locator('[id^="kata-attachment-"]')
+  const [file, next] = [files.first(), files.nth(1)]
+  await file.getByRole('button', { name: /^Preview/ }).click()
+  const failure = (await file
+    .locator(':scope > *', { hasText: /hub isn't connected/ })
+    .boundingBox())!
+  const name = (await file.locator('.file-name').boundingBox())!
+  const row = (await file.boundingBox())!
+  const below = (await next.boundingBox())!
+  expect(below.y - (row.y + row.height)).toBeGreaterThan(failure.y - (name.y + name.height))
+})
+
+const fileA = '01JB3Z6V2K8M4Q9T1X5W7Y0RNA'
+const fileB = '01JB3Z6V2K8M4Q9T1X5W7Y0RNB'
+
+function fileEntry(name: string) {
+  return {
+    name,
+    media_type: 'image/png',
+    size: 146,
+    docbank_version: '6f1c2e8a-2222-4222-8222-222222222222',
+  }
+}
+
+// Turns attachments on and fails every file read with the given error.
+async function failAttachments(page: Page, code: string, hint: string): Promise<void> {
+  await page.route('**/api/v1/ui/snapshot?*', async (route) => {
+    const response = await route.fetch()
+    if (response.status() !== 200) return route.fulfill({ response })
+    const snapshot = (await response.json()) as { capabilities: Record<string, unknown> }
+    snapshot.capabilities.attachments = true
+    return route.fulfill({ response, json: snapshot })
+  })
+  await page.route('**/attachments/*/content', (route) =>
+    route.fulfill({ status: 503, json: { error: { code, hint } } }),
+  )
+}

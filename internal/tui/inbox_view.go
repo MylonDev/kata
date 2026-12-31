@@ -1,11 +1,10 @@
 package tui
 
 import (
-	"context"
 	"encoding/json/v2"
-	"time"
 
 	tea "charm.land/bubbletea/v2"
+	"go.kenn.io/kata/internal/tui/tuiclient"
 	"go.kenn.io/kit/tui/splitlayout"
 )
 
@@ -21,7 +20,7 @@ type inboxReturnState struct {
 type inboxProjectLoadedMsg struct {
 	connGen uint64
 	attempt uint64
-	project ProjectSummary
+	project tuiclient.ProjectSummary
 	found   bool
 	err     error
 }
@@ -43,7 +42,7 @@ func (m Model) lookupInboxProject() (Model, tea.Cmd) {
 	m.inboxPending = true
 	api, connGen, attempt := m.api, m.connGen, m.inboxAttempt
 	return m, func() tea.Msg {
-		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		ctx, cancel := tuiclient.RequestContext(api)
 		defer cancel()
 		projects, err := api.ListProjects(ctx)
 		project, found := designatedInboxProject(projects)
@@ -62,17 +61,17 @@ func jsonString(raw []byte) string {
 
 // isInboxProject reports whether the project's role metadata designates it as
 // the Inbox, the way the Inbox lookup reads it.
-func isInboxProject(p ProjectSummary) bool {
+func isInboxProject(p tuiclient.ProjectSummary) bool {
 	return jsonString(p.Metadata.Role) == "inbox"
 }
 
-func designatedInboxProject(projects []ProjectSummary) (ProjectSummary, bool) {
+func designatedInboxProject(projects []tuiclient.ProjectSummary) (tuiclient.ProjectSummary, bool) {
 	for _, project := range projects {
 		if project.ID > 0 && isInboxProject(project) {
 			return project, true
 		}
 	}
-	return ProjectSummary{}, false
+	return tuiclient.ProjectSummary{}, false
 }
 
 func (m Model) handleInboxProjectLoaded(msg inboxProjectLoadedMsg) (Model, tea.Cmd) {
@@ -90,13 +89,11 @@ func (m Model) handleInboxProjectLoaded(msg inboxProjectLoadedMsg) (Model, tea.C
 		return m.inboxNotice("No Inbox project designated")
 	}
 	m.inboxReturn = &inboxReturnState{scope: m.scope, list: m.list, detail: m.detail, view: m.view, prevView: m.prevView, focus: m.focus}
-	actor := m.list.actor
 	m.scopeGen++
 	m.scope = scope{projectID: msg.project.ID, projectName: msg.project.Name, inbox: true,
 		scopeGen:      m.scopeGen,
 		homeProjectID: m.scope.homeProjectID, homeProjectName: m.scope.homeProjectName}
-	m.list = newListModel()
-	m.list.actor = actor
+	m.list = m.resetListModel()
 	m.list.inboxOnly = true
 	m.list.viewMode = issueListViewFlat
 	m.detail = newDetailModel()
@@ -124,7 +121,11 @@ func (m Model) leaveInbox() (Model, tea.Cmd) {
 	m.scopeGen++
 	previous.scope.scopeGen = m.scopeGen
 	m.scope, m.list, m.detail = previous.scope, previous.list, previous.detail
+	// The saved list may hold an ask whose answer is now dropped.
+	m.list.ranked = m.list.ranked.discardInFlight()
 	m.view, m.prevView, m.focus = previous.view, previous.prevView, previous.focus
+	// The connection row may have changed while the Inbox was open.
+	m.detail = m.applyDetailViewportCache(m.detail)
 	m.cache.drop()
 	m.pendingRefetch = false
 	m.nextDetailFollowGen++

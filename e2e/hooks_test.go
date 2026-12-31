@@ -21,30 +21,13 @@ import (
 	"time"
 
 	"github.com/stretchr/testify/require"
-	"go.kenn.io/kata/internal/config"
 	kitdaemon "go.kenn.io/kit/daemon"
+
+	"go.kenn.io/kata/internal/config"
+	"go.kenn.io/kata/internal/testfix"
 )
 
-// safeBuffer is a bytes.Buffer guarded by a mutex. os/exec writes the
-// child's stderr from a background goroutine, while the test reads
-// String() for failure messages — concurrent access without locking
-// trips the race detector.
-type safeBuffer struct {
-	mu  sync.Mutex
-	buf bytes.Buffer
-}
-
-func (b *safeBuffer) Write(p []byte) (int, error) {
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	return b.buf.Write(p)
-}
-
-func (b *safeBuffer) String() string {
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	return b.buf.String()
-}
+type safeBuffer = testfix.SyncBuffer
 
 // TestE2E_Hooks_IssueCreatedTriggersHook spawns a real `kata daemon`
 // subprocess, drops a hooks.toml that runs a tiny shell script writing
@@ -308,7 +291,7 @@ func pingDaemon(client *http.Client) bool {
 }
 
 // newUnixTransport builds an *http.Transport whose DialContext targets
-// a Unix socket. Mirrors cmd/kata/client.go's helper of the same name.
+// a Unix socket. Mirrors internal/cli/client.go's helper of the same name.
 func newUnixTransport(path string) *http.Transport {
 	return &http.Transport{
 		DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {

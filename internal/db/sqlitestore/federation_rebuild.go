@@ -7,6 +7,7 @@ import (
 	"slices"
 
 	"go.kenn.io/kata/internal/db"
+	"go.kenn.io/kata/internal/db/crondb"
 )
 
 type preparedFederationRebuildProject struct {
@@ -190,8 +191,8 @@ func (d *Store) prepareFederationRebuild(ctx context.Context, projectID int64) (
 	return result, nil
 }
 
-func (d *Store) applyFederationRebuild(ctx context.Context, prepared preparedFederationRebuild) error {
-	return d.withFederationMaterialization(ctx, func(ctx context.Context, tx *sql.Tx) error {
+func (d *Store) applyFederationRebuildRematch(ctx context.Context, prepared preparedFederationRebuild, rematchUIDs []string) error {
+	return d.withFederationMaterializationRematch(ctx, rematchUIDs, func(ctx context.Context, tx *sql.Tx) error {
 		stamp, err := federationEventStamp(ctx, tx, 0, nil, prepared.moveUIDs)
 		if err != nil {
 			return err
@@ -200,7 +201,7 @@ func (d *Store) applyFederationRebuild(ctx context.Context, prepared preparedFed
 			return errStaleFederationPreparation
 		}
 		for _, p := range prepared.projects {
-			if err := db.LockCronProject(ctx, tx, p.id); err != nil {
+			if err := crondb.LockCronProject(ctx, tx, p.id); err != nil {
 				return err
 			}
 			if err := checkFullPullPreparation(ctx, tx, p.id, p.materialization); err != nil {
@@ -233,13 +234,14 @@ func (d *Store) applyFederationRebuild(ctx context.Context, prepared preparedFed
 			}
 		}
 
-		validator := db.NewCronReplayValidator(tx, false)
+		validator := crondb.NewCronReplayValidator(tx, false)
+		bumped := map[int64]struct{}{}
 		for i := range prepared.projects {
 			p := prepared.projects[(i+1)%len(prepared.projects)]
 			m := p.materialization
 			m.linkProjects = nil
 			m.staleIssues = nil
-			if err := m.apply(ctx, tx, p.id, validator); err != nil {
+			if err := m.applyWithBumped(ctx, tx, p.id, validator, bumped); err != nil {
 				return err
 			}
 			if len(p.moved.Issues) > 0 {
@@ -248,7 +250,7 @@ func (d *Store) applyFederationRebuild(ctx context.Context, prepared preparedFed
 				if err := moved.prepareRows(ctx, tx, p.id, scope); err != nil {
 					return err
 				}
-				if err := moved.apply(ctx, tx, p.id, validator); err != nil {
+				if err := moved.applyWithBumped(ctx, tx, p.id, validator, bumped); err != nil {
 					return err
 				}
 			}
@@ -273,7 +275,7 @@ func (d *Store) applyFederationRebuild(ctx context.Context, prepared preparedFed
 			if err != nil {
 				return err
 			}
-			if err := reconcileFederatedLinkRows(ctx, tx, m.links, ids, rows); err != nil {
+			if err := reconcileFederatedLinkRows(ctx, tx, m.links, ids, rows, bumped); err != nil {
 				return err
 			}
 		}

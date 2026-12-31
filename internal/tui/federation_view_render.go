@@ -11,6 +11,9 @@ import (
 	"charm.land/lipgloss/v2"
 	"go.kenn.io/kata/internal/api"
 	hubfederation "go.kenn.io/kata/internal/federation"
+	"go.kenn.io/kata/internal/federation/joincommand"
+	"go.kenn.io/kata/internal/tui/tuiclient"
+	"go.kenn.io/kit/tui/termtext"
 )
 
 const (
@@ -317,10 +320,18 @@ func renderFederationResult(m Model) string {
 		"hub URL: "+sanitizeForLine(result.HubURL),
 		fmt.Sprintf("hub project ID: %d", result.Metadata.ProjectID),
 		"hub project UID: "+sanitizeForLine(emptyDash(result.Metadata.ProjectUID)),
-		"",
-		renderAuxiliaryFooter(m, "[enter] list  [esc] list"),
 	)
-	return strings.Join(body, "\n")
+	moved := result.Replica.MovedIssues
+	if len(moved) == 0 {
+		body = append(body, "", renderAuxiliaryFooter(m, "[enter] list  [esc] list"))
+		return strings.Join(body, "\n")
+	}
+	body = append(body, fmt.Sprintf("not synced, private (%d):", len(moved)))
+	for _, issue := range moved {
+		body = append(body, "  "+sanitizeForLine(issue.ProjectName+"#"+issue.ShortID+"  "+issue.Title))
+	}
+	footer := strings.Split(renderAuxiliaryFooter(m, "[↑↓] scroll  [enter] list  [esc] list"), "\n")
+	return renderFederationScrollBody(m, append(body, ""), footer)
 }
 
 func renderFederationLeaveResult(m Model) string {
@@ -377,7 +388,7 @@ func renderFederationRecovery(m Model) string {
 	// The token guess is only a plausible explanation for auth failures (or
 	// when no specific error was captured); blaming the token for a 409 sends
 	// the operator chasing the wrong problem.
-	var apiErr *APIError
+	var apiErr *tuiclient.APIError
 	if recovery.Err == nil || (errors.As(recovery.Err, &apiErr) &&
 		(apiErr.Status == http.StatusUnauthorized || apiErr.Status == http.StatusForbidden)) {
 		body = append(body, "the hub enrollment may be single-use, expired, revoked, or invalidated")
@@ -431,14 +442,14 @@ func appendFederationOpErr(body []string, m Model) []string {
 	return append(body, "", errorStyle.Render(sanitizeForLine(m.federation.op.err.Error())))
 }
 
-func federationDefaultHubProjectLabel(draft federationDraft, hubProjects []ProjectSummary) string {
+func federationDefaultHubProjectLabel(draft federationDraft, hubProjects []tuiclient.ProjectSummary) string {
 	if _, ok := hubProjectByName(hubProjects, draft.SpokeProjectName); ok {
 		return fmt.Sprintf("use existing hub project %q; enable federation if needed", draft.SpokeProjectName)
 	}
 	return fmt.Sprintf("create hub project %q and enable federation", draft.SpokeProjectName)
 }
 
-func federationBrowseHubProjectLabel(project ProjectSummary) string {
+func federationBrowseHubProjectLabel(project tuiclient.ProjectSummary) string {
 	return fmt.Sprintf("%d %s", project.ID, project.Name)
 }
 
@@ -509,7 +520,7 @@ func federationRecoveryCommandString(cmd federationRecoveryCommand) string {
 	if cmd.AdoptExisting {
 		parts = append(parts, "--adopt-existing")
 	}
-	return strings.Join(parts, " ")
+	return joincommand.WithCertificate(strings.Join(parts, " "), cmd.Certificate)
 }
 
 func shellWord(s string) string {
@@ -527,11 +538,11 @@ func shellWord(s string) string {
 }
 
 type federationVisibleRow struct {
-	row   FederationProjectStatus
+	row   tuiclient.FederationProjectStatus
 	index int
 }
 
-func clipFederationRows(rows []FederationProjectStatus, cursor, budget int) []federationVisibleRow {
+func clipFederationRows(rows []tuiclient.FederationProjectStatus, cursor, budget int) []federationVisibleRow {
 	if budget <= 0 || len(rows) == 0 {
 		return nil
 	}
@@ -598,7 +609,7 @@ func federationDaemonEndpoint(target daemonTarget) string {
 	return daemonEndpoint(target)
 }
 
-func federationAuthDisplay(target daemonTarget, auth AuthInfo) string {
+func federationAuthDisplay(target daemonTarget, auth tuiclient.AuthInfo) string {
 	base := federationAuthBase(target, auth)
 	actor := strings.TrimSpace(auth.Actor)
 	if actor != "" {
@@ -621,7 +632,7 @@ func federationAuthDisplay(target daemonTarget, auth AuthInfo) string {
 	}
 }
 
-func federationAuthBase(target daemonTarget, auth AuthInfo) string {
+func federationAuthBase(target daemonTarget, auth tuiclient.AuthInfo) string {
 	kind := strings.TrimSpace(auth.Kind)
 	switch kind {
 	case "db_token", "static_token", "bootstrap":
@@ -637,7 +648,7 @@ func renderFederationHeader(width int) string {
 	return federationRowLayout("Project", "Hub", "Actor", "Push", "Pending", "Sync", "Badges", width, false)
 }
 
-func renderFederationRow(row FederationProjectStatus, highlight bool, width int) string {
+func renderFederationRow(row tuiclient.FederationProjectStatus, highlight bool, width int) string {
 	push := "off"
 	if row.PushEnabled {
 		push = "push"
@@ -692,7 +703,7 @@ func federationRowLayout(project, hub, actor, push, pending, sync, badges string
 	return line
 }
 
-func federationBadges(row FederationProjectStatus) string {
+func federationBadges(row tuiclient.FederationProjectStatus) string {
 	badges := []string{}
 	if row.AllowInsecure {
 		badges = append(badges, "insecure")
@@ -712,7 +723,7 @@ func federationBadges(row FederationProjectStatus) string {
 	return strings.Join(badges, ",")
 }
 
-func federationFooter(row FederationProjectStatus, width int) string {
+func federationFooter(row tuiclient.FederationProjectStatus, width int) string {
 	text := fmt.Sprintf("hub %s/project %d · actor %s · credential %s",
 		sanitizeForLine(row.HubURL),
 		row.HubProjectID,
@@ -722,7 +733,7 @@ func federationFooter(row FederationProjectStatus, width int) string {
 	return truncate(text, width)
 }
 
-func renderFederationDetail(m Model, rows []FederationProjectStatus, cursor int) string {
+func renderFederationDetail(m Model, rows []tuiclient.FederationProjectStatus, cursor int) string {
 	body := []string{
 		titleStyle.Render("kata / federation"),
 		subtleStyle.Render(federationHeaderLine(m)),
@@ -737,6 +748,10 @@ func renderFederationDetail(m Model, rows []FederationProjectStatus, cursor int)
 		return strings.Join(fitFederationLines(body, m.height), "\n")
 	}
 	row := rows[cursor]
+	if row.LastError != nil {
+		body = append(body, termtext.Wrap("last error: "+formatOptionalError(row), max(1, m.width))...)
+		body = append(body, "")
+	}
 	if row.Embedding != nil {
 		body = append(body, federationEmbeddingLines(row.Embedding, m.width)...)
 		body = append(body, "")
@@ -777,11 +792,53 @@ func renderFederationDetail(m Model, rows []FederationProjectStatus, cursor int)
 		"last pull success: "+formatOptionalTime(row.LastPullSuccessAt),
 		"last push success: "+formatOptionalTime(row.LastPushSuccessAt),
 		"last sync success: "+formatOptionalTime(row.LastSuccessfulSyncAt),
-		"last error: "+formatOptionalError(row),
-		"",
-		renderAuxiliaryFooter(m, "[esc] back  [r] refresh  [q] quit  [?] help"),
 	)
-	return strings.Join(fitFederationLines(body, m.height), "\n")
+	if row.LastError == nil {
+		body = append(body, "last error: "+formatOptionalError(row))
+	}
+	body = append(body, "")
+	footerText := "[↑↓] scroll  [esc] back  [r] refresh  [q] quit  [?] help"
+	if m.width > 0 && m.width < 60 {
+		footerText = "[↑↓] scroll  [esc] back\n[r] refresh  [q] quit  [?] help"
+	}
+	footer := strings.Split(renderAuxiliaryFooter(m, footerText), "\n")
+	return renderFederationScrollBody(m, body, footer)
+}
+
+// renderFederationScrollBody fits a detail or result screen to the window.
+func renderFederationScrollBody(m Model, body, footer []string) string {
+	if m.height <= 0 {
+		return renderFederationDetailWindow(body, footer, m.height, m.federation.detailScroll)
+	}
+	if m.height == 1 {
+		return body[0]
+	}
+	// The tab header replaces the title row, so scroll only the rows below it.
+	return body[0] + "\n" + renderFederationDetailWindow(body[1:], footer, m.height-1, m.federation.detailScroll)
+}
+
+func renderFederationDetailWindow(body, footer []string, height, offset int) string {
+	if height <= 0 || len(body)+len(footer) <= height {
+		return strings.Join(append(body, footer...), "\n")
+	}
+	if len(footer) >= height {
+		return strings.Join(footer[len(footer)-height:], "\n")
+	}
+	// Keep one readable row ahead of the "..." marker when the window is tiny.
+	budget, ellipsis := height-len(footer)-1, true
+	if budget < 1 {
+		budget, ellipsis = height-len(footer), false
+	}
+	start := min(max(0, offset), max(0, len(body)-budget))
+	end := min(len(body), start+budget)
+	visible := append([]string(nil), body[start:end]...)
+	if ellipsis && end < len(body) {
+		visible = append(visible, subtleStyle.Render("..."))
+	}
+	for len(visible)+len(footer) < height {
+		visible = append(visible, "")
+	}
+	return strings.Join(append(visible, footer...), "\n")
 }
 
 func federationEmbeddingLines(status *api.FederationEmbeddingStatus, width int) []string {
@@ -831,7 +888,7 @@ func formatOptionalTime(t *time.Time) string {
 	return t.UTC().Format("2006-01-02 15:04:05Z")
 }
 
-func formatOptionalError(row FederationProjectStatus) string {
+func formatOptionalError(row tuiclient.FederationProjectStatus) string {
 	if row.LastError == nil {
 		return "-"
 	}

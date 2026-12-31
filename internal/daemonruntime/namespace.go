@@ -10,10 +10,12 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
-	"regexp"
 
 	"go.kenn.io/kata/internal/config"
+	"go.kenn.io/kata/internal/lazyre"
 )
+
+var storageIDPattern = lazyre.New(`^[0-9a-f]{12}$`)
 
 // Namespace bundles per-dbhash directories used by daemon runtime files and
 // (on Unix) the listening socket.
@@ -53,6 +55,21 @@ func NewNamespace() (*Namespace, error) {
 	}, nil
 }
 
+// TypedDataDir is the folder beside dataDir named by the hash of the SQLite
+// database path as typed. Daemons and apps built before links were followed
+// use it for runtime records. It is empty for PostgreSQL and when following
+// links doesn't change the hash.
+func TypedDataDir(dataDir, dsn string) string {
+	if config.IsPostgresDSN(dsn) {
+		return ""
+	}
+	typed := config.TypedDBHash(dsn)
+	if typed == config.DBHash(dsn) {
+		return ""
+	}
+	return filepath.Join(filepath.Dir(dataDir), typed)
+}
+
 // socketParent returns the per-dbhash socket directory, preferring
 // $XDG_RUNTIME_DIR and falling back to $TMPDIR (or os.TempDir) under
 // kata-<userTag>/<dbhash>. userTag is the numeric uid on Unix and a
@@ -82,7 +99,7 @@ func (n *Namespace) EnsureDirs() error {
 // NewNamespaceForHome derives a selected profile namespace without consulting
 // the current home's storage configuration or creating directories.
 func NewNamespaceForHome(home, storageID string) (*Namespace, error) {
-	if !filepath.IsAbs(home) || !regexp.MustCompile(`^[0-9a-f]{12}$`).MatchString(storageID) {
+	if !filepath.IsAbs(home) || !storageIDPattern.MatchString(storageID) {
 		return nil, fmt.Errorf("local profile namespace requires an absolute home and a valid storage identity")
 	}
 	return &Namespace{DBHash: storageID, DataDir: filepath.Join(home, "runtime", storageID), SocketDir: socketParent(storageID)}, nil

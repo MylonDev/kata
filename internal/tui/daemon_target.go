@@ -7,10 +7,12 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"slices"
 	"strings"
 
 	"go.kenn.io/kata/internal/client"
 	"go.kenn.io/kata/internal/config"
+	"go.kenn.io/kata/internal/tui/tuiclient"
 )
 
 type daemonTarget struct {
@@ -28,7 +30,7 @@ type daemonTarget struct {
 }
 
 type daemonConnection struct {
-	api      *Client
+	api      *tuiclient.Client
 	sseHC    *http.Client
 	endpoint string
 	target   daemonTarget
@@ -48,6 +50,7 @@ var (
 	ensureResolvedForTUI           = client.EnsureResolvedInWorkspaceForTUI
 	ensureLocalRunningTargetForTUI = client.EnsureLocalRunningTarget
 	ensureResolvedNamedForTUI      = client.EnsureResolvedNamed
+	ensureDefaultLocalForTUI       = client.EnsureResolvedDefaultLocal
 	normalizeRemoteURLForTUI       = func(v string, allowInsecure bool) (string, error) {
 		return client.NormalizeRemoteURL(v, allowInsecure)
 	}
@@ -78,11 +81,23 @@ func daemonTargetsFromConfig(daemons []config.CatalogDaemonConfig) []daemonTarge
 			TokenFile: d.TokenFile,
 			TokenEnv:  d.TokenEnv,
 			resolved: client.ResolvedDaemon{
-				Token: d.Token, AllowInsecure: d.AllowInsecure,
+				Token: d.Token, AllowInsecure: d.AllowInsecure, Transport: d.Transport,
 			},
 		})
 	}
 	return out
+}
+
+// withDefaultLocalTarget keeps the default local daemon in the picker when the
+// TUI starts on it implicitly and no catalog entry leads back to it. The added
+// target is Implicit and Local: it has no catalog entry to resolve by name.
+func withDefaultLocalTarget(targets []daemonTarget, cfg *config.DaemonConfig) []daemonTarget {
+	if cfg.ActiveDaemon != "" || len(targets) == 0 ||
+		slices.ContainsFunc(targets, func(t daemonTarget) bool { return t.Local && t.Home == "" }) {
+		return targets
+	}
+	name := config.LocalFallbackDaemon(cfg.Daemons).Name
+	return append(targets, daemonTarget{Name: name, Local: true, Implicit: true})
 }
 
 func activeDaemonTarget(targets []daemonTarget, active string) (daemonTarget, bool) {
@@ -107,13 +122,14 @@ func bootDaemonConnection(ctx context.Context, opts Options) (daemonConnection, 
 		return daemonConnection{}, err
 	}
 	catalog := daemonTargetsWithLaunchSelectors(
-		daemonTargetsFromConfig(cfg.Daemons), opts,
+		withDefaultLocalTarget(daemonTargetsFromConfig(cfg.Daemons), cfg), opts,
 	)
 	targetName := ""
 	if strings.TrimSpace(opts.DaemonName) != "" {
 		targetName = strings.TrimSpace(opts.DaemonName)
 	}
-	target, ok := activeDaemonTarget(catalog, targetName)
+	// The added local row is picker-only; --daemon names configured entries.
+	target, ok := activeDaemonTarget(catalog[:len(cfg.Daemons)], targetName)
 	if !ok {
 		if targetName != "" {
 			return daemonConnection{}, fmt.Errorf("daemon %q is not in daemon catalog", targetName)
@@ -160,17 +176,21 @@ func connectImplicitDaemonTarget(
 	}
 	target := implicitDaemonTarget(resolved.BaseURL)
 	target.resolved = resolved
+	if resolved.ConfiguredRemote() {
+		target.Local = false
+		target.URL = resolvedDaemonTargetURL(resolved)
+	}
 	if resolved.Name != "" {
 		target.Name = resolved.Name
 		target.Implicit = false
 	}
 	if resolved.LocalProfile != nil {
-		target.Local = true
 		target.Home = resolved.LocalProfile.Home
-		target.URL = ""
 	}
-	target.workspaceStart = workspaceStart
-	target.skipInitialScope = skipInitialScope
+	if resolved.LocalProfile != nil || resolved.Source == client.DaemonSourceLocalRuntime {
+		target.Local, target.URL = true, ""
+	}
+	target.workspaceStart, target.skipInitialScope = workspaceStart, skipInitialScope
 	return connectResolvedDaemonTarget(ctx, target, resolved.BaseURL)
 }
 
@@ -184,7 +204,7 @@ func initialScopeDirective(opts Options) (string, bool, error) {
 }
 
 func connectDaemonTarget(ctx context.Context, target daemonTarget) (daemonConnection, error) {
-	resolved, err := ensureResolvedNamedForTUI(ctx, target.Name)
+	resolved, err := resolveDaemonTarget(ctx, target)
 	if err != nil {
 		return daemonConnection{}, err
 	}
@@ -192,9 +212,18 @@ func connectDaemonTarget(ctx context.Context, target daemonTarget) (daemonConnec
 	if target.Local {
 		target.URL = ""
 	} else {
-		target.URL = resolved.BaseURL
+		target.URL = resolvedDaemonTargetURL(resolved)
 	}
 	return connectResolvedDaemonTarget(ctx, target, resolved.BaseURL)
+}
+
+// resolveDaemonTarget reaches a picker entry. The added local entry is not in
+// the catalog, so it resolves to the current home's default daemon.
+func resolveDaemonTarget(ctx context.Context, target daemonTarget) (client.ResolvedDaemon, error) {
+	if target.Local && target.Implicit {
+		return ensureDefaultLocalForTUI(ctx)
+	}
+	return ensureResolvedNamedForTUI(ctx, target.Name)
 }
 
 func connectResolvedDaemonTarget(ctx context.Context, target daemonTarget, endpoint string) (daemonConnection, error) {
@@ -206,16 +235,23 @@ func connectResolvedDaemonTarget(ctx context.Context, target daemonTarget, endpo
 	if err != nil {
 		return daemonConnection{}, err
 	}
-	c := NewClient(endpoint, hc)
+	c := tuiclient.NewClient(endpoint, hc)
 	if key := client.TelemetryTargetKey(target.resolved); key != "" {
-		c.telemetryTarget = key
+		c.TelemetryTarget = key
 	}
-	if target.resolved.LocalProfile != nil {
+	if target.resolved.ConfiguredRemote() {
+		// A configured socket shares UnixBase with local discovery, but never
+		// authorizes recovery against the current home's daemon.
+		c.SetReconnect(nil)
+	} else if target.resolved.LocalProfile != nil {
 		transports := shareLocalProfileTransports(target, hc, sseHC)
-		c.setLocalHTTPClientRefresh(transports.refreshAPI)
+		c.SetReconnect(transports.refreshAPI)
 	} else if endpoint == client.UnixBase {
-		c.setLocalHTTPClientRefresh(localHTTPClientRefreshForTarget(endpoint, target))
+		c.SetReconnect(localHTTPClientRefreshForTarget(endpoint, target))
 	}
+	// Scope resolution can read project counts. Replay edits from before
+	// that read, including when switching to another daemon.
+	eventID := c.CurrentEventID(ctx)
 	var bi bootInit
 	if !target.skipInitialScope {
 		startPath := target.workspaceStart
@@ -231,6 +267,7 @@ func connectResolvedDaemonTarget(ctx context.Context, target daemonTarget, endpo
 			return daemonConnection{}, err
 		}
 	}
+	bi.eventID = eventID
 	return daemonConnection{
 		api:      c,
 		sseHC:    sseHC,
@@ -241,11 +278,11 @@ func connectResolvedDaemonTarget(ctx context.Context, target daemonTarget, endpo
 }
 
 func daemonTargetUsesRemoteFilesystem(target daemonTarget, endpoint string) bool {
-	if target.Local || endpoint == client.UnixBase {
-		return false
-	}
 	if target.resolved.ConfiguredRemote() {
 		return true
+	}
+	if target.Local || endpoint == client.UnixBase {
+		return false
 	}
 	if !target.Implicit {
 		return true
@@ -269,7 +306,7 @@ func localHTTPClientRefreshForTarget(
 				return nil, err
 			}
 			refreshedTarget.resolved = resolved
-		} else if target.Local || endpoint == client.UnixBase {
+		} else if !target.resolved.ConfiguredRemote() && (target.Local || endpoint == client.UnixBase) {
 			running, err := ensureLocalRunningTargetForTUI(ctx)
 			if err != nil {
 				return nil, err
@@ -278,6 +315,15 @@ func localHTTPClientRefreshForTarget(
 		}
 		return newHTTPClientForTUI(ctx, refreshedTarget.resolved.BaseURL, refreshedTarget, clientOptsNormal)
 	}
+}
+
+// resolvedDaemonTargetURL is display/switch identity, not an HTTP request base.
+// All Unix transports share the latter, so it cannot identify a socket.
+func resolvedDaemonTargetURL(resolved client.ResolvedDaemon) string {
+	if resolved.UnixSocket != "" {
+		return "unix://" + resolved.UnixSocket
+	}
+	return resolved.BaseURL
 }
 
 func implicitDaemonTarget(endpoint string) daemonTarget {
@@ -308,5 +354,5 @@ func optsForKind(kind clientOptsKind) client.Opts {
 	if kind == clientOptsSSE {
 		return client.Opts{ResponseHeaderTimeout: client.SSEHandshakeTimeout}
 	}
-	return client.Opts{Timeout: defaultHTTPTimeout}
+	return client.Opts{Timeout: tuiclient.HTTPTimeout()}
 }

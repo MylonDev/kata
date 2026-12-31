@@ -12,6 +12,7 @@ import (
 )
 
 func TestFederationPollWakeReportsClosedAfterStoreClose(t *testing.T) {
+	pgstore.ParallelTestSlot(t)
 	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
 	defer cancel()
 	dsn, cleanup := pgstoretest.NewDatabase(t, ctx)
@@ -37,6 +38,7 @@ func TestFederationPollWakeReportsClosedAfterStoreClose(t *testing.T) {
 }
 
 func TestFederationPollWakeReachesAnotherProcessOnTheSameSchema(t *testing.T) {
+	pgstore.ParallelTestSlot(t)
 	ctx, cancel := context.WithTimeout(t.Context(), 60*time.Second)
 	defer cancel()
 	dsn, cleanup := pgstoretest.NewDatabase(t, ctx)
@@ -54,6 +56,7 @@ func TestFederationPollWakeReachesAnotherProcessOnTheSameSchema(t *testing.T) {
 }
 
 func TestFederationPollWakeStaysWithinItsSchema(t *testing.T) {
+	pgstore.ParallelTestSlot(t)
 	t.Run("schema", func(t *testing.T) {
 		ctx, cancel := context.WithTimeout(t.Context(), 120*time.Second)
 		defer cancel()
@@ -126,6 +129,7 @@ func nextPollWake(t *testing.T, ctx context.Context, wakes <-chan string) string
 }
 
 func TestFederationPollWakeSecretConcurrentBootstrapAndExport(t *testing.T) {
+	pgstore.ParallelTestSlot(t)
 	ctx, cancel := context.WithTimeout(t.Context(), 60*time.Second)
 	defer cancel()
 	dsn, cleanup := pgstoretest.NewDatabase(t, ctx)
@@ -156,8 +160,11 @@ func TestFederationPollWakeSecretConcurrentBootstrapAndExport(t *testing.T) {
 		}
 		require.Equal(t, first, secret)
 	}
+	_, err := store.ExecContext(ctx, `INSERT INTO meta(key,value) VALUES('federation_sync_retries.123', '{}')`)
+	require.NoError(t, err)
 	for meta, err := range store.ExportMeta(ctx) {
 		require.NoError(t, err)
 		require.NotEqual(t, "federation_poll_wake_secret", meta.Key)
+		require.NotContains(t, meta.Key, "federation_sync_retries.")
 	}
 }

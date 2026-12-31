@@ -6,6 +6,9 @@ import (
 	"fmt"
 	"strings"
 	"time"
+
+	"cloud.google.com/go/civil"
+	"go.kenn.io/kit/civiltime"
 )
 
 type scheduledOnKind int
@@ -73,7 +76,7 @@ func ScheduleFieldDue(
 	if value == nil {
 		return "", false, false, nil
 	}
-	due, err := scheduleValueDue(*value, values.Timezone, now, defaultTimezone)
+	due, err := scheduleValueDue(field, *value, values.Timezone, now, defaultTimezone)
 	if err != nil {
 		return "", false, false, err
 	}
@@ -104,7 +107,7 @@ func ScheduleFieldInstant(raw, field, defaultTimezone string) (value, timezone s
 		return
 	}
 	value, present = *input, true
-	kind, layout, instant, err := classifyScheduledOn(value)
+	kind, layout, instant, err := classifyScheduledOn(field, value)
 	if err != nil {
 		return
 	}
@@ -121,15 +124,16 @@ func ScheduleFieldInstant(raw, field, defaultTimezone string) (value, timezone s
 	}
 	timezone = location.String()
 	if kind == scheduledOnDate {
-		wall, layout = wall+"T00:00", localMinuteLayout
+		at = scheduleDateBoundary(wall, location).UTC()
+		return
 	}
 	at, err = resolveLocalSchedule(wall, layout, location)
 	at = at.UTC()
 	return
 }
 
-func scheduleValueDue(value, issueTimezone string, now time.Time, defaultTimezone string) (bool, error) {
-	kind, layout, instant, err := classifyScheduledOn(value)
+func scheduleValueDue(field, value, issueTimezone string, now time.Time, defaultTimezone string) (bool, error) {
+	kind, layout, instant, err := classifyScheduledOn(field, value)
 	if err != nil {
 		return false, err
 	}
@@ -144,7 +148,7 @@ func scheduleValueDue(value, issueTimezone string, now time.Time, defaultTimezon
 			return false, err
 		}
 		if kind == scheduledOnDate {
-			return value <= now.In(location).Format(layout), nil
+			return !now.Before(scheduleDateBoundary(value, location)), nil
 		}
 		resolved, err := resolveLocalSchedule(value, layout, location)
 		if err != nil {
@@ -204,7 +208,7 @@ func CalendarDate(
 	}
 
 	scheduleValue := *value
-	kind, layout, instant, err := classifyScheduledOn(scheduleValue)
+	kind, layout, instant, err := classifyScheduledOn(field, scheduleValue)
 	if err != nil {
 		return "", false, err
 	}
@@ -287,16 +291,26 @@ func loadScheduleLocation(issueTimezone, defaultTimezone string) (*time.Location
 	return location, nil
 }
 
-// resolveLocalSchedule maps a civil date-time to one instant. During a
-// fall-back overlap it chooses the first occurrence. During a spring-forward
-// gap it chooses the first valid instant after the gap. Both choices keep the
-// readiness gate monotonic once it opens.
+// A skipped date opens at the next existing day's start. Once a day has
+// started, rolling back across midnight must not close its gate again.
+func scheduleDateBoundary(value string, location *time.Location) time.Time {
+	date, _ := civil.ParseDate(value) // classifyScheduledOn already validated the date.
+	start, _, _ := civiltime.DayBounds(date, location)
+	return start
+}
+
 func resolveLocalSchedule(value, layout string, location *time.Location) (time.Time, error) {
 	wall, err := time.Parse(layout, value)
 	if err != nil {
 		return time.Time{}, fmt.Errorf("parse local scheduled_on %q: %w", value, err)
 	}
+	return ResolveLocalWallTime(wall, location)
+}
 
+// ResolveLocalWallTime interprets UTC wall-clock fields in location.
+// It chooses the first occurrence during an overlap and the first valid
+// instant after a gap, keeping schedule readiness monotonic.
+func ResolveLocalWallTime(wall time.Time, location *time.Location) (time.Time, error) {
 	// time.Date returns one side of a skipped or repeated local time, but does
 	// not specify which side. Use it only to find the adjacent zone boundaries,
 	// then evaluate both offsets and choose a deterministic result below.
@@ -327,7 +341,7 @@ func resolveLocalSchedule(value, layout string, location *time.Location) (time.T
 	var earliest time.Time
 	for offset := range offsets {
 		candidate := wall.Add(-time.Duration(offset) * time.Second)
-		if candidate.In(location).Format(layout) != value {
+		if !wallClock(candidate, location).Equal(wall) {
 			continue
 		}
 		if earliest.IsZero() || candidate.Before(earliest) {
@@ -346,7 +360,7 @@ func resolveLocalSchedule(value, layout string, location *time.Location) (time.T
 		}
 	}
 
-	return time.Time{}, fmt.Errorf("resolve local scheduled_on %q in %q", value, location)
+	return time.Time{}, fmt.Errorf("resolve local wall time %q in %q", wall, location)
 }
 
 func wallClock(instant time.Time, location *time.Location) time.Time {
@@ -358,7 +372,7 @@ func wallClock(instant time.Time, location *time.Location) time.Time {
 	)
 }
 
-func classifyScheduledOn(value string) (scheduledOnKind, string, time.Time, error) {
+func classifyScheduledOn(field, value string) (scheduledOnKind, string, time.Time, error) {
 	wall, zone := SplitScheduleZone(value)
 	if zone != "" {
 		if zone == "Local" {
@@ -386,8 +400,8 @@ func classifyScheduledOn(value string) (scheduledOnKind, string, time.Time, erro
 		}
 	}
 	return 0, "", time.Time{}, fmt.Errorf(
-		"scheduled_on %q must match YYYY-MM-DD, local YYYY-MM-DDTHH:MM[:SS], or RFC 3339 UTC with Z",
-		value,
+		"%s %q must match YYYY-MM-DD, local YYYY-MM-DDTHH:MM[:SS], or RFC 3339 UTC with Z",
+		field, value,
 	)
 }
 

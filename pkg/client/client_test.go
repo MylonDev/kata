@@ -8,6 +8,8 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"os"
+	"path/filepath"
 	"testing"
 	"time"
 
@@ -17,6 +19,22 @@ import (
 
 	"go.kenn.io/kata/pkg/client/generated"
 )
+
+func TestNewWithBearerUsesWorkspaceDaemonPolicy(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("KATA_HOME", home)
+	t.Setenv("KATA_SERVER", "")
+	t.Setenv("KATA_AUTH_TOKEN", "")
+	require.NoError(t, os.WriteFile(filepath.Join(home, "config.toml"), []byte("active_daemon = \"other\"\n[[daemon]]\nname = \"other\"\nurl = \"https://other.example\"\n[[daemon]]\nname = \"pinned\"\nurl = \"http://daemon.example:7777\"\nallow_insecure = true\n"), 0600))
+	root := t.TempDir()
+	require.NoError(t, os.WriteFile(filepath.Join(root, ".kata.toml"), []byte("version = 1\n"), 0600))
+	require.NoError(t, os.WriteFile(filepath.Join(root, ".kata.local.toml"), []byte("version = 1\n[server]\ndaemon = \"pinned\"\n"), 0600))
+	t.Chdir(root)
+	_, err := NewWithBearer(t.Context(), "http://daemon.example:7777", "token")
+	require.NoError(t, err)
+	_, err = NewWithBearer(t.Context(), "http://another.example:7777", "token")
+	require.Error(t, err)
+}
 
 func TestNewWithHTTPClientNormalizesBaseURL(t *testing.T) {
 	var gotPath string
@@ -423,6 +441,7 @@ func TestGeneratedPollEventsPreservesPayload(t *testing.T) {
 	raw := []byte(`{
 		"events": [{
 			"actor": "tester",
+			"attributed_teammate": "writer",
 			"content_hash": "hash",
 			"created_at": "2026-01-01T00:00:00Z",
 			"event_id": 7,
@@ -442,6 +461,8 @@ func TestGeneratedPollEventsPreservesPayload(t *testing.T) {
 	require.Len(t, body.Events, 1)
 
 	assert.JSONEq(t, `{"labels":["bug"],"nested":{"ok":true}}`, string(body.Events[0].Payload))
+	require.NotNil(t, body.Events[0].AttributedTeammate)
+	assert.Equal(t, "writer", *body.Events[0].AttributedTeammate)
 }
 
 func TestGeneratedFederationIngestEventPreservesPayload(t *testing.T) {

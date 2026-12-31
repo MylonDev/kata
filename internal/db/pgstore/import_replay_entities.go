@@ -14,6 +14,9 @@ import (
 )
 
 func pgReplayMeta(ctx context.Context, tx *sql.Tx, meta *db.MetaKV, opts db.ImportOptions, targetUID string) error {
+	if strings.HasPrefix(meta.Key, db.IssuePublicationMetaPrefix) {
+		return nil
+	}
 	if meta.Key == "export_version" || meta.Key == "schema_version" {
 		return nil
 	}
@@ -110,7 +113,7 @@ func pgReplayIssueSyncBinding(
 	}
 	if !preserveEnabled {
 		var err error
-		configJSON, err = db.PublicIssueSyncConfig(configJSON)
+		configJSON, err = db.IssueSyncConfigForRestore(configJSON)
 		if err != nil {
 			return err
 		}
@@ -122,7 +125,7 @@ interval_seconds,last_cursor_at,created_at,updated_at
 		binding.ID, binding.ProjectID, binding.Provider, binding.SourceKey, binding.RemoteID,
 		binding.DisplayName, string(configJSON), pgReplayBoolInt(enabled), binding.IntervalSeconds,
 		binding.LastCursorAt, binding.CreatedAt, binding.UpdatedAt)
-	return pgReplayError(db.ImportKindIssueSyncBinding, err)
+	return pgReplayError(db.ImportKindIssueSyncBinding, issueSyncBindingInsertError(err, binding.SourceKey))
 }
 
 func pgReplayIssueSyncStatus(ctx context.Context, tx *sql.Tx, status *db.IssueSyncStatusExport, preserveClaim bool) error {
@@ -315,11 +318,11 @@ func pgReplayImportMapping(
 		raw, at, pending, locator = normalized.ObservedStatus, normalized.ObservedStatusAt, normalized.PendingEventUID, normalized.RemoteLocator
 	}
 	_, err = tx.ExecContext(ctx, `INSERT INTO import_mappings(
-id,source,external_id,object_type,project_id,issue_id,comment_id,link_id,label,source_updated_at,imported_at,observed_status,observed_status_at,pending_event_uid,remote_locator
-) OVERRIDING SYSTEM VALUE VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15)`,
+id,source,external_id,object_type,project_id,issue_id,comment_id,link_id,label,source_updated_at,imported_at,observed_status,observed_status_at,pending_event_uid,remote_locator,source_snapshot
+) OVERRIDING SYSTEM VALUE VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16)`,
 		mapping.ID, mapping.Source, mapping.ExternalID, mapping.ObjectType, mapping.ProjectID,
 		mapping.IssueID, mapping.CommentID, mapping.LinkID, mapping.Label, mapping.SourceUpdatedAt,
-		mapping.ImportedAt, raw, at, pending, locator)
+		mapping.ImportedAt, raw, at, pending, locator, mapping.SourceSnapshot)
 	return replayLinkInserted, pgReplayError(db.ImportKindImportMapping, err)
 }
 
@@ -353,14 +356,14 @@ func pgReplayPendingClaim(
 	}
 	_, err := tx.ExecContext(ctx, `INSERT INTO pending_claim_requests(
 id,request_uid,project_id,issue_id,issue_uid,holder,holder_instance_uid,client_kind,
-claim_kind,ttl_seconds,purpose,requested_at,last_attempt_at,last_error,rejected_at,resolved_at
+claim_kind,ttl_seconds,purpose,requested_at,last_attempt_at,last_error,rejected_at,resolved_at,accepted_upstream
 ) OVERRIDING SYSTEM VALUE VALUES(
 $1,$2,$3,$4,COALESCE(NULLIF($5,''),(SELECT uid FROM issues WHERE id=$4)),
-$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16
+$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17
 )`, request.ID, request.RequestUID, request.ProjectID, request.IssueID, request.IssueUID,
 		request.Holder, request.HolderInstanceUID, request.ClientKind, request.ClaimKind,
 		request.TTLSeconds, request.Purpose, request.RequestedAt, request.LastAttemptAt,
-		request.LastError, request.RejectedAt, request.ResolvedAt)
+		request.LastError, request.RejectedAt, request.ResolvedAt, request.AcceptedUpstream)
 	return pgReplayError(db.ImportKindPendingClaimRequest, err)
 }
 

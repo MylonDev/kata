@@ -4,14 +4,21 @@
 import type { Event } from './event.ts'
 import type { Issue } from './issue.ts'
 import type { IssueRef } from './issueRef.ts'
+import type { LookalikeCandidate } from './lookalikeCandidate.ts'
 
 export interface MutationResponseBody {
   changed: boolean
   event: Event
   issue: Issue
+  /** Look-alike issues found for a create sent with lookalikes=report; set only by create. */
+  lookalikes?: LookalikeCandidate[]
   original_event?: Event
   /** Open parent with no open children after this close; set only by close. */
   parent_ready?: IssueRef
   reused?: boolean
+  /** Open issue that replaces the closed one; set only by a close or close preview that also returns unblocked. */
+  successor?: IssueRef
+  /** Other open issues this close leaves with no open blocker; set only by a close or close preview. */
+  unblocked?: IssueRef[]
   [key: string]: unknown
 }

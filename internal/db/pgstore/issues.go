@@ -9,8 +9,10 @@ import (
 	"fmt"
 	"sort"
 	"strings"
+	"unicode/utf8"
 
 	"go.kenn.io/kata/internal/db"
+	"go.kenn.io/kata/internal/db/crondb"
 	"go.kenn.io/kata/internal/metadata"
 	"go.kenn.io/kata/internal/shortid"
 	katauid "go.kenn.io/kata/internal/uid"
@@ -42,7 +44,7 @@ func (s *Store) CreateIssue(ctx context.Context, params db.CreateIssueParams) (d
 }
 
 func (s *Store) createIssueTx(ctx context.Context, tx *sql.Tx, params db.CreateIssueParams) (db.Issue, db.Event, error) {
-	if err := db.CheckRecurringMetadataWrite(ctx, params.Metadata); err != nil {
+	if err := crondb.CheckRecurringMetadataWrite(ctx, params.Metadata); err != nil {
 		return db.Issue{}, db.Event{}, err
 	}
 	metadataBlob, err := composeCreateMetadata(params.Metadata)
@@ -115,19 +117,29 @@ func (s *Store) createIssueTx(ctx context.Context, tx *sql.Tx, params db.CreateI
 			}
 		}
 		linkPayloads := make([]db.IssueDocumentLink, 0, len(links))
+		targetIDs := make([]int64, 0, len(links))
+		for _, link := range links {
+			targetIDs = append(targetIDs, link.ToNumber)
+		}
+		// Lock existing target issues in ascending ID order before
+		// inspecting and advancing their revisions to avoid lock-upgrade
+		// and cross-order deadlocks under concurrent issue creations.
+		if err := lockIssuesByIDOrderTx(ctx, tx, targetIDs...); err != nil {
+			return err
+		}
 		for _, link := range links {
 			var targetID int64
 			var targetUID, targetShortID, targetProjectUID, targetProjectName string
 			var targetProjectArchived bool
 			// Sharing the project row lock serializes against RemoveProject's
 			// FOR UPDATE, so an archival cannot commit between this check and
-			// the link insert.
+			// the link insert. The target issue row is already locked FOR UPDATE above.
 			err := tx.QueryRowContext(ctx,
 				`SELECT i.id, i.uid, i.short_id, p.uid, p.name, p.deleted_at IS NOT NULL
 				   FROM issues i
 				   JOIN projects p ON p.id = i.project_id
 				  WHERE i.id = $1 AND i.deleted_at IS NULL
-				  FOR SHARE OF i, p`, link.ToNumber,
+				  FOR SHARE OF p`, link.ToNumber,
 			).Scan(&targetID, &targetUID, &targetShortID, &targetProjectUID, &targetProjectName, &targetProjectArchived)
 			if errors.Is(err, sql.ErrNoRows) {
 				return db.ErrInitialLinkTargetNotFound
@@ -170,6 +182,9 @@ func (s *Store) createIssueTx(ctx context.Context, tx *sql.Tx, params db.CreateI
 				Type: link.Type, ToShortID: targetShortID, ToIssueUID: targetUID,
 				Incoming: link.Incoming, Author: effectiveActor,
 			})
+		}
+		if err := bumpIssueRevisionsTx(ctx, tx, targetIDs); err != nil {
+			return err
 		}
 		payload, err := json.Marshal(db.IssueDocumentPayload{
 			UID: issueUID, ShortID: shortIDValue, Title: params.Title, Body: params.Body,
@@ -258,6 +273,27 @@ func (s *Store) IssuesByUIDs(ctx context.Context, uids []string, include db.Incl
 	return issues, mapSQLError(rows.Err(), nil)
 }
 
+// uidPrefixUpperBound returns the exclusive upper bound for a byte-order prefix
+// range on PostgreSQL's text_pattern_ops indexes. Returns ok=false when prefix
+// is empty, invalid UTF-8, or consists solely of utf8.MaxRune.
+func uidPrefixUpperBound(prefix string) (string, bool) {
+	if prefix == "" || !utf8.ValidString(prefix) {
+		return "", false
+	}
+	for end := len(prefix); end > 0; {
+		r, size := utf8.DecodeLastRuneInString(prefix[:end])
+		if r < utf8.MaxRune {
+			next := r + 1
+			if next == 0xD800 {
+				next = 0xE000
+			}
+			return prefix[:end-size] + string(next), true
+		}
+		end -= size
+	}
+	return "", false
+}
+
 // IssueUIDPrefixMatch returns case-sensitive UID-prefix matches in byte order.
 func (s *Store) IssueUIDPrefixMatch(
 	ctx context.Context,
@@ -268,21 +304,38 @@ func (s *Store) IssueUIDPrefixMatch(
 	if limit <= 0 {
 		limit = 20
 	}
-	query := issueSelect + ` WHERE i.uid LIKE $1`
-	args := []any{prefix + "%"}
+	// Express the prefix as explicit text_pattern_ops range bounds rather than
+	// LIKE $1 so PostgreSQL keeps the bounded index scan under both custom and
+	// cached generic plans.
+	var args []any
+	prefixPredicate := func(col string) string {
+		if prefix == "" {
+			return "TRUE"
+		}
+		args = append(args, prefix)
+		cond := fmt.Sprintf("%s ~>=~ $%d", col, len(args))
+		if upper, ok := uidPrefixUpperBound(prefix); ok {
+			args = append(args, upper)
+			cond += fmt.Sprintf(" AND %s ~<~ $%d", col, len(args))
+		}
+		return cond
+	}
+	var query string
 	if _, restricted := db.AuthorizedProjects(ctx); restricted {
 		// Bound each project's candidates before combining the authorized projects.
 		query = `SELECT ` + issueColumns + ` FROM projects p JOIN LATERAL (
-SELECT candidate.id FROM issues candidate WHERE candidate.project_id = p.id AND candidate.uid LIKE $1`
+SELECT candidate.* FROM issues candidate WHERE candidate.project_id = p.id AND ` + prefixPredicate("candidate.uid")
 		if include == db.IncludeDeletedNo {
 			query += ` AND candidate.deleted_at IS NULL`
 		}
-		query += ` ORDER BY candidate.uid USING ~<~ LIMIT $2) matches ON true
-JOIN issues i ON i.id = matches.id WHERE `
 		args = append(args, limit)
+		query += fmt.Sprintf(` ORDER BY candidate.uid USING ~<~ LIMIT $%d) i ON true WHERE `, len(args))
 		query += authorizedProjectPredicate(ctx, "p.uid", &args)
-	} else if include == db.IncludeDeletedNo {
-		query += ` AND i.deleted_at IS NULL`
+	} else {
+		query = issueSelect + ` WHERE ` + prefixPredicate("i.uid")
+		if include == db.IncludeDeletedNo {
+			query += ` AND i.deleted_at IS NULL`
+		}
 	}
 	args = append(args, limit)
 	query += fmt.Sprintf(` ORDER BY i.uid USING ~<~ LIMIT $%d`, len(args))

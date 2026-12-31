@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"go.kenn.io/kata/internal/db"
+	"go.kenn.io/kata/internal/db/crondb"
 )
 
 // errMovePreview rolls back provisional validation updates on a successful preview.
@@ -46,15 +47,35 @@ func (s *Store) MoveIssueProject(ctx context.Context, input db.MoveIssueProjectI
 			output.Issues = append(output.Issues, result.Issue)
 			output.Events = append(output.Events, result.Events...)
 		}
+		writer := s.privateIssueWriter(ctx, tx)
 		if input.DryRun {
+			if err := db.CheckPrivateIssueReturns(ctx, tx, writer, input.ToProjectID, output.Issues); err != nil {
+				return mapSQLError(err, nil)
+			}
 			return errMovePreview
 		}
-		return nil
+		writer.Record = func(event db.Event) error {
+			_, err := s.insertEventTx(ctx, tx, eventInsert{
+				ProjectID: input.ToProjectID, ProjectUID: output.Event.ProjectUID, ProjectName: output.Event.ProjectName,
+				IssueID: event.IssueID, IssueUID: event.IssueUID,
+				RelatedIssueID: event.RelatedIssueID, RelatedIssueUID: event.RelatedIssueUID,
+				Type: event.Type, Actor: event.Actor, Payload: event.Payload, UID: event.UID,
+				CreatedAt: event.CreatedAt.UTC().Format(db.EventTimestampFormat),
+			})
+			return err
+		}
+		return mapSQLError(db.ApplyPrivateIssueMoves(ctx, tx, writer, input.ToProjectID, output.Events), nil)
 	})
 	if errors.Is(err, errMovePreview) {
 		return output, nil
 	}
 	return output, err
+}
+
+func (s *Store) privateIssueWriter(ctx context.Context, tx *sql.Tx) db.PrivateIssueWriter {
+	return db.PrivateIssueWriter{Postgres: true, Origin: s.InstanceUID(), Rehash: func(ids []int64) error {
+		return recomputeEventContentHashesTx(ctx, tx, ids)
+	}}
 }
 
 func (s *Store) moveIssueProjectTx(ctx context.Context, tx *sql.Tx, input db.MoveIssueProjectIn) (db.MoveIssueProjectOut, error) {
@@ -65,6 +86,9 @@ func (s *Store) moveIssueProjectTx(ctx context.Context, tx *sql.Tx, input db.Mov
 		}
 		current, source, err := lockedIssueTx(ctx, tx, input.IssueID, false)
 		if err != nil {
+			return err
+		}
+		if err := publications.EnsureNoPending(ctx, tx, current.ProjectID, current.ID); err != nil {
 			return err
 		}
 		if current.ProjectID != input.FromProjectID {
@@ -82,7 +106,7 @@ func (s *Store) moveIssueProjectTx(ctx context.Context, tx *sql.Tx, input db.Mov
 		if current.RecurrenceID != nil {
 			return &db.RecurrencePinnedError{}
 		}
-		if err := db.CheckNativeRecurringParentMove(ctx, tx, true, input.FromProjectID, current.UID); err != nil {
+		if err := crondb.CheckNativeRecurringParentMove(ctx, tx, true, input.FromProjectID, current.UID); err != nil {
 			return err
 		}
 		if err := lockAndRejectFreshExternalRootClaimsForIssueTx(
@@ -104,6 +128,9 @@ func (s *Store) moveIssueProjectTx(ctx context.Context, tx *sql.Tx, input db.Mov
 		if err := rejectIssueMoveExternalRootIssueSyncTx(
 			ctx, tx, current.ID, source.ID, target.ID,
 		); err != nil {
+			return err
+		}
+		if err := publications.EnsureMoveAllowed(ctx, tx, current.ID, source.ID, target.ID); err != nil {
 			return err
 		}
 		mappingCollisions, err := issueMoveImportMappingCollisionsTx(
@@ -162,10 +189,17 @@ SET project_id = $1 WHERE issue_id = $2`,
 			return fmt.Errorf("rehome external root bindings: %w", mapSQLError(err, nil))
 		}
 
+		commentDisplay, err := db.CommentDisplayContributionsForMove(ctx, tx, current.ID, dollarPlaceholder)
+		if err != nil {
+			return err
+		}
 		payloadFields := map[string]any{
 			"issue_uid": current.UID, "from_project_uid": source.UID,
 			"from_short_id": current.ShortID, "to_project_uid": target.UID,
 			"to_short_id": newShortID, "updated_at": updatedAt,
+		}
+		if len(commentDisplay) > 0 {
+			payloadFields["comment_display_contributions"] = commentDisplay
 		}
 		var federated bool
 		if err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM federation_bindings WHERE project_id=$1)`, source.ID).Scan(&federated); err != nil {

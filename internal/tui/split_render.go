@@ -4,6 +4,7 @@ import (
 	"strings"
 
 	"charm.land/lipgloss/v2"
+	"go.kenn.io/kata/internal/tui/tuiclient"
 	"go.kenn.io/kit/tui/splitlayout"
 )
 
@@ -49,6 +50,7 @@ func renderSplitListPane(m Model, paneW, paneH int) string {
 	}
 	chrome := m.chrome()
 	chrome.narrow = true
+	chrome.statusOnInfo = m.focus == focusList
 	body := m.list.ViewBody(innerW, innerH, chrome)
 	border := panelInactiveBorder
 	if m.focus == focusList {
@@ -130,7 +132,7 @@ func splitInfoBody(m Model) string {
 		return sseDegradedFlash(chrome.sseStatus)
 	}
 	if chrome.toast != nil {
-		return chrome.toast.text
+		return sanitizeProseLine(chrome.toast.text)
 	}
 	if m.focus == focusList {
 		return rightAlignInside(
@@ -194,7 +196,7 @@ func (dm detailModel) ViewSplit(width, height int, chrome viewChrome) string {
 		return statusStyle.Render("no issue selected")
 	}
 	if width <= 0 || height < 6 {
-		return dm.renderTinyFallback(width)
+		return dm.renderTinyFallback(width, height)
 	}
 	docLines, _ := dm.detailDocumentLines(width, chrome)
 	scroll := clampScroll(dm.scroll, len(docLines), height)
@@ -206,10 +208,10 @@ func (dm detailModel) ViewSplit(width, height int, chrome viewChrome) string {
 // the list cursor in the filtered slice, or false when the list is
 // empty. Used by the M6 detail-follows-cursor path to retarget
 // dm.issue immediately as the cursor moves.
-func pickHighlightedIssue(lm listModel) (Issue, bool) {
+func pickHighlightedIssue(lm listModel) (tuiclient.Issue, bool) {
 	rows := lm.visibleRows()
 	if len(rows) == 0 {
-		return Issue{}, false
+		return tuiclient.Issue{}, false
 	}
 	idx := lm.cursor
 	if idx >= len(rows) {

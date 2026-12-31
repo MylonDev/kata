@@ -89,7 +89,7 @@ func checkListParentFilter(t *testing.T, store db.Storage) error {
 	); err != nil {
 		return fmt.Errorf("close child: %w", err)
 	}
-	if _, _, _, err := store.SoftDeleteIssue(ctx, issues["deleted child"].ID, "conformance-agent"); err != nil {
+	if _, _, _, err := store.SoftDeleteIssue(ctx, issues["deleted child"].ID, "conformance-agent", ""); err != nil {
 		return fmt.Errorf("delete child: %w", err)
 	}
 

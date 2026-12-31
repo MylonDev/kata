@@ -66,6 +66,10 @@ func validateTask(c Config, t Task) error {
 // One-way status changes update the fingerprint and durable status observation
 // without advancing the source-content timestamp.
 func BuildImportBatch(c Config, data ProjectData, old Checkpoint, at time.Time) (db.ImportBatchParams, Checkpoint, error) {
+	return buildImportBatchWithLimit(c, data, old, at, maxTasks)
+}
+
+func buildImportBatchWithLimit(c Config, data ProjectData, old Checkpoint, at time.Time, taskLimit int) (db.ImportBatchParams, Checkpoint, error) {
 	c, err := normalizeConfig(c)
 	if err != nil {
 		return db.ImportBatchParams{}, old, err
@@ -78,11 +82,11 @@ func BuildImportBatch(c Config, data ProjectData, old Checkpoint, at time.Time) 
 	}
 	// The public collection is bounded separately by the client. Preparation may
 	// append its bounded recovery window; duplicate rows share one tracked ID.
-	if len(data.Tasks) > maxTasks+missingTaskLookupLimit {
+	if len(data.Tasks) > taskLimit+missingTaskLookupLimit {
 		return db.ImportBatchParams{}, old, fmt.Errorf("TickTick observations exceed the collection and recovery limits")
 	}
 	at = at.UTC().Truncate(time.Millisecond)
-	cp := Checkpoint{Versions: map[string]TaskVersion{}, MissingAfter: old.MissingAfter}
+	cp := Checkpoint{Versions: map[string]TaskVersion{}, Published: maps.Clone(old.Published), MissingAfter: old.MissingAfter}
 	maps.Copy(cp.Versions, old.Versions)
 	batch := db.ImportBatchParams{Source: c.SourceKey(), Actor: "ticktick-sync", Items: []db.ImportItem{}, ReconcileLabelsForUnchanged: map[string][]string{}, ReconcileStatusForUnchanged: true, ImportStatusObservations: map[string]db.IssueStatusObservation{}}
 	seen := map[string]string{}
@@ -115,15 +119,10 @@ func BuildImportBatch(c Config, data ProjectData, old Checkpoint, at time.Time) 
 			v.FirstSeen = taskAt
 		}
 		advance := !exists || v.Hash != contentHash
-		statusOnly := false
-		// One-way sends the current status every run. The store ignores a repeat of
-		// the recorded observation, so local changes stay until TickTick changes,
-		// even when another mode already saved this status in the checkpoint.
-		if c.StatusSync == "one-way" {
-			statusOnly = !advance
-			rawStatus := taskStatusRaw(task)
-			batch.ImportStatusObservations["task:"+task.ID] = db.IssueStatusObservation{Raw: &rawStatus, Version: taskAt}
-		}
+		statusOnly := c.StatusSync == "one-way" && !advance
+		// Only the content transaction can advance the imported occurrence.
+		rawStatus := taskStatusRaw(task, occurrenceDate(task))
+		batch.ImportStatusObservations["task:"+task.ID] = db.IssueStatusObservation{Raw: &rawStatus, Version: taskAt}
 		v.Hash, v.Status, v.CompletedTime = contentHash, *task.Status, task.CompletedTime
 		v.PendingRecovery = false
 		if advance {
@@ -197,8 +196,8 @@ func BuildImportBatch(c Config, data ProjectData, old Checkpoint, at time.Time) 
 		batch.Items = append(batch.Items, item)
 		batch.ReconcileLabelsForUnchanged[item.ExternalID] = []string{"ticktick"}
 	}
-	if len(cp.Versions) > maxTasks {
-		return db.ImportBatchParams{}, old, fmt.Errorf("TickTick checkpoint exceeds 10000 tracked tasks")
+	if len(cp.Versions) > taskLimit {
+		return db.ImportBatchParams{}, old, fmt.Errorf("TickTick checkpoint exceeds %d tracked tasks", taskLimit)
 	}
 	checkpointRaw, err := json.Marshal(cp)
 	if err != nil || len(checkpointRaw) > maxCheckpointBytes {
@@ -210,14 +209,30 @@ func BuildImportBatch(c Config, data ProjectData, old Checkpoint, at time.Time) 
 	return batch, cp, nil
 }
 
-// taskStatusRaw is the observed_status value for one TickTick status. Both the
-// one-way import and the two-way status pass record it, so a retry of the same
-// observation is idempotent while a new completion time is a new observation.
-func taskStatusRaw(task Task) string {
-	if task.CompletedTime == "" {
-		return strconv.Itoa(*task.Status)
+func occurrenceDate(task Task) string {
+	if task.RepeatFlag == "" {
+		return ""
 	}
-	return strconv.Itoa(*task.Status) + "@" + task.CompletedTime
+	date := task.DueDate
+	if date == "" {
+		date = task.StartDate
+	}
+	due, err := time.Parse("2006-01-02T15:04:05-0700", date)
+	if err != nil {
+		return ""
+	}
+	return due.UTC().Format(time.RFC3339Nano)
+}
+
+func taskStatusRaw(task Task, importedDate string) string {
+	raw := strconv.Itoa(*task.Status)
+	if task.CompletedTime != "" {
+		raw += "@" + task.CompletedTime
+	}
+	if importedDate != "" {
+		raw += "#" + importedDate
+	}
+	return raw
 }
 
 // taskContentHash covers imported content only. Status, completion time, and

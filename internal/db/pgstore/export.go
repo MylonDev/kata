@@ -167,7 +167,7 @@ FROM project_purge_log`, "project_id", filter)
 
 // ExportMeta streams installation metadata ordered by key.
 func (s *Store) ExportMeta(ctx context.Context) iter.Seq2[db.MetaKV, error] {
-	return streamExportRows(ctx, s, "meta", `SELECT key, value FROM meta WHERE key <> $1 ORDER BY key ASC`, []any{pollWakeSecretKey},
+	return streamExportRows(ctx, s, "meta", `SELECT key, value FROM meta WHERE key <> $1 AND NOT starts_with(key, $2) AND substr(key,1,length($3))<>$3 ORDER BY key ASC`, []any{pollWakeSecretKey, federationSyncRetriesKey, db.IssuePublicationMetaPrefix},
 		func(rows *sql.Rows) (db.MetaKV, error) {
 			var record db.MetaKV
 			if err := rows.Scan(&record.Key, &record.Value); err != nil {
@@ -355,7 +355,7 @@ func (s *Store) ExportProjectAliases(ctx context.Context, filter db.ExportFilter
 // ExportImportMappings streams source identities retained by the selected project data.
 func (s *Store) ExportImportMappings(ctx context.Context, filter db.ExportFilter) iter.Seq2[db.ImportMappingExport, error] {
 	query := `SELECT id, source, external_id, object_type, project_id, issue_id,
-       comment_id, link_id, label, source_updated_at, imported_at, observed_status, CAST(observed_status_at AS TEXT), pending_event_uid, remote_locator FROM import_mappings`
+       comment_id, link_id, label, source_updated_at, imported_at, observed_status, CAST(observed_status_at AS TEXT), pending_event_uid, remote_locator, source_snapshot FROM import_mappings`
 	var clauses []string
 	var args []any
 	if filter.ProjectID != nil {
@@ -380,7 +380,7 @@ WHERE links.id = import_mappings.link_id
 			var record db.ImportMappingExport
 			if err := rows.Scan(&record.ID, &record.Source, &record.ExternalID, &record.ObjectType,
 				&record.ProjectID, &record.IssueID, &record.CommentID, &record.LinkID, &record.Label,
-				&record.SourceUpdatedAt, &record.ImportedAt, &record.ObservedStatus, &record.ObservedStatusAt, &record.PendingEventUID, &record.RemoteLocator); err != nil {
+				&record.SourceUpdatedAt, &record.ImportedAt, &record.ObservedStatus, &record.ObservedStatusAt, &record.PendingEventUID, &record.RemoteLocator, &record.SourceSnapshot); err != nil {
 				return db.ImportMappingExport{}, pgExportScanError("import_mapping", err)
 			}
 			return db.NormalizeIssueStatusExport(record)
@@ -773,7 +773,7 @@ func (s *Store) ExportPendingClaimRequests(ctx context.Context, filter db.Export
        pending_claim_requests.claim_kind, pending_claim_requests.ttl_seconds,
        pending_claim_requests.purpose, pending_claim_requests.requested_at,
        pending_claim_requests.last_attempt_at, pending_claim_requests.last_error,
-       pending_claim_requests.rejected_at, pending_claim_requests.resolved_at
+       pending_claim_requests.rejected_at, pending_claim_requests.resolved_at, pending_claim_requests.accepted_upstream
   FROM pending_claim_requests JOIN issues ON issues.id=pending_claim_requests.issue_id`
 	var clauses []string
 	var args []any
@@ -791,7 +791,7 @@ func (s *Store) ExportPendingClaimRequests(ctx context.Context, filter db.Export
 			if err := rows.Scan(&record.ID, &record.RequestUID, &record.ProjectID, &record.IssueID,
 				&record.IssueUID, &record.Holder, &record.HolderInstanceUID, &record.ClientKind,
 				&record.ClaimKind, &record.TTLSeconds, &record.Purpose, &record.RequestedAt,
-				&record.LastAttemptAt, &record.LastError, &record.RejectedAt, &record.ResolvedAt); err != nil {
+				&record.LastAttemptAt, &record.LastError, &record.RejectedAt, &record.ResolvedAt, &record.AcceptedUpstream); err != nil {
 				return db.PendingClaimRequestExport{}, pgExportScanError("pending_claim_request", err)
 			}
 			return record, nil

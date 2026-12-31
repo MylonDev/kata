@@ -1,0 +1,24 @@
+ kata カタ jobs [runs] workflows                 Project: example-project · dev
+ / search                                             1 loaded run · newest 100
+
+  Status          Job               Actor        Executor     Summary
+▶ running · stale Daily summary     worker       executor-a   Report ready
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+ j/k move▕ ↵/l open▕ / filter            ▕ h/esc kata▕ r refresh▕ 1-4 tabs
+ ? help  ▕ q quit  ▕ Tab/S-Tab cycle tabs

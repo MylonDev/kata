@@ -76,7 +76,7 @@ func ValidateImportRecords(records []ImportRecord) error {
 	if err := validateSpokeNameReplay(records); err != nil {
 		return err
 	}
-	if err := validateCronImportEvents(records); err != nil {
+	if err := ValidateCronImportEvents(records); err != nil {
 		return err
 	}
 	if err := validateCronImportReferences(records); err != nil {
@@ -100,7 +100,7 @@ func ValidateImportRecords(records []ImportRecord) error {
 // Validate complete portable cron documents before either backend clears
 // a replacement target. Cron event payloads must decode strictly against the
 // current event shape and reference an imported project.
-func validateCronImportEvents(records []ImportRecord) error {
+func ValidateCronImportEvents(records []ImportRecord) error {
 	projects := make(map[int64]string)
 	for _, record := range records {
 		if project, ok := record.(*ProjectExport); ok {
@@ -116,11 +116,11 @@ func validateCronImportEvents(records []ImportRecord) error {
 		if err != nil {
 			return fmt.Errorf("cron import event timestamp: %w", err)
 		}
-		if err := ValidateAcceptedCronEvent(RemoteEvent{
+		if err := ValidateCronEvent(RemoteEvent{
 			EventUID: event.UID, OriginInstanceUID: event.OriginInstanceUID, ProjectUID: projects[event.ProjectID],
 			Actor: event.Actor, Type: event.Type, HLCPhysicalMS: event.HLCPhysicalMS, HLCCounter: event.HLCCounter,
 			Payload: event.Payload, CreatedAt: created,
-		}); err != nil {
+		}, false, true); err != nil {
 			return err
 		}
 	}
@@ -303,6 +303,12 @@ func validateImportRecord(record ImportRecord) error {
 			return errors.New("invalid former instance UID")
 		}
 		return nil
+	case *ProjectCronAccessPolicy:
+		if rec == nil || rec.Revision < 1 {
+			return errors.New("invalid cron policy record")
+		}
+		_, err := NormalizeCronAccessPolicy(*rec)
+		return err
 	case *ProjectExport:
 		return requireImportPayload(rec, ImportKindProject)
 	case *RelayOutboxExport, *RelayInboxExport, *RelayCursorExport:
@@ -463,7 +469,7 @@ func importReplayRank(kind string) int {
 		return 2
 	case "team_membership", ImportKindIssueSyncStatus, ImportKindIssue:
 		return 3
-	case "project_access_policy", ImportKindComment, ImportKindIssueLabel, ImportKindLink,
+	case "project_cron_access_policy", "project_access_policy", ImportKindComment, ImportKindIssueLabel, ImportKindLink,
 		ImportKindFederationBinding, ImportKindFederationEnrollment,
 		ImportKindIssueClaim, ImportKindPendingClaimRequest:
 		return 4
@@ -572,6 +578,7 @@ type ReplayTokenCreated struct {
 	Name        *string        `json:"name,omitempty"`
 	Scope       *APITokenScope `json:"scope,omitempty"`
 	ExpiresAt   *time.Time     `json:"expires_at,omitempty"`
+	Access      APITokenAccess `json:"access,omitempty"`
 }
 
 // ReplayTokenRevoked is the durable token.revoked projection payload.
@@ -605,6 +612,11 @@ func DecodeReplayTokenCreated(payload []byte) (ReplayTokenCreated, error) {
 	if err := ValidateAPITokenGrant(record.Scope, record.ExpiresAt); err != nil {
 		return ReplayTokenCreated{}, fmt.Errorf("decode token.created payload: %w", err)
 	}
+	access, err := NormalizeAPITokenAccess(record.Access)
+	if err != nil {
+		return ReplayTokenCreated{}, fmt.Errorf("decode token.created payload: %w", err)
+	}
+	record.Access = access
 	return record, nil
 }
 

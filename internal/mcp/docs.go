@@ -10,8 +10,10 @@ import (
 	"strings"
 	"sync"
 	"unicode"
+	"unicode/utf8"
 
 	sdkmcp "github.com/modelcontextprotocol/go-sdk/mcp"
+	"go.kenn.io/kit/textcut"
 
 	katadocs "go.kenn.io/kata/docs"
 )
@@ -30,7 +32,7 @@ type SearchDocsInput struct {
 
 // DocMatch is one ranked documentation section.
 type DocMatch struct {
-	ID       string `json:"id" jsonschema:"Pass to kata.read_doc to read the full section"`
+	ID       string `json:"id" jsonschema:"Pass to kata_read_doc to read the full section"`
 	Document string `json:"document"`
 	Heading  string `json:"heading"`
 	URL      string `json:"url"`
@@ -45,7 +47,7 @@ type SearchDocsOutput struct {
 
 // ReadDocInput selects one documentation section.
 type ReadDocInput struct {
-	ID string `json:"id" jsonschema:"Section id returned by kata.search_docs"`
+	ID string `json:"id" jsonschema:"Section id returned by kata_search_docs"`
 }
 
 // ReadDocOutput is one full documentation section in Markdown.
@@ -69,7 +71,7 @@ var docSections = sync.OnceValues(func() ([]docSection, error) {
 func registerDocsTools(server *sdkmcp.Server, handlers toolHandlers) {
 	read := toolHints(true, false, false)
 	addTool(server, "kata.search_docs", "Search docs", "Search Kata's user documentation by keyword and return matching sections with short excerpts.", read, handlers.searchDocs)
-	addTool(server, "kata.read_doc", "Read doc section", "Read one documentation section in Markdown by the id kata.search_docs returned.", read, handlers.readDoc)
+	addTool(server, "kata.read_doc", "Read doc section", "Read one documentation section in Markdown by the id kata_search_docs returned.", read, handlers.readDoc)
 }
 
 func (toolHandlers) searchDocs(_ context.Context, _ *sdkmcp.CallToolRequest, input SearchDocsInput) (*sdkmcp.CallToolResult, SearchDocsOutput, error) {
@@ -138,7 +140,7 @@ func (toolHandlers) readDoc(_ context.Context, _ *sdkmcp.CallToolRequest, input 
 			}, nil
 		}
 	}
-	return nil, ReadDocOutput{}, errors.New("unknown documentation section; use an id returned by kata.search_docs")
+	return nil, ReadDocOutput{}, errors.New("unknown documentation section; use an id returned by kata_search_docs")
 }
 
 func docTerms(query string) []string {
@@ -158,11 +160,9 @@ func docExcerpt(content, lower string, terms []string) string {
 		}
 	}
 	// Lowercasing can change byte lengths, so map the offset through runes.
-	runes := []rune(content)
-	position := min(len([]rune(lower[:start])), len(runes))
-	from := max(0, position-docExcerptRunes/3)
-	to := min(len(runes), from+docExcerptRunes)
-	return strings.Join(strings.Fields(string(runes[from:to])), " ")
+	position := utf8.RuneCountInString(lower[:start])
+	head := len(textcut.PrefixRunes(content, max(0, position-docExcerptRunes/3)))
+	return strings.Join(strings.Fields(textcut.PrefixRunes(content[head:], docExcerptRunes)), " ")
 }
 
 // loadDocSections splits each page at its level 1-3 headings, skipping
@@ -243,6 +243,22 @@ func splitDocSections(name, text string) []docSection {
 	}
 	flush()
 	return sections
+}
+
+// CronGuide returns the embedded cron authoring page without frontmatter.
+// The CLI prints it and the MCP cron guide begins with it, so both match the
+// installed binary.
+func CronGuide() (string, error) {
+	return guidePage("guide/cron-authoring.md")
+}
+
+func guidePage(path string) (string, error) {
+	raw, err := katadocs.FS.ReadFile(path)
+	if err != nil {
+		return "", err
+	}
+	_, body := docFrontmatter(strings.ReplaceAll(string(raw), "\r\n", "\n"))
+	return strings.TrimLeft(body, "\n"), nil
 }
 
 func docFrontmatter(text string) (string, string) {

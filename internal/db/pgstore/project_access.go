@@ -11,6 +11,7 @@ import (
 	"strings"
 
 	"go.kenn.io/kata/internal/db"
+	"go.kenn.io/kata/internal/db/crondb"
 	"go.kenn.io/kata/internal/uid"
 )
 
@@ -202,6 +203,9 @@ func (s *Store) DeleteTeam(ctx context.Context, teamUID, adminActor string) (db.
 	var event db.Event
 	err := s.withProjectAccessTx(ctx, func(tx *sql.Tx) error {
 		if _, err := scanTeam(tx.QueryRowContext(ctx, `SELECT uid,name,revision FROM teams WHERE uid=$1`, teamUID)); err != nil {
+			return err
+		}
+		if _, err := tx.ExecContext(ctx, `UPDATE cron_access_policies SET revision=revision+1 WHERE project_uid IN (SELECT project_uid FROM cron_access_teams WHERE team_uid=$1)`, teamUID); err != nil {
 			return err
 		}
 		// Deleting the last team must retain the teams visibility, and invalidate
@@ -541,6 +545,11 @@ func (s *Store) ExportProjectAccess(ctx context.Context) iter.Seq2[db.ImportReco
 				return
 			}
 			if policy != nil && !yield(policy, nil) {
+				return
+			}
+		}
+		for record, err := range crondb.ExportCronAccessPolicies(ctx, exportQueryFunc(s.exportQueryContext)) {
+			if !yield(record, err) || err != nil {
 				return
 			}
 		}

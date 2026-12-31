@@ -34,8 +34,7 @@
     return { short: formatTimestamp(value), full: fullTimestamp.format(parsed) }
   }
 
-  function closingSession(event: KataTaskEvent): { label: string; url?: string } | undefined {
-    if (event.type !== 'issue.closed') return undefined
+  function eventSession(event: KataTaskEvent): { label: string; url?: string } | undefined {
     const value = event.payload?.transcript
     if (!value || typeof value !== 'object' || Array.isArray(value)) return undefined
     const ref = value as Record<string, unknown>
@@ -52,17 +51,18 @@
     const session: { label: string; url?: string } = {
       label: `Session: ${ref.agent} ${ref.session_id}`,
     }
-    if (typeof ref.url === 'string') {
+    const link = event.transcript_url ?? ref.url
+    if (typeof link === 'string') {
       try {
-        const url = new URL(ref.url)
+        const url = new URL(link)
         if (
           (url.protocol === 'http:' || url.protocol === 'https:') &&
           !url.username &&
           !url.password &&
-          !ref.url.includes('?') &&
-          !ref.url.includes('#')
+          !link.includes('?') &&
+          !link.includes('#')
         ) {
-          session.url = ref.url
+          session.url = link
         }
       } catch {
         // A valid identifier remains useful without a usable locator.
@@ -86,13 +86,16 @@
         {@const descriptor = describeKataEvent(event)}
         {@const EventIcon = descriptor.icon}
         {@const time = eventTime(event.created_at)}
-        {@const session = closingSession(event)}
+        {@const session = eventSession(event)}
         <li class="event-row" data-tone={descriptor.tone}>
           <span class="event-icon" aria-hidden="true">
             <EventIcon size={14} strokeWidth={1.8} />
           </span>
           <span class="event-label"
-            >{event.actor === selfActor ? 'You' : event.actor} {descriptor.label}</span
+            >{event.actor === selfActor ? 'You' : event.actor}{event.attributed_teammate
+              ? ` / ${event.attributed_teammate}`
+              : ''}
+            {descriptor.label}</span
           >
           {#if time}
             <time class="event-time" datetime={event.created_at} title={time.full}
@@ -145,8 +148,12 @@
     display: grid;
     grid-template-columns: auto minmax(0, 1fr) auto;
     align-items: baseline;
-    gap: 8px;
+    column-gap: 8px;
     min-height: 24px;
+  }
+
+  .event-row + .event-row {
+    margin-top: var(--space-3, 6px);
   }
 
   .event-label {

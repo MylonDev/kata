@@ -3,6 +3,7 @@ package mcpserver
 import (
 	"context"
 	"errors"
+	"strconv"
 	"strings"
 	"time"
 
@@ -15,12 +16,15 @@ import (
 
 // AssignInput names the issue and its new owner.
 type AssignInput struct {
-	Ref   string `json:"ref"`
-	Owner string `json:"owner" jsonschema:"Actor that will own the issue"`
+	ContributionInput
+	Ref      string `json:"ref"`
+	Owner    string `json:"owner" jsonschema:"Actor that will own the issue"`
+	Revision *int64 `json:"revision,omitempty" jsonschema:"Current positive issue revision from kata_status or kata_show for a conditional assignment"`
 }
 
 // UnassignInput names the issue whose owner to clear.
 type UnassignInput struct {
+	ContributionInput
 	Ref           string  `json:"ref"`
 	ExpectedOwner *string `json:"expected_owner,omitempty" jsonschema:"Clear only while this actor still owns the issue"`
 }
@@ -45,6 +49,9 @@ type InboxRequest struct {
 	FromAddress  string  `json:"from_address" jsonschema:"Exact sender address for notify --to"`
 	Teammate     string  `json:"teammate,omitempty"`
 	Message      string  `json:"message"`
+	Re           string  `json:"re,omitempty" jsonschema:"Referenced comment UID, when linked"`
+	Kind         string  `json:"kind,omitempty" jsonschema:"Typed reply kind, when this signal reports an answer"`
+	Broadcast    bool    `json:"broadcast,omitzero"`
 }
 
 // InboxOutput lists attention requests without clearing them.
@@ -63,6 +70,7 @@ type StatusInput struct {
 
 // StatusOutput reports who holds an issue and who this server writes as.
 type StatusOutput struct {
+	TimedClaimActor     string          `json:"timed_claim_actor,omitempty" jsonschema:"Actor the hub assigns to a timed claim when known; the claim response gives the final owner"`
 	Project             ProjectIdentity `json:"project"`
 	Ref                 string          `json:"ref"`
 	QualifiedRef        string          `json:"qualified_ref"`
@@ -85,16 +93,25 @@ type StatusOutput struct {
 func registerCoordinationTools(server *sdkmcp.Server, handlers toolHandlers) {
 	read := toolHints(true, false, false)
 	mutating := toolHints(false, true, false)
-	addTool(server, "kata.assign", "Assign issue", "Make another actor the owner of an issue.", mutating, handlers.assign)
+	addContributionTool(server, handlers, "kata.assign", "Assign issue", "Make another actor the owner of an issue. Pass revision to reject stale assignments.", mutating, handlers.assign)
 	addTool(server, "kata.inbox", "Read inbox", "List open issues that ask an exact recipient for attention. Follow next_cursor until absent, including empty pages. Reading does not clear them. Native Events can signal changes.", read, handlers.inbox)
+	addContributionTool(server, handlers, "kata.notify", "Request attention", "Send or clear an exact-recipient inbox signal. Optional re requests a comment answer; broadcasts use the daemon's bounded audience and rate limit. Identical targeted retries are no-ops unless no_replace is true, which returns a conflict. This does not change work.attention.", mutating, handlers.notify)
 	addTool(server, "kata.status", "Issue status", "Show who owns or holds an issue and which actor this server writes as.", read, handlers.status)
-	addTool(server, "kata.unassign", "Unassign issue", "Clear an issue's owner, optionally only while an expected owner still holds it.", mutating, handlers.unassign)
+	addContributionTool(server, handlers, "kata.unassign", "Unassign issue", "Clear an issue's owner, optionally only while an expected owner still holds it.", mutating, handlers.unassign)
 }
 
 func (h toolHandlers) assign(ctx context.Context, _ *sdkmcp.CallToolRequest, input AssignInput) (*sdkmcp.CallToolResult, MutationOutput, error) {
 	owner := strings.TrimSpace(input.Owner)
 	if owner == "" {
 		return nil, MutationOutput{}, errors.New("owner must not be empty")
+	}
+	var headers *generated.AssignIssueHeaders
+	if input.Revision != nil {
+		if *input.Revision < 1 {
+			return nil, MutationOutput{}, errors.New("revision must be positive")
+		}
+		ifMatch := `"rev-` + strconv.FormatInt(*input.Revision, 10) + `"`
+		headers = &generated.AssignIssueHeaders{IfMatch: &ifMatch}
 	}
 	project, ref, err := h.options.Scope.IssueTarget(ctx, h.options.Client, input.Ref, true)
 	if err != nil {
@@ -103,6 +120,7 @@ func (h toolHandlers) assign(ctx context.Context, _ *sdkmcp.CallToolRequest, inp
 	response, err := h.options.Client.AssignIssue(ctx, &generated.AssignIssueRequestOptions{
 		PathParams: &generated.AssignIssuePath{ProjectID: project.ID, Ref: ref},
 		Body:       &generated.AssignIssueBody{Actor: &h.options.Actor, Owner: owner},
+		Header:     headers,
 	})
 	if err != nil {
 		return nil, MutationOutput{}, err
@@ -162,7 +180,7 @@ func (h toolHandlers) inbox(ctx context.Context, request *sdkmcp.CallToolRequest
 			continue
 		}
 		// Skip malformed requests the same way the CLI inbox does.
-		value, valid := parseInboxNotification(issue.metadata[key])
+		value, valid := parseInboxNotification(issue.Blocked != nil && *issue.Blocked, key, issue.metadata[key])
 		if !valid {
 			continue
 		}
@@ -171,6 +189,7 @@ func (h toolHandlers) inbox(ctx context.Context, request *sdkmcp.CallToolRequest
 		output.Requests = append(output.Requests, InboxRequest{
 			IssueUID: issue.UID, ProjectUID: issue.projectUID, Ref: issue.Ref, QualifiedRef: issue.QualifiedRef, WebURL: issue.WebURL, Title: issue.Title,
 			From: value.From, FromAddress: address, Teammate: value.Teammate, Message: value.Message,
+			Re: value.Re, Kind: value.Kind, Broadcast: value.Broadcast,
 		})
 	}
 	return successResult(), output, nil
@@ -197,12 +216,15 @@ func (h toolHandlers) status(ctx context.Context, _ *sdkmcp.CallToolRequest, inp
 	}
 	issue := shown.Issue
 	output := StatusOutput{
-		Project: project, Ref: issue.ShortID, QualifiedRef: project.Name + "#" + issue.ShortID,
+		Project: project, Ref: outputRef(h.options.Scope.Mode(), issue.ShortID, project.Name+"#"+issue.ShortID), QualifiedRef: project.Name + "#" + issue.ShortID,
 		Status: issue.Status, Revision: issue.Revision, Owner: issue.Owner,
 		AssignmentExpiresOn: formatOptionalTime(issue.AssignmentExpiresOn),
 		PendingLeaseCount:   len(shown.PendingLeases),
 		Actor:               h.options.Actor, ActorSource: "startup",
 		AuthKind: instance.Auth.Kind, Instance: instance.InstanceUID,
+	}
+	if shown.TimedClaimActor != nil {
+		output.TimedClaimActor = *shown.TimedClaimActor
 	}
 	if instance.Auth.Actor != nil && *instance.Auth.Actor != "" {
 		output.Actor, output.ActorSource = *instance.Auth.Actor, "daemon"

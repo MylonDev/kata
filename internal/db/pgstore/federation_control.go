@@ -10,6 +10,9 @@ import (
 	"time"
 
 	"go.kenn.io/kata/internal/db"
+	"go.kenn.io/kata/internal/db/crondb"
+	"go.kenn.io/kata/internal/db/feddb"
+	"go.kenn.io/kata/internal/db/mcpevent"
 )
 
 const federationBindingSelect = `SELECT project_id, role, hub_url, hub_project_id,
@@ -59,7 +62,7 @@ func (s *Store) RebindFederationBinding(
 	var output db.FederationBinding
 	err := s.withSerializableTx(ctx, func(tx *sql.Tx) error {
 		output = db.FederationBinding{}
-		if err := db.LockCronProject(ctx, tx, p.ProjectID); err != nil {
+		if err := crondb.LockCronProject(ctx, tx, p.ProjectID); err != nil {
 			return err
 		}
 		current, err := scanFederationBinding(tx.QueryRowContext(ctx,
@@ -119,6 +122,9 @@ func (s *Store) UpsertFederationBinding(ctx context.Context, input db.Federation
 			return err
 		}
 		if input.Role == db.FederationRoleSpoke {
+			if err := publications.EnsureNoPending(ctx, tx, input.ProjectID, 0); err != nil {
+				return err
+			}
 			var issueSyncProjectID int64
 			err := tx.QueryRowContext(ctx, `SELECT project_id FROM issue_sync_bindings
 WHERE project_id=$1 AND enabled=1`, input.ProjectID).Scan(&issueSyncProjectID)
@@ -144,8 +150,14 @@ WHERE project_id=$1 AND active=1 LIMIT 1`, input.ProjectID).Scan(&externalRootBi
 		if err != nil {
 			return err
 		}
-		if err := db.CheckRelayBindingUpdate(previous, input); err != nil {
+		if err := feddb.CheckRelayBindingUpdate(previous, input); err != nil {
 			return err
+		}
+		joining := previous == nil && input.Role == db.FederationRoleSpoke
+		if joining {
+			if err := db.PreparePrivateIssuesForShare(ctx, tx, input.ProjectID, true, s.privateIssueWriter(ctx, tx)); err != nil {
+				return mapSQLError(err, nil)
+			}
 		}
 		if input.PushEnabled && input.Enabled && input.RelayConfig == nil {
 			var prior int64
@@ -183,6 +195,33 @@ updated_at=to_char(now() AT TIME ZONE 'UTC','YYYY-MM-DD"T"HH24:MI:SS.MS"Z"')`,
 		}
 		if err := reconcileFederationBindingTransitionLinks(ctx, tx, previous, output); err != nil {
 			return err
+		}
+		if joining {
+			returned, err := db.ReturnedPrivateIssues(ctx, tx, input.ProjectID)
+			if err != nil {
+				return mapSQLError(err, nil)
+			}
+			if len(returned) > 0 {
+				// The rebuild changes visible rows without an event of its own, so
+				// move every reader's cursor past the old state.
+				project, err := scanProject(tx.QueryRowContext(ctx, projectSelect+` WHERE id=$1`, input.ProjectID))
+				if err != nil {
+					return err
+				}
+				reset, err := s.insertEventTx(ctx, tx, eventInsert{
+					ProjectID: project.ID, ProjectUID: project.UID, ProjectName: project.Name,
+					Type: db.ProjectScopeResetEventType, Actor: "system", Payload: "{}", SkipRelay: true,
+				})
+				if err != nil {
+					return err
+				}
+				if err := feddb.RecordFederationProjectUIReset(ctx, tx, project, reset.ID); err != nil {
+					return err
+				}
+				if err := s.materializeFederatedProjectScopedTx(ctx, tx, input.ProjectID, federatedMaterializeOptions{issueScope: returned, reconcileLinks: true}); err != nil {
+					return err
+				}
+			}
 		}
 		if !db.PreserveFederationLeaveFenceOnStop(previous, input) {
 			if _, err = tx.ExecContext(ctx, `DELETE FROM meta WHERE key=$1 || (SELECT uid FROM projects WHERE id=$2)`, db.FederationLeaveFencePrefix, input.ProjectID); err != nil {
@@ -245,7 +284,7 @@ func (s *Store) AdvanceFederationPullCursor(ctx context.Context, projectID, next
 
 // AcknowledgeFederationPush advances the push cursor. When the hub named
 // adoption snapshots it did not store, the same transaction deletes them and
-// rebuilds the project, so an interruption leaves either the whole batch to
+// reconciles their issues, so an interruption leaves either the whole batch to
 // push again or the finished progress, and the home never shows rows built
 // from a snapshot it no longer holds.
 func (s *Store) AcknowledgeFederationPush(ctx context.Context, projectID, nextCursor int64, supersededEventUIDs []string) error {
@@ -257,28 +296,33 @@ func (s *Store) AcknowledgeFederationPush(ctx context.Context, projectID, nextCu
 			return db.FoldFederationAcknowledgedEvents(ctx, tx, projectID, s.InstanceUID())
 		})
 	}
-	return s.materializeFederatedProjectAfter(ctx, projectID, func(ctx context.Context, tx *sql.Tx) error {
-		deleted, err := db.AcknowledgeSupersededFederationSnapshots(ctx, tx, projectID, s.instanceUID, supersededEventUIDs)
+	original := ctx
+	runCtx := withProjectAccessFence(original, true)
+	var resets *db.FederationMoveResetCapture
+	err := s.withSerializableTx(runCtx, func(tx *sql.Tx) error {
+		var applyCtx context.Context
+		applyCtx, resets = db.WithFederationMoveResetCapture(runCtx)
+		ack, err := feddb.AcknowledgeSupersededFederationSnapshots(applyCtx, tx, projectID, s.instanceUID, supersededEventUIDs)
 		if err != nil {
 			return err
 		}
-		if err := updateFederationCursor(ctx, tx, projectID, nextCursor, true); err != nil {
+		if err := updateFederationCursor(applyCtx, tx, projectID, nextCursor, true); err != nil {
 			return err
 		}
-		if err := db.FoldFederationAcknowledgedEvents(ctx, tx, projectID, s.InstanceUID()); err != nil {
+		if err := db.FoldFederationAcknowledgedEvents(applyCtx, tx, projectID, s.InstanceUID()); err != nil {
 			return err
 		}
-		if deleted == 0 {
+		if ack.Deleted == 0 {
 			return nil
 		}
 		// The rebuild that follows changes visible rows without a new event of
 		// its own. A reset event moves every reader's cursor past the state
 		// built from the deleted snapshots.
 		var projectUID, projectName string
-		if err := tx.QueryRowContext(ctx, `SELECT uid, name FROM projects WHERE id=$1`, projectID).Scan(&projectUID, &projectName); err != nil {
+		if err := tx.QueryRowContext(applyCtx, `SELECT uid, name FROM projects WHERE id=$1`, projectID).Scan(&projectUID, &projectName); err != nil {
 			return fmt.Errorf("read project for federation push acknowledgement: %w", err)
 		}
-		reset, err := s.insertEventTx(ctx, tx, eventInsert{
+		reset, err := s.insertEventTx(applyCtx, tx, eventInsert{
 			ProjectID: projectID, ProjectUID: projectUID, ProjectName: projectName,
 			Type: db.ProjectScopeResetEventType, Actor: "system", Payload: "{}", SkipRelay: true,
 		})
@@ -287,8 +331,66 @@ func (s *Store) AcknowledgeFederationPush(ctx context.Context, projectID, nextCu
 		}
 		// Open stream clients learn of the reset from the caller after commit,
 		// and from the stored cursor on their next heartbeat.
-		return db.RecordFederationProjectUIReset(ctx, tx, db.Project{ID: projectID, UID: projectUID, Name: projectName}, reset.ID)
+		if err := feddb.RecordFederationProjectUIReset(applyCtx, tx, db.Project{ID: projectID, UID: projectUID, Name: projectName}, reset.ID); err != nil {
+			return err
+		}
+		if ack.FullScope || len(ack.IssueUIDs) == 0 {
+			if err := s.materializeFederatedProjectTx(applyCtx, tx, projectID, true, nil, nil); err != nil {
+				return err
+			}
+		} else {
+			if err := s.materializeFederatedProjectScopedTx(applyCtx, tx, projectID, federatedMaterializeOptions{
+				issueScope:     ack.IssueUIDs,
+				reconcileLinks: true,
+			}); err != nil {
+				return err
+			}
+		}
+		if err := feddb.RecordFederationCurrentProjectResets(applyCtx, tx, feddb.FederationPulledEventUIDs(applyCtx), func(project db.Project) (int64, error) {
+			event, err := s.insertEventTx(applyCtx, tx, eventInsert{ProjectID: project.ID, ProjectUID: project.UID, ProjectName: project.Name, Type: db.ProjectScopeResetEventType, Actor: "system", Payload: "{}", SkipRelay: true})
+			return event.ID, err
+		}); err != nil {
+			return err
+		}
+		return mcpevent.RecordMCPEventsRematch(applyCtx, tx, feddb.FederationPulledEventUIDs(applyCtx))
 	})
+	if err == nil && resets != nil {
+		feddb.CommitFederationMoveResets(original, resets.Resets)
+	}
+	return err
+}
+
+// AcknowledgeFederationPushEvents records accepted local-origin events out of
+// order and folds the monotonic push cursor through any consecutive
+// acknowledged prefix without skipping earlier unresolved events.
+func (s *Store) AcknowledgeFederationPushEvents(ctx context.Context, projectID int64, eventUIDs []string) error {
+	return s.withSerializableTx(ctx, func(tx *sql.Tx) error {
+		result, err := tx.ExecContext(ctx, `UPDATE federation_bindings SET
+last_sync_at=to_char(now() AT TIME ZONE 'UTC','YYYY-MM-DD"T"HH24:MI:SS.MS"Z"'),
+updated_at=to_char(now() AT TIME ZONE 'UTC','YYYY-MM-DD"T"HH24:MI:SS.MS"Z"')
+WHERE project_id=$1`, projectID)
+		if err != nil {
+			return mapSQLError(err, nil)
+		}
+		count, err := result.RowsAffected()
+		if err != nil {
+			return mapSQLError(err, nil)
+		}
+		if count == 0 {
+			return db.ErrNotFound
+		}
+		if err := db.RecordFederationAcknowledgedEvents(ctx, tx, projectID, eventUIDs); err != nil {
+			return mapSQLError(err, nil)
+		}
+		return mapSQLError(db.FoldFederationAcknowledgedEvents(ctx, tx, projectID, s.InstanceUID()), nil)
+	})
+}
+
+// IsFederationEventAcknowledged reports whether an event in projectID is
+// already accepted on the hub.
+func (s *Store) IsFederationEventAcknowledged(ctx context.Context, projectID int64, eventUID string) (bool, error) {
+	acknowledged, err := db.IsFederationEventAcknowledged(ctx, s, projectID, eventUID, s.InstanceUID())
+	return acknowledged, mapSQLError(err, nil)
 }
 
 // AdvanceFederationPushCursor advances the acknowledged local event id monotonically.
@@ -332,7 +434,7 @@ func (s *Store) EnableFederationPush(ctx context.Context, projectID int64, curso
 	var output db.FederationBinding
 	err := s.withSerializableTx(ctx, func(tx *sql.Tx) error {
 		output = db.FederationBinding{}
-		if err := db.LockCronProject(ctx, tx, projectID); err != nil {
+		if err := crondb.LockCronProject(ctx, tx, projectID); err != nil {
 			return err
 		}
 		binding, err := scanFederationBinding(tx.QueryRowContext(ctx,
@@ -370,7 +472,7 @@ func (s *Store) DisableFederationPushWhenSettled(ctx context.Context, projectID 
 	var output db.FederationBinding
 	err := s.withSerializableTx(ctx, func(tx *sql.Tx) error {
 		output = db.FederationBinding{}
-		if err := db.LockCronProject(ctx, tx, projectID); err != nil {
+		if err := crondb.LockCronProject(ctx, tx, projectID); err != nil {
 			return err
 		}
 		binding, err := scanFederationBinding(tx.QueryRowContext(ctx,
@@ -475,7 +577,7 @@ func (s *Store) ReplaceFederationBoundActorWhenSettled(ctx context.Context, proj
 	var output db.FederationBinding
 	err := s.withSerializableTx(ctx, func(tx *sql.Tx) error {
 		output = db.FederationBinding{}
-		if err := db.LockCronProject(ctx, tx, projectID); err != nil {
+		if err := crondb.LockCronProject(ctx, tx, projectID); err != nil {
 			return err
 		}
 		binding, err := scanFederationBinding(tx.QueryRowContext(ctx,
@@ -597,7 +699,7 @@ func (s *Store) CreateFederationEnrollment(
 	ctx context.Context,
 	input db.CreateFederationEnrollmentParams,
 ) (db.CreatedFederationEnrollment, error) {
-	prepared, err := db.PrepareFederationEnrollmentParams(input)
+	prepared, err := feddb.PrepareFederationEnrollmentParams(input)
 	if err != nil {
 		return db.CreatedFederationEnrollment{}, err
 	}
@@ -617,7 +719,7 @@ func (s *Store) CreateProjectFederationEnrollment(
 	ctx context.Context,
 	input db.CreateFederationEnrollmentParams,
 ) (db.CreatedFederationEnrollment, error) {
-	prepared, err := db.PrepareFederationEnrollmentParams(input)
+	prepared, err := feddb.PrepareFederationEnrollmentParams(input)
 	if err != nil {
 		return db.CreatedFederationEnrollment{}, err
 	}
@@ -633,7 +735,7 @@ func (s *Store) CreateProjectFederationEnrollment(
 			existing, err := scanFederationEnrollment(tx.QueryRowContext(ctx,
 				federationEnrollmentSelect+` WHERE token_hash = $1`, db.FederationTokenHash(p.Token)))
 			if err == nil {
-				if !db.FederationEnrollmentMatchesCreate(existing, p) {
+				if !feddb.FederationEnrollmentMatchesCreate(existing, p) {
 					return db.ErrFederationEnrollmentTokenConflict
 				}
 				output = db.CreatedFederationEnrollment{Enrollment: existing, Token: p.Token}
@@ -662,7 +764,7 @@ func (s *Store) RotateFederationEnrollment(
 	if input.Token == "" {
 		return db.CreatedFederationEnrollment{}, fmt.Errorf("federation enrollment rotation requires replacement token")
 	}
-	prepared, err := db.PrepareFederationEnrollmentParams(input)
+	prepared, err := feddb.PrepareFederationEnrollmentParams(input)
 	if err != nil {
 		return db.CreatedFederationEnrollment{}, err
 	}
@@ -690,7 +792,7 @@ func (s *Store) RotateFederationEnrollment(
 			federationEnrollmentSelect+` WHERE token_hash=$1`, db.FederationTokenHash(p.Token)))
 		matched := err == nil
 		if matched {
-			if !db.FederationEnrollmentMatchesCreate(existing, p) {
+			if !feddb.FederationEnrollmentMatchesCreate(existing, p) {
 				return db.ErrFederationEnrollmentTokenConflict
 			}
 		} else if !errors.Is(err, db.ErrNotFound) {
@@ -718,7 +820,7 @@ WHERE revoked_at IS NULL AND spoke_instance_uid=$1 AND project_id=$2 AND token_h
 	return output, err
 }
 
-func createFederationEnrollmentTx(ctx context.Context, tx *sql.Tx, prepared db.PreparedFederationEnrollment) (db.CreatedFederationEnrollment, error) {
+func createFederationEnrollmentTx(ctx context.Context, tx *sql.Tx, prepared feddb.PreparedFederationEnrollment) (db.CreatedFederationEnrollment, error) {
 	if prepared.Params.SpokeName != "" {
 		if err := lockSpokeNames(ctx, tx); err != nil {
 			return db.CreatedFederationEnrollment{}, err
@@ -739,7 +841,7 @@ func createFederationEnrollmentTx(ctx context.Context, tx *sql.Tx, prepared db.P
 func insertFederationEnrollmentTx(
 	ctx context.Context,
 	tx *sql.Tx,
-	prepared db.PreparedFederationEnrollment,
+	prepared feddb.PreparedFederationEnrollment,
 ) (db.CreatedFederationEnrollment, error) {
 	input := prepared.Params
 	var projectID any
@@ -764,7 +866,7 @@ RETURNING id`, db.FederationTokenHash(input.Token),
 		if selectErr != nil {
 			return db.CreatedFederationEnrollment{}, selectErr
 		}
-		if !db.FederationEnrollmentMatchesCreate(enrollment, input) {
+		if !feddb.FederationEnrollmentMatchesCreate(enrollment, input) {
 			return db.CreatedFederationEnrollment{}, db.ErrFederationEnrollmentTokenConflict
 		}
 		return db.CreatedFederationEnrollment{Enrollment: enrollment, Token: input.Token}, nil

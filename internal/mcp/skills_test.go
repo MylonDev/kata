@@ -2,64 +2,16 @@ package mcpserver
 
 import (
 	"encoding/json"
-	"flag"
 	"fmt"
-	"slices"
+	"regexp"
 	"strings"
 	"testing"
 
 	sdkmcp "github.com/modelcontextprotocol/go-sdk/mcp"
 	"github.com/stretchr/testify/require"
-	"pgregory.net/rapid"
 
 	"go.kenn.io/kata/internal/storageadmin"
 )
-
-func mutatedNameGen(names []string) *rapid.Generator[string] {
-	return rapid.Custom(func(t *rapid.T) string {
-		name := rapid.SampledFrom(names).Draw(t, "guide")
-		return rapid.SampledFrom([]string{
-			strings.ToUpper(name), " " + name + "\t", "\u00a0" + name + "\u2003",
-			name[:1] + " " + name[1:], "../" + name, "/" + name, name + ".md", "x" + name, name + "x",
-		}).Draw(t, "mutation")
-	})
-}
-
-func TestSkillsLookupOutcomes(t *testing.T) {
-	// Rapid configures case counts per process; keep this test's existing budget.
-	previousChecks := flag.Lookup("rapid.checks").Value.String()
-	require.NoError(t, flag.Set("rapid.checks", "1000"))
-	defer func() { require.NoError(t, flag.Set("rapid.checks", previousChecks)) }()
-	names := []string{"setup", "quickstart", "workflow", "issues", "claiming", "closing", "teammates", "scheduling", "events"}
-	gen := rapid.OneOf(rapid.String(), rapid.SampledFrom(names), mutatedNameGen(names), rapid.SampledFrom([]string{"", "\t\n\u2003", "/tmp/guide.md", "..", "workflow\x00"}))
-	rapid.Check(t, func(rt *rapid.T) {
-		raw := gen.Draw(rt, "name")
-		res, out, err := (toolHandlers{}).skills(t.Context(), nil, SkillsInput{Name: raw})
-		name := strings.TrimSpace(raw)
-		if name != "" && !slices.Contains(names, name) {
-			require.EqualError(rt, err, fmt.Sprintf("unknown guide %q; available: %s", name, strings.Join(names, ", ")))
-			require.Nil(rt, res)
-			require.Empty(rt, out.Skills)
-			return
-		}
-		require.NoError(rt, err)
-		require.Len(rt, res.Content, 1)
-		text := res.Content[0].(*sdkmcp.TextContent).Text
-		if name == "" {
-			var got []string
-			for _, summary := range out.Skills {
-				got = append(got, summary.Name)
-				require.Contains(rt, text, "- "+summary.Name+": "+summary.Title+". "+summary.Summary)
-			}
-			require.Equal(rt, names, got)
-		} else {
-			require.Len(rt, out.Skills, 1)
-			require.Equal(rt, name, out.Skills[0].Name)
-			md, _ := SkillMarkdown(name)
-			require.Equal(rt, md, text)
-		}
-	})
-}
 
 func TestSkillsSchemaBoundary(t *testing.T) {
 	session := connectRawTestServerWithOptions(t, Options{Client: inertTestClient(t), ProjectID: 42, ProjectName: "spoke-project", Actor: "example-agent", Version: "test-version"})
@@ -75,7 +27,7 @@ func TestSkillsSchemaBoundary(t *testing.T) {
 		{"whitespace", map[string]any{"name": "\u2003\t"}, ""},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			result, err := session.CallTool(t.Context(), &sdkmcp.CallToolParams{Name: "kata.skills", Arguments: tc.args})
+			result, err := session.CallTool(t.Context(), &sdkmcp.CallToolParams{Name: "kata_skills", Arguments: tc.args})
 			require.NoError(t, err)
 			require.Equal(t, tc.want != "", result.IsError, "%s", mustJSON(t, result))
 			if tc.want != "" {
@@ -88,7 +40,7 @@ func TestSkillsSchemaBoundary(t *testing.T) {
 func TestSkillsGetReturnsOneTextBlock(t *testing.T) {
 	session := connectTestServer(t)
 	for _, name := range SkillGuides() {
-		result, err := session.CallTool(t.Context(), &sdkmcp.CallToolParams{Name: "kata.skills", Arguments: map[string]any{"name": name}})
+		result, err := session.CallTool(t.Context(), &sdkmcp.CallToolParams{Name: "kata_skills", Arguments: map[string]any{"name": name}})
 		require.NoError(t, err)
 		require.False(t, result.IsError)
 		require.Len(t, result.Content, 1)
@@ -138,7 +90,7 @@ func TestSkillsDeterministicAndScopeIndependent(t *testing.T) {
 						for _, name := range names {
 							want, output, err := (toolHandlers{}).skills(t.Context(), nil, SkillsInput{Name: name})
 							require.NoError(t, err)
-							got, err := session.CallTool(t.Context(), &sdkmcp.CallToolParams{Name: "kata.skills", Arguments: map[string]any{"name": name}})
+							got, err := session.CallTool(t.Context(), &sdkmcp.CallToolParams{Name: "kata_skills", Arguments: map[string]any{"name": name}})
 							require.NoError(t, err)
 							require.False(t, got.IsError)
 							require.Equal(t, want.Content, got.Content)
@@ -168,9 +120,45 @@ func TestSkillGuidesStayBounded(t *testing.T) {
 }
 
 func TestSkillCatalogOrder(t *testing.T) {
-	want := []string{"setup", "quickstart", "workflow", "issues", "claiming", "closing", "teammates", "scheduling", "events"}
+	want := []string{"setup", "quickstart", "workflow", "issues", "claiming", "closing", "teammates", "scheduling", "events", "cron", "sandbox"}
 	require.Equal(t, want, SkillGuides())
 	returned := SkillGuides()
 	returned[0] = "changed"
 	require.Equal(t, want, SkillGuides(), "callers must not mutate the catalog")
+}
+
+// The MCP cron guide serves the embedded authoring page without its
+// frontmatter, then maps its CLI steps to tools that exist in the catalog.
+func TestCronSkillServesTheEmbeddedGuide(t *testing.T) {
+	md, ok := SkillMarkdown("cron")
+	require.True(t, ok)
+	sections, err := docSections()
+	require.NoError(t, err)
+	var pageSections int
+	for _, section := range sections {
+		if strings.HasPrefix(section.id, "guide/cron-authoring.md") {
+			pageSections++
+			require.Contains(t, md, section.content, section.id)
+		}
+	}
+	require.Greater(t, pageSections, 1)
+	require.True(t, strings.HasPrefix(md, "# Author cron jobs with an agent\n"), "frontmatter must not reach agents")
+
+	catalog, err := newToolSearchCatalog(discoveryOptions(t))
+	require.NoError(t, err)
+	for _, tool := range regexp.MustCompile("`(kata_[a-z_]+)`").FindAllStringSubmatch(md, -1) {
+		_, known := catalog.tools[internalToolName(tool[1])]
+		require.True(t, known || tool[1] == "kata_skills", "guide names unknown tool %s", tool[1])
+	}
+	for _, tool := range []string{"kata.cron_new_uid", "kata.cron_job_create", "kata.cron_job_update", "kata.cron_runs"} {
+		require.Contains(t, toolSearchGuides(tool), "cron", tool)
+	}
+	// An agent reaching cron through the loader or create tool is sent to the guide.
+	const pointer = `kata_skills {"name":"cron"}`
+	require.Contains(t, catalog.tools["kata.cron_job_create"].Summary, pointer)
+	for _, section := range toolSections(false, false) {
+		if section.loader == "kata.load_cron" {
+			require.Contains(t, section.description, pointer)
+		}
+	}
 }

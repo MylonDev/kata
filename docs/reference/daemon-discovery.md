@@ -1,12 +1,12 @@
 ---
 title: Daemon discovery
 description: Discover and select the same Kata daemon endpoint and transport precedence used by the CLI.
-last_edited: 2026-11-20
+last_edited: 2026-12-24
 ---
 
 # Daemon discovery
 
-Run `kata daemon locate` from an external client to select the same daemon as the Kata CLI without reimplementing configuration precedence or local runtime discovery. If you are writing a Go program, you can call `client.Discover` from the [Go client](go-client.md) instead of running the command. Its `DiscoverOptions.Daemon` field matches `--daemon <name>`, and `Client.Discovered` reports whether `kind` is `remote`. Unlike the command, Discover does not check whether a remote is reachable. Instead, the first request reports it.
+Run `kata daemon locate` from an external client to select the same daemon as the Kata CLI without reimplementing configuration precedence or local runtime discovery. If you are writing a Go program, you can call `client.Discover` from the [Go client](go-client.md) instead of running the command. Its `DiscoverOptions.Daemon` field matches `--daemon <name>`, and `Client.Discovered` reports the selecting catalog `Name`, a `Source` matching `source`, and whether `kind` is `remote`. A blank (whitespace-only) `Daemon` name counts as no name, while `locate --daemon " "` still labels its source `daemon_flag`. Unlike the command, Discover does not check whether a remote is reachable. Instead, the first request reports it. Also unlike the command, Discover finds a local daemon from before Kata followed links, one that an older Kata started with `KATA_HOME` or the database path reached through a link.
 
 For integrations, request JSON output:
 
@@ -31,13 +31,21 @@ Kata checks these sources in order:
 
 A home-bearing local profile uses its pinned existing storage and exact home runtime, while legacy local entries and the default local selection inspect the current home. None of these selections auto-start during discovery. For a named remote, `KATA_SERVER`, a workspace override, or an active remote, Kata normalizes and probes the target and never replaces it with another target.
 
+`KATA_SERVER`, workspace `server.url`, and named
+catalog URLs accept `unix:///absolute/path/daemon.sock`. Explicit socket selection does not
+read a local runtime record or start a detached daemon; an unavailable socket
+is an error, never permission to choose another target. A socket connection
+can still trigger an operating-system service manager configured for activation.
+`kind=remote` describes its explicit selection and conservative filesystem
+semantics, while `network=unix` describes its transport.
+
 In JSON output, the `source` field groups the selected source as follows:
 
 | `source` | Selection |
 | --- | --- |
 | `daemon_flag` | An explicit `--daemon <name>` entry. |
-| `configured` | `KATA_SERVER`, `.kata.local.toml`, or `active_daemon`. |
-| `local_default` | The default local daemon. |
+| `configured` | `KATA_SERVER`, `.kata.local.toml`, or `active_daemon` naming a remote or a pinned local profile. |
+| `local_default` | The default local daemon, including a legacy local `active_daemon` entry. |
 
 ## Output contract
 
@@ -68,7 +76,7 @@ Pass `--json` for the complete machine-readable contract. For a configured remot
 | `kind` | `local` or `remote`. |
 | `network` | `unix` or `tcp`. |
 | `scheme` | HTTP request scheme, `http` or `https`. Unix sockets use HTTP over the socket and therefore report `http`. |
-| `address` | Transport address: `unix:///path` for a Unix socket, `host:port` for local TCP, or a canonical HTTP(S) origin for a configured remote. |
+| `address` | Transport address: `unix:///path` for a Unix socket, `host:port` for local TCP, or a canonical HTTP(S) origin for a configured TCP endpoint. |
 | `request_base_url` | Base URL for HTTP requests over TCP. This field is omitted for Unix sockets. |
 
 The address fields take these forms:
@@ -76,6 +84,7 @@ The address fields take these forms:
 | Target | `network` | `address` | `request_base_url` |
 | --- | --- | --- | --- |
 | Local Unix socket | `unix` | `unix:///path/to/kata.sock` | Omitted |
+| Explicit Unix socket | `unix` | `unix:///path/to/kata.sock` | Omitted |
 | Local TCP daemon | `tcp` | `127.0.0.1:7777` | `http://127.0.0.1:7777` |
 | Configured remote | `tcp` | `https://daemon.example` | `https://daemon.example` |
 
@@ -101,4 +110,4 @@ Run `kata daemon diagnose --json` to inspect the selected source and path, profi
 
 `daemon status --json` retains `daemons` for the current home and adds this diagnosis as `selected`, and `health --json` includes selected provenance after a successful health request. For exit codes, see the [CLI reference](cli.md).
 
-For a stopped profile, run `kata daemon recover --expect-project-uid <uid>`. Kata verifies existing storage and project identity before startup, then verifies them again. Missing or wrong identity, incompatible schema, and unregistered URL targets cannot be recovered. Failed recovery commands and profile locators use exit code 7 and return an actionable state code such as `wrong_database` or `stopped_local_profile`. For the state table, registration, and environment boundaries, see [Local daemon profiles](../operations/local-daemon-profiles.md).
+For a stopped profile, run `kata daemon recover --expect-project-uid <uid>`. If systemd starts the profile through a socket, start its socket and service units instead; see [Unix socket activation](../operations/socket-activation.md). Kata verifies existing storage and project identity before startup, then verifies them again. Missing or wrong identity, incompatible schema, and unregistered URL targets cannot be recovered. Failed recovery commands and profile locators use exit code 7 and return an actionable state code such as `wrong_database` or `stopped_local_profile`. For the state table, registration, and environment boundaries, see [Local daemon profiles](../operations/local-daemon-profiles.md).

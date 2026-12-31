@@ -2,6 +2,7 @@ package config_test
 
 import (
 	"fmt"
+	"math"
 	"os"
 	"path/filepath"
 	"testing"
@@ -109,6 +110,10 @@ func TestReadTUIConfig(t *testing.T) {
 		{name: "absent file"},
 		{name: "unknown tui key", content: "[tui]\nfuture_option = true\n", wantError: "tui.future_option"},
 		{name: "unrelated invalid web config", content: "[tui]\nmouse = true\n[web]\npublic_origin = \"http://daemon.example\"\n", want: config.TUIConfig{Mouse: true}},
+		{name: "positive limit", content: "[tui]\nlimit = 5000\n", want: config.TUIConfig{Limit: new(5000)}},
+		{name: "unlimited", content: "[tui]\nlimit = 0\n", want: config.TUIConfig{Limit: new(0)}},
+		{name: "negative limit", content: "[tui]\nlimit = -1\n", wantError: "tui.limit must be non-negative"},
+		{name: "overflowing limit", content: fmt.Sprintf("[tui]\nlimit = %d\n", math.MaxInt-1), wantError: "tui.limit"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			home := t.TempDir()
@@ -128,6 +133,14 @@ func TestReadTUIConfig(t *testing.T) {
 	}
 }
 
+func clearEmbeddingEnv(t *testing.T) {
+	t.Helper()
+	t.Setenv("KATA_TRUST_PRIVATE_NETWORK", "")
+	for _, key := range config.SearchEmbeddingsEnvNames {
+		t.Setenv(key, "")
+	}
+}
+
 func TestReadSearchConfig(t *testing.T) {
 	for _, tc := range []struct {
 		name, content, wantError string
@@ -136,6 +149,12 @@ func TestReadSearchConfig(t *testing.T) {
 		want                     config.SearchConfig
 	}{
 		{name: "absent file"},
+		{
+			name:      "off rejects invalid environment",
+			content:   "[search.embeddings]\noff = true\nlocal = true\n",
+			env:       map[string]string{"KATA_SEARCH_EMBEDDINGS_DIMS": "invalid", "KATA_SEARCH_EMBEDDINGS_BASE_URL": "https://embedding.example/v1"},
+			wantError: "KATA_SEARCH_EMBEDDINGS_DIMS",
+		},
 		{name: "unknown search key", content: "[search]\nfuture_option = true\n", wantError: "search.future_option"},
 		{
 			name:          "vertex environment",
@@ -176,10 +195,7 @@ func TestReadSearchConfig(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			home := t.TempDir()
 			t.Setenv("KATA_HOME", home)
-			t.Setenv("KATA_TRUST_PRIVATE_NETWORK", "")
-			for _, key := range []string{"KATA_SEARCH_EMBEDDINGS_API", "KATA_SEARCH_EMBEDDINGS_BASE_URL", "KATA_SEARCH_EMBEDDINGS_MODEL", "KATA_SEARCH_EMBEDDINGS_DIMS", "KATA_SEARCH_EMBEDDINGS_API_KEY_FILE", "KATA_SEARCH_EMBEDDINGS_DOCUMENT_PREFIX", "KATA_SEARCH_EMBEDDINGS_DOCUMENT_SUFFIX", "KATA_SEARCH_EMBEDDINGS_QUERY_PREFIX", "KATA_SEARCH_EMBEDDINGS_QUERY_SUFFIX", "KATA_SEARCH_EMBEDDINGS_REQUEST_DIMENSIONS"} {
-				t.Setenv(key, "")
-			}
+			clearEmbeddingEnv(t)
 			for key, value := range tc.env {
 				t.Setenv(key, value)
 			}
@@ -451,6 +467,83 @@ func TestReadDaemonConfigWebAllowedHostsEnvironment(t *testing.T) {
 	cfg, err := config.ReadDaemonConfig()
 	require.NoError(t, err)
 	assert.Equal(t, []string{"spoke-a:7374", "daemon.example"}, cfg.Web.AllowedHosts)
+}
+
+func TestReadDaemonConfigWebLocalHostnames(t *testing.T) {
+	const local = "[web]\npublic_origin = \"http://kata.example\"\nlocal_hostnames = [\" Kata.Example \"]\n"
+	for _, tt := range []struct {
+		name    string
+		content string
+		env     map[string]string
+		wantErr string
+	}{
+		{name: "plain HTTP needs no network trust", content: local},
+		{name: "keeps network trust for other targets", content: local + "[auth]\ntrust_private_network = true\n"},
+		{name: "no public origin", content: "[web]\nlocal_hostnames = [\"kata.example\"]\n", wantErr: "web.public_origin"},
+		{
+			name:    "hostname does not match origin",
+			content: "[web]\npublic_origin = \"https://daemon.example\"\nlocal_hostnames = [\"kata.example\"]\n",
+			wantErr: "web.public_origin",
+		},
+		{
+			name: "environment origin does not match", content: local,
+			env: map[string]string{"KATA_WEB_PUBLIC_ORIGIN": "https://daemon.example"}, wantErr: "web.public_origin",
+		},
+		{name: "allowed hosts", content: local + "allowed_hosts = [\"backend.example\"]\n", wantErr: "web.allowed_hosts"},
+		{
+			name: "environment allowed hosts", content: local,
+			env: map[string]string{"KATA_WEB_ALLOWED_HOSTS": "backend.example"}, wantErr: "web.allowed_hosts",
+		},
+		{
+			name:    "trusted proxy",
+			content: local + "[auth.proxy]\ntrusted_actor_header = \"X-Actor\"\ntrusted_proxy_listeners = [\"127.0.0.1:7777\"]\n",
+			wantErr: "auth.proxy",
+		},
+		{
+			name:    "unauthenticated network writes",
+			content: local + "[auth]\nallow_unauthenticated_private_network_writes = true\n",
+			wantErr: "auth.allow_unauthenticated_private_network_writes",
+		},
+		{
+			name:    "token identity keeps the plain HTTP rule",
+			content: local + "[auth]\nrequire_token_identity = true\n",
+			wantErr: "auth.trust_private_network",
+		},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			home := t.TempDir()
+			t.Setenv("KATA_HOME", home)
+			for name, value := range tt.env {
+				t.Setenv(name, value)
+			}
+			require.NoError(t, os.WriteFile(filepath.Join(home, "config.toml"), []byte(tt.content), 0o600))
+
+			cfg, err := config.ReadDaemonConfig()
+			if tt.wantErr != "" {
+				require.ErrorContains(t, err, tt.wantErr)
+				return
+			}
+			require.NoError(t, err)
+			assert.Equal(t, []string{"kata.example"}, cfg.Web.LocalHostnames)
+		})
+	}
+}
+
+func TestReadDaemonConfigWebRejectsInvalidLocalHostname(t *testing.T) {
+	for _, host := range []string{
+		"", "http://kata.example", "kata.example:8080", "*.example", ".example", "192.0.2.10", "[2001:db8::1]",
+	} {
+		t.Run(host, func(t *testing.T) {
+			home := t.TempDir()
+			t.Setenv("KATA_HOME", home)
+			require.NoError(t, os.WriteFile(filepath.Join(home, "config.toml"), []byte(
+				"[web]\npublic_origin = \"https://daemon.example\"\nlocal_hostnames = [\"daemon.example\", \""+host+"\"]\n",
+			), 0o600))
+
+			_, err := config.ReadDaemonConfig()
+			require.ErrorContains(t, err, "web.local_hostnames")
+		})
+	}
 }
 
 func TestReadDaemonConfigWebRejectsInvalidPublicOrigin(t *testing.T) {
@@ -1430,37 +1523,27 @@ func TestReadDaemonConfig_EnvCompletesPartialTOMLProxy(t *testing.T) {
 	assert.Equal(t, []string{"unix:///s"}, cfg.Auth.Proxy.TrustedProxyListeners)
 }
 
-func TestReadDaemonConfig_ReadsStorageDSN(t *testing.T) {
-	home := t.TempDir()
-	t.Setenv("KATA_HOME", home)
-	require.NoError(t, os.WriteFile(filepath.Join(home, "config.toml"),
-		[]byte("[storage]\ndsn = \"postgres://db/kata\"\n"), 0o600))
+func TestReadDaemonConfig_StorageDSN(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		raw  string
+		want string
+	}{
+		{name: "reads dsn", raw: "postgres://db/kata", want: "postgres://db/kata"},
+		{name: "trims dsn", raw: "  postgres://db/kata  ", want: "postgres://db/kata"},
+		{name: "empty is zero", raw: "", want: ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			home := t.TempDir()
+			t.Setenv("KATA_HOME", home)
+			require.NoError(t, os.WriteFile(filepath.Join(home, "config.toml"),
+				[]byte("[storage]\ndsn = \""+tc.raw+"\"\n"), 0o600))
 
-	cfg, err := config.ReadDaemonConfig()
-	require.NoError(t, err)
-	assert.Equal(t, "postgres://db/kata", cfg.Storage.DSN)
-}
-
-func TestReadDaemonConfig_TrimsStorageDSN(t *testing.T) {
-	home := t.TempDir()
-	t.Setenv("KATA_HOME", home)
-	require.NoError(t, os.WriteFile(filepath.Join(home, "config.toml"),
-		[]byte("[storage]\ndsn = \"  postgres://db/kata  \"\n"), 0o600))
-
-	cfg, err := config.ReadDaemonConfig()
-	require.NoError(t, err)
-	assert.Equal(t, "postgres://db/kata", cfg.Storage.DSN)
-}
-
-func TestReadDaemonConfig_EmptyStorageDSNIsZero(t *testing.T) {
-	home := t.TempDir()
-	t.Setenv("KATA_HOME", home)
-	require.NoError(t, os.WriteFile(filepath.Join(home, "config.toml"),
-		[]byte("[storage]\ndsn = \"\"\n"), 0o600))
-
-	cfg, err := config.ReadDaemonConfig()
-	require.NoError(t, err)
-	assert.Empty(t, cfg.Storage.DSN)
+			cfg, err := config.ReadDaemonConfig()
+			require.NoError(t, err)
+			assert.Equal(t, tc.want, cfg.Storage.DSN)
+		})
+	}
 }
 
 func TestReadDaemonConfig_ReadsPostgresRuntimePolicy(t *testing.T) {
@@ -1515,6 +1598,28 @@ func TestReadDaemonConfig_StorageRejectsUnknownKey(t *testing.T) {
 	_, err := config.ReadDaemonConfig()
 	require.Error(t, err, "meta.Undecoded() must catch typo'd storage keys")
 	assert.Contains(t, err.Error(), "storage.foo")
+}
+
+func TestReadDaemonConfig_SearchEmbeddingsOffRejectsInvalidEnvironment(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("KATA_HOME", home)
+	t.Setenv("KATA_SEARCH_EMBEDDINGS_DIMS", "invalid")
+	t.Setenv("KATA_SEARCH_EMBEDDINGS_BASE_URL", "https://embedding.example/v1")
+	require.NoError(t, os.WriteFile(filepath.Join(home, "config.toml"), []byte("[search.embeddings]\noff = true\nlocal = true\n"), 0o600))
+	_, err := config.ReadDaemonConfig()
+	require.ErrorContains(t, err, "KATA_SEARCH_EMBEDDINGS_DIMS")
+}
+
+func TestReadDaemonConfig_SearchEmbeddingsOffPreservesProvider(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("KATA_HOME", home)
+	require.NoError(t, os.WriteFile(filepath.Join(home, "config.toml"), []byte("[search.embeddings]\noff = true\nlocal = true\n"), 0o600))
+	cfg, err := config.ReadDaemonConfig()
+	require.NoError(t, err)
+	require.True(t, cfg.Search.Embeddings.HasProvider())
+	require.True(t, cfg.Search.Embeddings.Local)
+	require.False(t, cfg.Search.Embeddings.Enabled())
+	require.False(t, cfg.Search.Embeddings.UsesLocal())
 }
 
 func TestReadDaemonConfig_SearchEmbeddingsValid(t *testing.T) {

@@ -1,6 +1,8 @@
 package recurrenceclient
 
 import (
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"testing"
@@ -8,7 +10,40 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	kataclient "go.kenn.io/kata/pkg/client"
 )
+
+func TestDaemonZoneHealth(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		status int
+		body   string
+		want   string
+		fail   bool
+	}{
+		{"configured", 200, `{"default_timezone":"Europe/Paris"}`, "Europe/Paris", false},
+		{"older daemon", 200, `{}`, "", false},
+		{"failed lookup", 500, `{}`, "", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(tc.status)
+				_, _ = w.Write([]byte(tc.body))
+			}))
+			defer server.Close()
+			client, err := kataclient.NewWithHTTPClient(server.URL, server.Client())
+			require.NoError(t, err)
+			zone, err := DaemonZone(t.Context(), client.Client)
+			if tc.fail {
+				require.Error(t, err)
+			} else {
+				require.NoError(t, err)
+			}
+			require.Equal(t, tc.want, zone)
+		})
+	}
+}
 
 func TestResolveLocalZone(t *testing.T) {
 	link := func(t *testing.T, target string) string {
@@ -45,4 +80,41 @@ func TestLocalZoneUsesEnvironmentAndLocaltimeLink(t *testing.T) {
 	assert.Equal(t, "Asia/Tokyo", LocalZone(path))
 	t.Setenv("TZ", "Europe/Paris")
 	assert.Equal(t, "Europe/Paris", LocalZone(path))
+}
+
+func TestResolveZoneDaemonDefault(t *testing.T) {
+	for _, tc := range []struct{ daemon, local, want string }{
+		{"Europe/Paris", "Asia/Tokyo", "Europe/Paris"},
+		{"", "Asia/Tokyo", "Asia/Tokyo"},
+		{"Local", "Asia/Tokyo", "Asia/Tokyo"},
+		{"", "", "UTC"},
+	} {
+		t.Run(tc.daemon+"/"+tc.local, func(t *testing.T) {
+			zone, err := ResolveZone("", "", "", tc.daemon, func() string { return tc.local })
+			require.NoError(t, err)
+			require.Equal(t, tc.want, zone)
+		})
+	}
+}
+
+func TestNextText(t *testing.T) {
+	const conditional = "next 2027-01-11 once the latest task is done"
+	skipped := new("wontfix")
+	next := new("2027-01-11")
+	for _, tc := range []struct {
+		name, uid, status string
+		reason, date      *string
+		want              string
+	}{
+		{"done", "latest", "closed", new("done"), next, conditional},
+		{"older", "older", "closed", skipped, next, conditional},
+		{"unknown reason", "latest", "closed", nil, next, conditional},
+		{"exhausted", "latest", "closed", skipped, nil, "next none"},
+		{"skipped", "latest", "closed", skipped, next, "stopped: closed as wontfix; reopen this task and close it as done to resume"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r := View{LastMaterializedUID: new("latest"), NextOccurrenceKey: tc.date}
+			assert.Equal(t, tc.want, r.NextText(tc.uid, tc.status, tc.reason))
+		})
+	}
 }

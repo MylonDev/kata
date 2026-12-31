@@ -1,16 +1,21 @@
 <script lang="ts">
+  import {
+    attentionBadgeLabels,
+    attentionReasons,
+    needsReviewLabel,
+    type AttentionViewer,
+  } from '../lib/kata/attention'
   /* eslint-disable svelte/prefer-svelte-reactivity */
   import { onDestroy, tick, untrack, type Snippet } from 'svelte'
   import ChevronDownIcon from '@lucide/svelte/icons/chevron-down'
   import ChevronUpIcon from '@lucide/svelte/icons/chevron-up'
-  import ListChevronsDownUpIcon from '@lucide/svelte/icons/list-chevrons-down-up'
-  import ListChevronsUpDownIcon from '@lucide/svelte/icons/list-chevrons-up-down'
   import { relativeTime, shortDate, localDateString } from '../lib/kata/dates'
   import { kataTaskStatusMatchesFilter } from '../lib/kata/filters'
   import type { KataTaskSearchFilters, KataTaskSummary } from '../lib/kata/types'
   import type { KataCurrentView } from '../lib/kata/authority'
   import {
     DEFAULT_KATA_TASK_SORT,
+    sortSetting,
     sortKataTasks,
     toggleKataTaskSort,
     type KataTaskSort,
@@ -19,13 +24,16 @@
   import {
     Avatar,
     Chip,
-    CopyButton,
+    CopyValue,
+    EmptyState,
     PageHeader,
     SplitResizeHandle,
     copyToClipboard,
+    overlayScrollbars,
     showFlash,
     type SplitResizeEvent,
   } from '@kenn-io/kit-ui'
+  import TaskTreeToggle from './TaskTreeToggle.svelte'
   import ColumnPicker from './ColumnPicker.svelte'
   import {
     KATA_OPTIONAL_TASK_COLUMNS,
@@ -40,6 +48,7 @@
     type KataTaskColumnWidths,
   } from '../lib/kata/columns'
   import { closedReasonLabel, deadlineDate, scheduledDate } from '../lib/kata/view'
+  import { byClosedDesc } from '../lib/kata/board'
   import { markColor } from '../lib/marks'
 
   export interface KataIssueRevealRequest {
@@ -50,8 +59,11 @@
   }
 
   interface Props {
+    lead?: Snippet | undefined
     toolbar?: Snippet | undefined
     headerAccessory?: Snippet | undefined
+    /** A control that switches this list to another layout, such as the board. */
+    layoutControl?: Snippet | undefined
     currentView: KataCurrentView
     now: number
     resultsKey?: string
@@ -63,6 +75,8 @@
     splitDirection?: 'horizontal' | 'vertical'
     onSplitDirectionChange?: (direction: 'horizontal' | 'vertical') => void
     selectedIssueUID?: string | null
+    partial?: boolean
+    openProjects?: number
     loading?: boolean
     statusFilter?: KataTaskSearchFilters['status']
     readyIssueUIDs?: ReadonlySet<string>
@@ -74,13 +88,19 @@
     onOpenGraph?: ((issue: KataTaskSummary) => void) | undefined
     /** Replaces the list, its controls, and the toolbar under the title. */
     empty?: Snippet | undefined
+    /** Whose attention the badges read; see AttentionViewer. */
+    viewer?: AttentionViewer | undefined
+    /** A search or filter is narrowing the list. */
+    filtered?: boolean
   }
 
   const EMPTY_READY_ISSUE_UIDS: ReadonlySet<string> = new Set()
 
   let {
+    lead = undefined,
     toolbar = undefined,
     headerAccessory = undefined,
+    layoutControl = undefined,
     currentView,
     now,
     resultsKey = '',
@@ -92,6 +112,8 @@
     splitDirection = 'horizontal',
     onSplitDirectionChange = () => {},
     selectedIssueUID = null,
+    partial = false,
+    openProjects = 0,
     loading = false,
     statusFilter = 'all',
     readyIssueUIDs = EMPTY_READY_ISSUE_UIDS,
@@ -102,12 +124,14 @@
     onStatusAction = undefined,
     onOpenGraph = undefined,
     empty = undefined,
+    viewer = undefined,
+    filtered = false,
   }: Props = $props()
 
-  const SORT_STORAGE_KEY = 'kata:issue-sort/v1'
   const restoredColumnVisibility = loadKataTaskColumnVisibility()
   const restoredColumnWidths = loadKataTaskColumnWidths()
-  const restoredSort = loadSort()
+  const sortPreference = sortSetting()
+  const restoredSort = sortPreference.value
   const initialSort =
     restoredSort.key === 'id' ||
     (restoredSort.key === 'due' &&
@@ -119,7 +143,7 @@
   let columnWidths = $state<KataTaskColumnWidths>(restoredColumnWidths)
   if (initialSort !== restoredSort) persistSort(initialSort)
 
-  type TaskGridLayout = 'wide' | 'medium' | 'compact' | 'narrow'
+  type TaskGridLayout = 'wide' | 'medium' | 'compact' | 'narrow' | 'phone'
 
   const TASK_COLUMN_TRACKS: Record<
     TaskGridLayout,
@@ -165,6 +189,17 @@
       blockedBy: null,
       tags: null,
     },
+    // Fixed widths: a minmax() column grows before the title's 1fr does.
+    phone: {
+      id: null,
+      project: '16px',
+      updated: null,
+      priority: '62px',
+      due: '72px',
+      owner: null,
+      blockedBy: null,
+      tags: null,
+    },
   }
 
   const TASK_TITLE_TRACKS: Record<TaskGridLayout, string> = {
@@ -172,8 +207,14 @@
     medium: 'minmax(160px, 1fr)',
     compact: 'minmax(150px, 1fr)',
     narrow: 'minmax(140px, 1fr)',
+    phone: 'minmax(80px, 1fr)',
   }
 
+  const SORT_HINTS = {
+    id: { label: 'ID', asc: 'ascending', desc: 'descending' },
+    owner: { label: 'Owner', asc: 'A to Z', desc: 'Z to A' },
+    updated: { label: 'Updated', asc: 'oldest first', desc: 'newest first' },
+  }
   const DEFAULT_COLUMN_WIDTHS: Record<KataOptionalTaskColumn | 'date' | 'closed', number> = {
     date: 128,
     closed: 150,
@@ -189,7 +230,8 @@
 
   const dateView = $derived(currentView.name === 'today' || currentView.name === 'scheduled')
   const logbookView = $derived(currentView.name === 'logbook')
-  const todayDate = $derived(localDateString(new Date(now)))
+  const nowDate = $derived(new Date(now))
+  const todayDate = $derived(localDateString(nowDate))
   const displayColumns = $derived(
     KATA_OPTIONAL_TASK_COLUMNS.filter((column) => {
       if (column.id === 'project' && projectView) return false
@@ -201,6 +243,20 @@
   const visibleOptionalColumns = $derived(
     displayColumns.filter((column) => columnVisibility[column.id]),
   )
+  const visibleColumn = $derived.by(() => {
+    const visible: Record<KataOptionalTaskColumn, boolean> = {
+      id: false,
+      project: false,
+      due: false,
+      updated: false,
+      priority: false,
+      owner: false,
+      blockedBy: false,
+      tags: false,
+    }
+    for (const column of visibleOptionalColumns) visible[column.id] = true
+    return visible
+  })
   type RenderedColumn =
     | { kind: 'task'; id: KataOptionalTaskColumn }
     | { kind: 'date' }
@@ -218,7 +274,9 @@
       ...taskColumns.filter((column) => column.id !== 'id' && column.id !== 'project'),
     ]
   })
-  const effectiveSort = $derived.by(() => {
+  // null is Logbook's order, last closed first, which no saved sort changes.
+  const effectiveSort = $derived.by((): KataTaskSort | null => {
+    if (logbookView || partial) return logbookView ? null : DEFAULT_KATA_TASK_SORT
     const keyColumn = optionalColumnForSort(sort.key)
     return keyColumn &&
       keyColumn !== 'id' &&
@@ -227,15 +285,19 @@
           (column.kind === 'task' && column.id === keyColumn) ||
           (column.kind === 'date' && keyColumn === 'due'),
       )
-      ? ({ key: 'title', direction: 'asc' } satisfies KataTaskSort)
+      ? { key: 'title', direction: 'asc' }
       : sort
   })
 
   function trackForColumn(layout: TaskGridLayout, column: KataOptionalTaskColumn): string | null {
+    // A phone keeps its fixed tracks, whatever widths were saved or sort is on.
+    if (layout === 'phone') return TASK_COLUMN_TRACKS.phone[column]
     if (column === 'project' && detailBeside) return '16px'
     const base =
       TASK_COLUMN_TRACKS[layout][column] ??
-      (column === 'owner' && effectiveSort.key === 'owner' ? TASK_COLUMN_TRACKS.medium.owner : null)
+      (column === 'owner' && effectiveSort?.key === 'owner'
+        ? TASK_COLUMN_TRACKS.medium.owner
+        : null)
     if (!base) return null
     const width = columnWidths[column]
     return width === undefined ? base : `minmax(48px, ${width}px)`
@@ -245,14 +307,18 @@
     return [
       TASK_TITLE_TRACKS[layout],
       ...renderedColumns.map((column) => {
-        if (column.kind === 'date')
+        if (column.kind === 'date') {
+          if (layout === 'phone') return '96px'
           return columnWidths.date === undefined
             ? 'minmax(96px, 128px)'
             : `minmax(48px, ${columnWidths.date}px)`
-        if (column.kind === 'closed')
+        }
+        if (column.kind === 'closed') {
+          if (layout === 'phone') return '110px'
           return columnWidths.closed === undefined
             ? 'minmax(110px, 150px)'
             : `minmax(48px, ${columnWidths.closed}px)`
+        }
         return trackForColumn(layout, column.id) ?? ''
       }),
     ].join(' ')
@@ -262,21 +328,14 @@
   let mediumGridColumns = $derived(taskGridColumns('medium'))
   let compactGridColumns = $derived(taskGridColumns('compact'))
   let narrowGridColumns = $derived(taskGridColumns('narrow'))
+  let phoneGridColumns = $derived(taskGridColumns('phone'))
 
   let expanded: Record<string, boolean> = $state({})
-  let tableBody: HTMLDivElement | null = $state(null)
-  // The rows sit beside the list's reserved scrollbar gutter, so the controls
-  // above them step in by the same width to end where the rows end.
-  let scrollbarWidth = $state(0)
-  $effect(() => {
-    const body = tableBody
-    if (!body) return
-    const observer = new ResizeObserver(() => {
-      scrollbarWidth = body.offsetWidth - body.clientWidth
-    })
-    observer.observe(body)
-    return () => observer.disconnect()
-  })
+  let hoveredRowUID = $state<string | null>(null)
+  let focusedRowUID = $state<string | null>(null)
+  let tableFrame: HTMLDivElement | null = $state(null)
+  let tableHeader: HTMLDivElement | null = $state(null)
+  let tableBody = $state<HTMLDivElement | null>(null)
   let lastResetGeneration = $state<number | null>(null)
   let temporaryRevealChain = $state<readonly KataTaskSummary[]>([])
   let revealOwnedExpansionUIDs = $state<ReadonlySet<string>>(new Set())
@@ -297,7 +356,8 @@
   }
 
   const keepsSystemViewGroups = $derived(
-    ['today', 'scheduled', 'delegated', 'logbook'].includes(currentView.name),
+    // Needs attention keeps its urgency groups: they are the point of the view.
+    ['today', 'scheduled', 'delegated', 'logbook', 'attention'].includes(currentView.name),
   )
   // Project lists are flat; system views retain their date and handoff groups.
   let isProjectScoped = $derived(Boolean(scopedProjectName) && !keepsSystemViewGroups)
@@ -341,8 +401,8 @@
   let shouldFlatten = $derived(
     !isProjectScoped &&
       !keepsSystemViewGroups &&
-      (effectiveSort.key === 'updated' || effectiveSort.key === 'due') &&
-      candidateGroups.length > 1,
+      (effectiveSort?.key === 'updated' || effectiveSort?.key === 'due') &&
+      (candidateGroups.length > 1 || (partial && openProjects > 1)),
   )
 
   let childrenByParentUID = $derived.by(() => {
@@ -356,7 +416,8 @@
         !shouldFlatten &&
         parentGroup !== undefined &&
         childGroup !== undefined &&
-        parentGroup !== childGroup
+        // Last closed first gives a same-day subtask its own row.
+        (parentGroup !== childGroup || effectiveSort === null)
       )
         continue
       const siblings = children.get(parentUID)
@@ -367,6 +428,7 @@
   })
 
   let visibleGroups = $derived.by(() => {
+    if (effectiveSort === null) return candidateGroups
     return candidateGroups
       .map((group) => {
         const visibleKeys = new Set(group.issues.map(issueHierarchyKey))
@@ -476,33 +538,8 @@
     showRows(pinnedRows)
   })
 
-  function loadSort(): KataTaskSort {
-    if (typeof window === 'undefined') return DEFAULT_KATA_TASK_SORT
-    try {
-      const raw = window.localStorage.getItem(SORT_STORAGE_KEY)
-      if (!raw) return DEFAULT_KATA_TASK_SORT
-      const parsed = JSON.parse(raw) as Partial<KataTaskSort>
-      const validKeys: KataTaskSortKey[] = ['priority', 'title', 'updated', 'owner', 'id', 'due']
-      if (
-        parsed.key &&
-        validKeys.includes(parsed.key) &&
-        (parsed.direction === 'asc' || parsed.direction === 'desc')
-      ) {
-        return { key: parsed.key, direction: parsed.direction }
-      }
-    } catch {
-      // Corrupt — fall back to defaults silently.
-    }
-    return DEFAULT_KATA_TASK_SORT
-  }
-
   function persistSort(next: KataTaskSort) {
-    if (typeof window === 'undefined') return
-    try {
-      window.localStorage.setItem(SORT_STORAGE_KEY, JSON.stringify(next))
-    } catch {
-      // Storage unavailable — best-effort.
-    }
+    sortPreference.set(next)
   }
 
   function handleSortClick(key: KataTaskSortKey) {
@@ -526,7 +563,8 @@
       : current
   }
 
-  function setColumnVisibility(next: KataTaskColumnVisibility): void {
+  function setColumnVisibility(column: KataOptionalTaskColumn, checked: boolean): void {
+    const next = { ...columnVisibility, [column]: checked }
     const activeSortColumn = optionalColumnForSort(sort.key)
     const nextSort =
       activeSortColumn && columnVisibility[activeSortColumn]
@@ -537,7 +575,7 @@
       persistSort(sort)
     }
     columnVisibility = next
-    persistKataTaskColumnVisibility(next)
+    persistKataTaskColumnVisibility({ ...loadKataTaskColumnVisibility(), [column]: checked })
   }
 
   let resizeStartWidths: Partial<Record<KataOptionalTaskColumn | 'date' | 'closed', number>> = {}
@@ -587,7 +625,7 @@
     event: SplitResizeEvent,
   ): void {
     updateColumnWidth(column, event)
-    persistKataTaskColumnWidths(columnWidths)
+    persistKataTaskColumnWidths({ ...loadKataTaskColumnWidths(), [column]: columnWidths[column] })
   }
 
   function copyTaskID(issue: KataTaskSummary): void {
@@ -600,17 +638,52 @@
     const deadline = deadlineDate(issue)
     if (deadline) {
       return {
-        label: `Due ${shortDate(deadline, new Date(now))}`,
+        label: `Due ${shortDate(deadline, nowDate)}`,
         overdue: deadline < todayDate,
       }
     }
     const scheduled = scheduledDate(issue)
     if (!scheduled) return { label: '', overdue: false }
-    const date = scheduled === todayDate ? 'today' : shortDate(scheduled, new Date(now))
+    const date = scheduled === todayDate ? 'today' : shortDate(scheduled, nowDate)
     return { label: `Scheduled ${date}`, overdue: false }
   }
 
+  function rowUIDFromTarget(target: EventTarget | null): string | null {
+    return target instanceof Element
+      ? (target.closest<HTMLElement>('.row-frame')?.dataset.rowUid ?? null)
+      : null
+  }
+
+  function handleRowsPointerOver(event: PointerEvent): void {
+    const uid = rowUIDFromTarget(event.target)
+    if (uid !== hoveredRowUID) hoveredRowUID = uid
+  }
+
+  function handleRowsPointerLeave(): void {
+    hoveredRowUID = null
+  }
+
+  function handleRowsFocusIn(event: FocusEvent): void {
+    const uid = rowUIDFromTarget(event.target)
+    if (uid !== focusedRowUID) focusedRowUID = uid
+  }
+
+  function handleRowsFocusOut(event: FocusEvent): void {
+    const next = event.relatedTarget
+    if (next instanceof Node && (event.currentTarget as HTMLElement).contains(next)) {
+      const uid = rowUIDFromTarget(next)
+      if (uid !== focusedRowUID) focusedRowUID = uid
+      return
+    }
+    focusedRowUID = null
+  }
+
   function sortIssues(issues: readonly KataTaskSummary[]): KataTaskSummary[] {
+    // Open tasks, listed when the status filter includes them, go after closed ones.
+    if (effectiveSort === null)
+      return [...issues].sort(
+        (a, b) => Number(!a.closed_at) - Number(!b.closed_at) || byClosedDesc(a, b),
+      )
     return sortKataTasks(
       issues,
       effectiveSort,
@@ -646,7 +719,7 @@
   }
 
   function hasChildren(issue: KataTaskSummary): boolean {
-    return revealSuccessor(issue) !== undefined || visibleChildren(issue).length > 0
+    return revealSuccessor(issue) !== undefined || unsortedVisibleChildren(issue).length > 0
   }
 
   function priorityLabel(priority: number | undefined): string | null {
@@ -713,7 +786,7 @@
       seen.add(issue.uid)
       if (hasChildren(issue)) expandable.push(issue)
       if (expanded[issue.uid] !== true) return
-      for (const child of visibleChildren(issue)) visit(child)
+      for (const child of unsortedVisibleChildren(issue)) visit(child)
     }
 
     for (const issue of issues) visit(issue)
@@ -733,7 +806,7 @@
     nextExpanded[issue.uid] = true
     expanded = { ...expanded, ...nextExpanded }
 
-    for (const child of visibleChildren(issue)) expandIssueTree(child, nextExpanded, seen)
+    for (const child of unsortedVisibleChildren(issue)) expandIssueTree(child, nextExpanded, seen)
   }
 
   function expandAllVisible(): void {
@@ -761,7 +834,7 @@
   }
 
   function sortIndicator(key: KataTaskSortKey): 'asc' | 'desc' | null {
-    return effectiveSort.key === key ? effectiveSort.direction : null
+    return effectiveSort?.key === key ? effectiveSort.direction : null
   }
 
   function sortLabel(key: KataTaskSortKey, label: string): string {
@@ -1113,48 +1186,42 @@
     }
     lastNavigationGeneration = navigationGeneration
   })
+
+  let lastListKey: string | null = null
+  $effect(() => {
+    if (lastListKey !== null && listKey !== lastListKey) {
+      hoveredRowUID = null
+      focusedRowUID = null
+    }
+    lastListKey = listKey
+  })
 </script>
 
 <svelte:window onkeyup={handleWindowKeyup} onblur={handleWindowBlur} />
 
-<section
-  class="issue-list"
-  aria-label="Issues"
-  style:--list-scrollbar-width={`${scrollbarWidth}px`}
->
+<section class="issue-list" aria-label="Issues">
   <div class="pane-header" class:empty-header={!!empty}>
     {#if empty}
       <PageHeader level={2} title={viewTitle(currentView)} />
     {:else}
       <PageHeader level={2} title={viewTitle(currentView)}>
         {#snippet trailing()}
-          <span class="count"
-            >{totalFilteredIssues()} {totalFilteredIssues() === 1 ? 'task' : 'tasks'}</span
-          >
+          <span class="count">
+            {#if partial}
+              Loading…
+            {:else}
+              {totalFilteredIssues()} {totalFilteredIssues() === 1 ? 'task' : 'tasks'}
+            {/if}
+          </span>
           {@render headerAccessory?.()}
         {/snippet}
         {#snippet actions()}
+          {@render layoutControl?.()}
           {#if hasExpandableVisibleRows || hasAnyExpandedRows}
-            <div class="tree-actions" aria-label="Task tree controls">
-              <button
-                class="tree-action"
-                type="button"
-                aria-label={allKnownExpandableRowsExpanded
-                  ? 'Collapse all tasks'
-                  : 'Expand all tasks'}
-                title={allKnownExpandableRowsExpanded ? 'Collapse all tasks' : 'Expand all tasks'}
-                disabled={allKnownExpandableRowsExpanded ? !hasAnyExpandedRows : false}
-                onclick={allKnownExpandableRowsExpanded ? collapseAllVisible : expandAllVisible}
-              >
-                {#if allKnownExpandableRowsExpanded}
-                  <ListChevronsDownUpIcon size={13} strokeWidth={2} />
-                  <span class="action-label">Collapse all</span>
-                {:else}
-                  <ListChevronsUpDownIcon size={13} strokeWidth={2} />
-                  <span class="action-label">Expand all</span>
-                {/if}
-              </button>
-            </div>
+            <TaskTreeToggle
+              expanded={allKnownExpandableRowsExpanded}
+              onclick={allKnownExpandableRowsExpanded ? collapseAllVisible : expandAllVisible}
+            />
           {/if}
           <ColumnPicker
             visibility={columnVisibility}
@@ -1170,26 +1237,37 @@
       <span class="kit-sr-only" aria-live="polite">Loading snapshot</span>
     {/if}
   </div>
+  {#if lead}
+    <!-- The lead keeps its content height above a task list and scrolls when it outgrows the pane. -->
+    <div class="lead" {@attach overlayScrollbars({ axis: 'y' })}>{@render lead()}</div>
+  {/if}
   {#if empty}
-    <div class="table-body">{@render empty()}</div>
+    <div class="table-body" {@attach overlayScrollbars({ axis: 'both' })}>{@render empty()}</div>
   {:else}
     {#if toolbar}{@render toolbar()}{/if}
 
     <div
+      bind:this={tableFrame}
       class="table"
       class:table--project-scoped={isProjectScoped}
       class:table--detail-beside={detailBeside}
-      class:table--keep-owner-sort={effectiveSort.key === 'owner' && columnVisibility.owner}
+      class:table--keep-owner-sort={effectiveSort?.key === 'owner' && columnVisibility.owner}
       style:--table-cols-wide={wideGridColumns}
       style:--table-cols-medium={mediumGridColumns}
       style:--table-cols-compact={compactGridColumns}
       style:--table-cols-narrow={narrowGridColumns}
+      style:--table-cols-phone={phoneGridColumns}
     >
       <!-- The table-body is the keyboard-nav root: any row inside this
          container is reachable via ↓/↑ (j/k), Home/End (g/G), and
          ↔ to expand or collapse subtasks. -->
       <!-- svelte-ignore a11y_no_static_element_interactions -->
-      <div class="table-body" bind:this={tableBody} onkeydown={handleListKeydown}>
+      <div
+        class="table-body"
+        bind:this={tableBody}
+        onkeydown={handleListKeydown}
+        {@attach overlayScrollbars({ axis: 'both', host: tableFrame, insetTop: tableHeader })}
+      >
         {#snippet resizeHandle(column: KataOptionalTaskColumn | 'date' | 'closed', label: string)}
           <div class="column-resize" onfocusin={(event) => rememberColumnWidth(column, event)}>
             <SplitResizeHandle
@@ -1208,35 +1286,39 @@
             />
           </div>
         {/snippet}
-        <div class="table-header">
+        <div class="table-header" bind:this={tableHeader}>
           <div class="column-heading column-heading-title">
-            <button
-              class="col col-title"
-              type="button"
-              aria-label={sortLabel('title', 'Title')}
-              aria-pressed={sortIndicator('title') !== null}
-              onclick={() => handleSortClick('title')}
-            >
-              <span>Title</span>
-              {#if sortIndicator('title') === 'asc'}
-                <ChevronUpIcon size={11} strokeWidth={2} />
-              {:else if sortIndicator('title') === 'desc'}
-                <ChevronDownIcon size={11} strokeWidth={2} />
-              {/if}
-            </button>
-            {#if effectiveSort.key === 'updated'}
-              <!-- Names the order when a narrow list hides the Updated column. -->
-              <span class="sort-hint">
-                <span aria-hidden="true">Updated</span>
-                {#if effectiveSort.direction === 'asc'}
+            {#if logbookView}
+              <span class="col col-title col-static">Title</span>
+            {:else}
+              <button
+                class="col col-title"
+                type="button"
+                aria-label={sortLabel('title', 'Title')}
+                aria-pressed={sortIndicator('title') !== null}
+                onclick={() => handleSortClick('title')}
+              >
+                <span>Title</span>
+                {#if sortIndicator('title') === 'asc'}
+                  <ChevronUpIcon size={11} strokeWidth={2} />
+                {:else if sortIndicator('title') === 'desc'}
+                  <ChevronDownIcon size={11} strokeWidth={2} />
+                {/if}
+              </button>
+            {/if}
+            {#if effectiveSort?.key === 'updated' || effectiveSort?.key === 'owner' || effectiveSort?.key === 'id'}
+              {@const hint = SORT_HINTS[effectiveSort.key]}
+              {@const ascending = effectiveSort.direction === 'asc'}
+              <!-- Names the order when a narrow list hides the sorted column. -->
+              <span class={`sort-hint sort-hint--${effectiveSort.key}`}>
+                <span aria-hidden="true">{hint.label}</span>
+                {#if ascending}
                   <ChevronUpIcon size={11} strokeWidth={2} aria-hidden="true" />
                 {:else}
                   <ChevronDownIcon size={11} strokeWidth={2} aria-hidden="true" />
                 {/if}
                 <span class="kit-sr-only">
-                  Sorted by Updated, {effectiveSort.direction === 'asc'
-                    ? 'oldest first'
-                    : 'newest first'}
+                  Sorted by {hint.label}, {ascending ? hint.asc : hint.desc}
                 </span>
               </span>
             {/if}
@@ -1261,14 +1343,18 @@
               </div>
             {:else if column.kind === 'closed'}
               <div class="column-heading">
-                <span class="col col-static">Closed</span>{@render resizeHandle('closed', 'Closed')}
+                <span class="col col-static">
+                  <span>Closed</span>
+                  <ChevronDownIcon size={11} strokeWidth={2} aria-hidden="true" />
+                  <span class="kit-sr-only">Sorted by Closed, newest first</span>
+                </span>{@render resizeHandle('closed', 'Closed')}
               </div>
-            {:else}
+            {:else if column.kind === 'task'}
               {@const label =
                 KATA_OPTIONAL_TASK_COLUMNS.find((item) => item.id === column.id)?.label ??
                 column.id}
               <div class={`column-heading column-heading-${column.id}`}>
-                {#if ['id', 'due', 'updated', 'priority', 'owner'].includes(column.id)}
+                {#if !logbookView && ['id', 'due', 'updated', 'priority', 'owner'].includes(column.id)}
                   <button
                     class={`col col-${column.id}`}
                     type="button"
@@ -1294,36 +1380,49 @@
           {/each}
         </div>
 
-        {#if visibleRootIssues.length === 0}
-          <div class="empty">No tasks</div>
-        {/if}
+        <div
+          class="table-rows"
+          onpointerover={handleRowsPointerOver}
+          onpointerleave={handleRowsPointerLeave}
+          onfocusin={handleRowsFocusIn}
+          onfocusout={handleRowsFocusOut}
+        >
+          {#if visibleRootIssues.length === 0}
+            <EmptyState
+              align="top"
+              role="status"
+              title={filtered ? 'No tasks match' : 'No tasks'}
+              description={filtered ? 'Adjust the search or clear filters.' : ''}
+            />
+          {/if}
 
-        {#if hasTemporaryReveal || isProjectScoped || shouldFlatten || currentView.name === 'inbox'}
-          {#each renderedRoots as issue (issue.uid)}
-            {@render row(issue)}
-          {/each}
-        {:else}
-          {#each renderedGroups as group (group.id)}
-            <section class="group" aria-labelledby={`group-${group.id}`}>
-              <h3 class="group-title" id={`group-${group.id}`}>
-                {#if group.handoff}
-                  <span class="handoff-avatars" aria-hidden="true">
-                    <Avatar name={group.handoff.teammate} size={16} decorative />
-                    <Avatar name={group.handoff.author} size={16} decorative />
-                  </span>
-                {/if}
-                <span>{group.title}</span>
-                <span class="group-count">{group.total}</span>
-              </h3>
-              {#each group.issues as issue (issue.uid)}
-                {@render row(issue)}
-              {/each}
-            </section>
-          {/each}
-        {/if}
-        {#if hasHiddenRows}
-          <div class="row-sentinel" bind:this={rowSentinel} aria-hidden="true"></div>
-        {/if}
+          {#if hasTemporaryReveal || isProjectScoped || shouldFlatten || currentView.name === 'inbox'}
+            {#each renderedRoots as issue (issue.uid)}
+              {@render row(issue)}
+            {/each}
+          {:else}
+            {#each renderedGroups as group (group.id)}
+              <section class="group" aria-labelledby={`group-${group.id}`}>
+                <h3 class="group-title" id={`group-${group.id}`}>
+                  {#if group.handoff}
+                    <span class="handoff-avatars" aria-hidden="true">
+                      <Avatar name={group.handoff.teammate} size={16} decorative />
+                      <Avatar name={group.handoff.author} size={16} decorative />
+                    </span>
+                  {/if}
+                  <span>{group.title}</span>
+                  {#if !partial}<span class="group-count">{group.total}</span>{/if}
+                </h3>
+                {#each group.issues as issue (issue.uid)}
+                  {@render row(issue)}
+                {/each}
+              </section>
+            {/each}
+          {/if}
+          {#if hasHiddenRows}
+            <div class="row-sentinel" bind:this={rowSentinel} aria-hidden="true"></div>
+          {/if}
+        </div>
       </div>
     </div>
   {/if}
@@ -1332,11 +1431,13 @@
 {#snippet row(issue: KataTaskSummary, depth = 0)}
   {@const priority = priorityLabel(issue.priority)}
   {@const deadline = deadlineDate(issue)}
-  {@const date = dateCell(issue)}
+  {@const date = dateView ? dateCell(issue) : null}
   {@const expandable = hasChildren(issue)}
   {@const isExpanded = expanded[issue.uid] === true}
   {@const titleId = `kata-issue-title-${issue.uid}`}
-  <div class="row-frame" style:--task-depth={String(depth)}>
+  {@const attention = attentionReasons(issue, viewer)}
+  {@const showIDHover = hoveredRowUID === issue.uid || focusedRowUID === issue.uid}
+  <div class="row-frame" data-row-uid={issue.uid} style:--task-depth={String(depth)}>
     <button
       class="row issue-row"
       class:row--child={depth > 0}
@@ -1386,72 +1487,91 @@
           aria-hidden="true"
         ></span>
         <span class="title-text" id={titleId}>{issue.title}</span>
-      </span>
-      {#each renderedColumns as column (column.kind === 'task' ? column.id : column.kind)}
-        {#if column.kind === 'date'}
-          <span class="cell cell-date" class:cell-date--overdue={date.overdue} title={date.label}>
-            {date.label}
-          </span>
-        {:else if column.kind === 'closed'}
-          <span class="cell cell-closed" title={issue.closed_at ?? ''}>
-            {#if issue.status === 'closed'}{closedReasonLabel(issue.closed_reason)}{/if}
-            {#if issue.closed_at}
-              {shortDate(localDateString(new Date(issue.closed_at)), new Date(now))}{/if}
-          </span>
-        {:else if column.id === 'id'}
-          <span class="cell cell-id" title={issue.qualified_id}>{issue.short_id}</span>
-        {:else if column.id === 'project'}
-          <span class="cell cell-project" title={issue.project_name}>
-            <span class="project-mark" style:background={markColor(issue.project_name)}></span>
-            {#if detailBeside}
-              <span class="kit-sr-only">{issue.project_name}</span>
-            {:else}
-              <span class="project-name">{issue.project_name}</span>
-            {/if}
-          </span>
-        {:else if column.id === 'due'}
+        <!-- Needs attention groups rows by this reason, so its heading says it. -->
+        {#if attention.length > 0 && currentView.name !== 'attention'}
           <span
-            class="cell cell-due"
-            class:cell-date--overdue={Boolean(deadline && deadline < todayDate)}
-            title={deadline ?? ''}
+            class={`attention-badge attention-${attention[0]!.kind}`}
+            title={attention.map((reason) => reason.text).join('\n')}
+            aria-hidden="true">{attentionBadgeLabels[attention[0]!.kind]}</span
           >
-            {#if deadline}{shortDate(deadline, new Date(now))}{/if}
-          </span>
-        {:else if column.id === 'updated'}
-          <span class="cell cell-updated" title={issue.updated_at}>
-            {relativeTime(issue.updated_at, new Date(now))}
-          </span>
-        {:else if column.id === 'priority'}
-          <span class="cell cell-priority">
-            {#if priority}
-              <span class={`pri-pill priority-${issue.priority}`}>{priority}</span>
-            {/if}
-          </span>
-        {:else if column.id === 'owner'}
-          <span class="cell cell-owner">
-            {#if issue.owner}
-              <Avatar name={issue.owner} size={18} decorative />
-              <span>{issue.owner}</span>
-            {/if}
-          </span>
-        {:else if column.id === 'blockedBy'}
-          {@const blockers = summarizeBlockedBy(issue.open_blocked_by, issue.qualified_id)}
-          <span class="cell cell-blocked-by" title={blockers.title}>
-            <span class="blocked-ids">{blockers.ids}</span>
-            {#if blockers.more}<span class="blocked-more">{blockers.more}</span>{/if}
-          </span>
-        {:else if column.id === 'tags'}
-          <span class="cell cell-tags" title={issue.labels?.join(', ') ?? ''}>
-            {#each issue.labels ?? [] as label (label)}
-              <Chip size="xs" tone="muted">{label}</Chip>
-            {/each}
-          </span>
         {/if}
-      {/each}
+      </span>
+      {#if visibleColumn.id}
+        <span class="cell cell-id" title={issue.qualified_id}>{issue.short_id}</span>
+      {/if}
+      {#if visibleColumn.project}
+        <span class="cell cell-project" title={issue.project_name}>
+          <span class="project-mark" style:background={markColor(issue.project_name)}></span>
+          {#if detailBeside}
+            <span class="kit-sr-only">{issue.project_name}</span>
+          {:else}
+            <span class="project-name">{issue.project_name}</span>
+          {/if}
+        </span>
+      {/if}
+      {#if date}
+        <span class="cell cell-date" class:cell-date--overdue={date.overdue} title={date.label}>
+          {date.label}
+        </span>
+      {/if}
+      {#if logbookView}
+        <span class="cell cell-closed" title={issue.closed_at ?? ''}>
+          {#if issue.status === 'closed'}{closedReasonLabel(issue.closed_reason)}{/if}
+          {#if issue.closed_at}
+            {shortDate(localDateString(new Date(issue.closed_at)), nowDate)}{/if}
+        </span>
+      {/if}
+      {#if visibleColumn.due}
+        <span
+          class="cell cell-due"
+          class:cell-date--overdue={Boolean(deadline && deadline < todayDate)}
+          title={deadline ?? ''}
+        >
+          {#if deadline}{shortDate(deadline, nowDate)}{/if}
+        </span>
+      {/if}
+      {#if visibleColumn.updated}
+        <span class="cell cell-updated" title={issue.updated_at}>
+          {relativeTime(issue.updated_at, nowDate)}
+        </span>
+      {/if}
+      {#if visibleColumn.priority}
+        <span class="cell cell-priority">
+          {#if priority}
+            <span class={`pri-pill priority-${issue.priority}`}>{priority}</span>
+          {/if}
+        </span>
+      {/if}
+      {#if visibleColumn.owner}
+        <span class="cell cell-owner">
+          {#if issue.owner}
+            <Avatar name={issue.owner} size={18} decorative />
+            <span>{issue.owner}</span>
+          {/if}
+        </span>
+      {/if}
+      {#if visibleColumn.blockedBy}
+        {@const blockers = summarizeBlockedBy(issue.open_blocked_by, issue.qualified_id)}
+        <span class="cell cell-blocked-by" title={blockers.title}>
+          <span class="blocked-ids">{blockers.ids}</span>
+          {#if blockers.more}<span class="blocked-more">{blockers.more}</span>{/if}
+        </span>
+      {/if}
+      {#if visibleColumn.tags}
+        <span class="cell cell-tags" title={issue.labels?.join(', ') ?? ''}>
+          {#each issue.labels ?? [] as label (label)}
+            <!-- The Review badge already shows needs-review. -->
+            {#if label !== needsReviewLabel || !attention.some((reason) => reason.kind === 'needs-review')}
+              <Chip size="xs" tone="muted">{label}</Chip>
+            {/if}
+          {/each}
+        </span>
+      {/if}
       <span class="kit-sr-only">
+        {#each attention as reason (reason.text)}<span>{reason.text}. </span>{/each}
         <span>ID {issue.qualified_id}</span>
         <span>project: {issue.project_name}</span>
-        {#if deadline}<span> · Due {shortDate(deadline, new Date(now))}</span>{/if}
+        {#if deadline}<span> · Due {shortDate(deadline, nowDate)}</span>{/if}
         {#if issue.owner}<span> · owner: {issue.owner}</span>{/if}
         {#if issue.priority !== undefined}<span> · priority: {issue.priority}</span>{/if}
       </span>
@@ -1465,14 +1585,12 @@
         onclick={() => onStatusAction?.(issue)}
       ></button>
     {/if}
-    {#if !columnVisibility.id}
+    {#if showIDHover}
       <div class="id-hover">
-        <span>{issue.short_id}</span>
-        <CopyButton
-          text={issue.short_id}
+        <CopyValue
+          value={issue.short_id}
+          label="task ID"
           ariaLabel={`Copy task ID ${issue.short_id}`}
-          copiedAriaLabel={`Copied task ID ${issue.short_id}`}
-          title={`Copy task ID ${issue.short_id}`}
         />
       </div>
     {/if}
@@ -1537,23 +1655,21 @@
        media query would miss that. */
     container-type: inline-size;
     container-name: list;
-    /* The toolbar, headings, and selected row all end this far inside the
-       scrollbar gutter; cells stop a further --row-inset inside the selection. */
+    /* The toolbar and headings sit this far inside the pane, and cells a
+       further --row-inset; row highlights and the heading line span it. */
     --list-inset: 12px;
-    --list-inset-right: calc(var(--list-inset) + var(--list-scrollbar-width, 0px));
     --row-inset: 10px;
   }
 
   /* Controls sit 16px down at the detail pane's button height, so both
      panes' header buttons share one line. */
   .pane-header {
-    position: relative;
     box-sizing: border-box;
     display: flex;
     align-items: center;
     flex-shrink: 0;
     min-height: var(--layout-header-h);
-    padding: 16px var(--list-inset-right) 8px var(--list-inset);
+    padding: 16px var(--list-inset) 8px var(--list-inset);
     background: var(--bg-surface);
   }
 
@@ -1572,41 +1688,6 @@
     font-variant-numeric: tabular-nums;
   }
 
-  .tree-actions {
-    display: flex;
-    align-items: center;
-    gap: 6px;
-    flex-shrink: 0;
-  }
-
-  .tree-action {
-    display: inline-flex;
-    align-items: center;
-    justify-content: center;
-    gap: var(--space-2);
-    height: 24px;
-    padding: 0 8px;
-    border: 1px solid var(--border-default);
-    border-radius: var(--radius-md);
-    background: var(--bg-surface);
-    color: var(--text-secondary);
-    font-size: var(--font-size-sm);
-    font-weight: var(--font-weight-medium);
-    white-space: nowrap;
-    cursor: pointer;
-  }
-
-  .tree-action:hover:not(:disabled),
-  .tree-action:focus-visible {
-    border-color: var(--text-muted);
-    color: var(--text-primary);
-  }
-
-  .tree-action:disabled {
-    cursor: default;
-    opacity: var(--opacity-disabled);
-  }
-
   .table {
     flex: 1;
     min-height: 0;
@@ -1616,6 +1697,7 @@
     --table-cols: var(--table-cols-wide);
     --table-gap: 14px;
     --table-min-width: 650px;
+    --subtask-indent: 18px;
   }
 
   .table-header {
@@ -1640,7 +1722,7 @@
 
   .table-header::after {
     position: absolute;
-    right: var(--list-inset);
+    right: 0;
     bottom: 0;
     left: 0;
     height: 1px;
@@ -1750,20 +1832,18 @@
     visibility: hidden;
   }
 
-  .table-body {
-    flex: 1;
-    overflow: auto;
-    /* Reserve the scrollbar's width so columns do not shift when a search or
-       filter changes whether the rows overflow. */
-    scrollbar-gutter: stable;
-    padding: 0 0 12px;
+  .lead {
+    flex: 0 1 auto;
+    min-height: 0;
+    overflow-y: auto;
   }
 
-  .empty {
-    padding: 48px 12px;
-    color: var(--text-muted);
-    font-size: var(--font-size-md);
-    text-align: center;
+  .table-body {
+    /* Keeps the sticky header's z-index below the sidebar resize handle. */
+    isolation: isolate;
+    flex: 1;
+    overflow: auto;
+    padding: 0 0 12px;
   }
 
   .group {
@@ -1811,9 +1891,10 @@
     margin-left: -5px;
   }
 
-  /* The selection reaches past the cells to the list's shared right edge. */
+  /* Highlights reach both edges of the row; padding keeps cells in place. */
   .row {
-    width: calc(100% + var(--row-inset));
+    width: calc(100% + 2 * var(--list-inset) + var(--row-inset));
+    margin-left: calc(-1 * var(--list-inset));
     min-width: 0;
     grid-column: 1 / -1;
     grid-row: 1;
@@ -1824,7 +1905,7 @@
     height: 36px;
     min-height: 36px;
     box-sizing: border-box;
-    padding: 0 var(--row-inset) 0 0;
+    padding: 0 calc(var(--list-inset) + var(--row-inset)) 0 var(--list-inset);
     border-radius: 0;
     text-align: left;
     border: 0;
@@ -1898,6 +1979,36 @@
     white-space: nowrap;
   }
 
+  /* An issue someone is waiting on: a small tinted badge after the title.
+     The reasons are in the tooltip and the row's screen-reader text. */
+  .attention-badge {
+    flex: 0 0 auto;
+    padding: 0 6px;
+    border-radius: 999px;
+    font-size: var(--font-size-xs);
+    font-weight: var(--font-weight-semibold);
+    line-height: 18px;
+    white-space: nowrap;
+    background: color-mix(in srgb, var(--accent-amber) 16%, transparent);
+    /* 70% amber measured 4.44:1 in light mode; 60% clears AA. */
+    color: color-mix(in srgb, var(--accent-amber) 60%, var(--text-primary));
+  }
+
+  .attention-stuck {
+    background: color-mix(in srgb, var(--accent-red) 14%, transparent);
+    color: color-mix(in srgb, var(--accent-red) 75%, var(--text-primary));
+  }
+
+  .attention-request {
+    background: color-mix(in srgb, var(--accent-blue) 14%, transparent);
+    color: color-mix(in srgb, var(--accent-blue) 75%, var(--text-primary));
+  }
+
+  .attention-needs-review {
+    background: color-mix(in srgb, var(--accent-purple) 14%, transparent);
+    color: color-mix(in srgb, var(--accent-purple) 70%, var(--text-primary));
+  }
+
   .title-text {
     flex: 1;
     min-width: 0;
@@ -1920,7 +2031,7 @@
 
   .status-action {
     position: absolute;
-    left: calc(var(--list-inset) + 20px + var(--task-depth) * 18px);
+    left: calc(var(--list-inset) + 20px + var(--task-depth) * var(--subtask-indent));
     top: 11px;
     width: 14px;
     height: 14px;
@@ -1992,28 +2103,17 @@
     pointer-events: none;
   }
 
-  .row-frame:hover .id-hover,
-  .row-frame:focus-within .id-hover {
-    opacity: 1;
-    pointer-events: auto;
-  }
-
   /* The ID covers the row's tail, so it carries the row's own fill. */
   .row-frame:hover .id-hover {
     background: var(--bg-surface-hover);
   }
 
-  .row.selected + .id-hover {
+  .row.selected ~ .id-hover {
     background: color-mix(in srgb, var(--accent-blue) 12%, var(--bg-surface));
   }
 
-  .row:focus-visible + .id-hover {
+  .row:focus-visible ~ .id-hover {
     background: color-mix(in srgb, var(--accent-blue) 16%, var(--bg-surface));
-  }
-
-  .id-hover :global(.kit-copy-btn) {
-    width: 22px;
-    height: 22px;
   }
 
   .graph-action {
@@ -2036,8 +2136,7 @@
     cursor: pointer;
   }
 
-  .row-frame:hover .graph-action,
-  .row-frame:focus-within .graph-action,
+  .id-hover:focus-within,
   .graph-action:focus-visible {
     opacity: 1;
     pointer-events: auto;
@@ -2048,6 +2147,20 @@
     background: var(--bg-inset);
     color: var(--accent-blue);
     outline: none;
+  }
+
+  /* On a touch screen, tapping a row triggers :hover and focuses it, so
+     revealing on either would put these controls under the finger, where they
+     take the tap meant to open the task. Without hover they appear only when
+     focused themselves; they stay in the tab order either way. */
+  @media (hover: hover) {
+    .row-frame:hover .id-hover,
+    .row-frame:focus-within .id-hover,
+    .row-frame:hover .graph-action,
+    .row-frame:focus-within .graph-action {
+      opacity: 1;
+      pointer-events: auto;
+    }
   }
 
   .cell-priority {
@@ -2161,11 +2274,13 @@
   }
 
   .row--child .cell-title {
-    padding-left: calc(var(--task-depth, 1) * 18px);
+    padding-left: calc(var(--task-depth, 1) * var(--subtask-indent));
   }
 
+  /* Starts under the parent's status circle, one level up. */
   .children-status {
-    padding: 4px 14px 4px calc(14px + (var(--task-depth, 1) * 18px));
+    padding: 4px 14px 4px
+      calc(var(--list-inset) + 20px + (var(--task-depth) - 1) * var(--subtask-indent));
     color: var(--text-muted);
     font-size: var(--font-size-2xs);
     font-style: italic;
@@ -2203,22 +2318,18 @@
     }
   }
 
-  @container list (max-width: 420px) {
-    .pane-header :global(.action-label) {
-      display: none;
-    }
-  }
-
   /* The hover graph shortcut would cover the priority column here; the
      detail pane's graph action stays available. */
   @container list (max-width: 520px) {
     .column-heading-updated,
     .cell-updated,
-    .graph-action {
+    .graph-action,
+    /* The title needs the room; the row's screen-reader text keeps the reason. */
+    .attention-badge {
       display: none;
     }
 
-    .sort-hint {
+    .sort-hint--updated {
       display: inline-flex;
     }
 
@@ -2226,6 +2337,46 @@
       --table-cols: var(--table-cols-narrow);
       --table-gap: 10px;
       --table-min-width: 400px;
+    }
+  }
+
+  /* Project shrinks to its color; the row's screen-reader text keeps the name. */
+  @container list (max-width: 440px) {
+    /* The Title indent gives way only when the sort name needs its room. */
+    .column-heading-title::before {
+      flex: 0 1 40px;
+      margin-right: calc(-1 * var(--space-3));
+      content: '';
+    }
+
+    .column-heading-title .col {
+      padding-left: 0;
+    }
+
+    .project-name,
+    .column-heading-id,
+    .cell-id,
+    .column-heading-owner,
+    .cell-owner,
+    .column-resize {
+      display: none;
+    }
+
+    .sort-hint--owner,
+    .sort-hint--id {
+      display: inline-flex;
+    }
+
+    .column-heading-project {
+      visibility: hidden;
+    }
+
+    /* The second selector outranks the Owner sort's wider minimum. */
+    .table,
+    .table.table--keep-owner-sort {
+      --table-cols: var(--table-cols-phone);
+      --subtask-indent: 6px;
+      --table-min-width: min-content;
     }
   }
 </style>

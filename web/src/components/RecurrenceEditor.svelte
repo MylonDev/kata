@@ -7,14 +7,15 @@
     RadioGroup,
     SelectDropdown,
   } from '@kenn-io/kit-ui'
+  import { validISODate } from '../lib/kata/dates'
   import type {
     KataCreateRecurrenceInput,
     KataPatchRecurrenceInput,
     KataRecurrence,
-    KataRecurrenceTemplateInput,
     KataRecurrenceTemplateUpdateInput,
   } from '../lib/kata/types'
   import DatePicker from './DatePicker.svelte'
+  import type { RecurrenceEditorMode } from './recurrenceEditorMode'
   import {
     WEEKDAYS,
     WEEKDAY_LABEL,
@@ -29,17 +30,8 @@
     type ParseResult,
   } from '../lib/recurrence/rrule'
 
-  type Mode =
-    | {
-        kind: 'create'
-        projectID: number
-        initialIssueRef: string
-        prefill?: Omit<KataRecurrenceTemplateInput, 'metadata'> | undefined
-      }
-    | { kind: 'edit'; recurrence: KataRecurrence; etag: string }
-
   interface Props {
-    mode: Mode
+    mode: RecurrenceEditorMode
     actor: string
     onCreate: (projectID: number, input: KataCreateRecurrenceInput) => Promise<void>
     onPatch: (
@@ -53,21 +45,30 @@
   let { mode, actor, onCreate, onPatch, onSaved }: Props = $props()
 
   // --- Schedule state (Common mode) -------------------------------
-  // Compute defaults from the initial dtstart once. Subsequent state
-  // initializers consume the plain constant rather than reading the
-  // reactive `dtstart` (which would trigger `state_referenced_locally`).
+  // Compute the initial dtstart once. Subsequent state initializers
+  // consume the plain constant rather than reading the reactive
+  // `dtstart` (which would trigger `state_referenced_locally`).
   const INITIAL_DTSTART = initialDtstart()
   let dtstart: string = $state(INITIAL_DTSTART)
   let timezone: string = $state('System default')
   let freq = $state<CommonRule['freq']>('WEEKLY')
   let interval = $state<number | null>(1)
-  let byDay = $state<Weekday[]>([weekdayFor(INITIAL_DTSTART)])
+  // Weekday, day of month, ordinal and month follow the start date
+  // until the user or a loaded rule sets them.
+  let pickedByDay = $state<Weekday[]>()
+  let byDay = $derived(pickedByDay ?? [weekdayFor(dtstart)])
   let dayInMonthMode = $state<'dayOfMonth' | 'nthWeekday'>('dayOfMonth')
-  let dayInMonthDay = $state<number | null>(1)
+  let pickedDayInMonthDay = $state<number | null>()
+  let dayInMonthDay = $derived(
+    pickedDayInMonthDay === undefined ? dayOfMonth(dtstart) : pickedDayInMonthDay,
+  )
   let dayInMonthLastDay: boolean = $state(false)
-  let dayInMonthOrdinal = $state<Ordinal>(1)
-  let dayInMonthWeekday = $state<Weekday>(weekdayFor(INITIAL_DTSTART))
-  let yearMonth: number = $state(monthOf(INITIAL_DTSTART))
+  let pickedDayInMonthOrdinal = $state<Ordinal>()
+  let dayInMonthOrdinal = $derived(pickedDayInMonthOrdinal ?? ordinalFor(dtstart))
+  let pickedDayInMonthWeekday = $state<Weekday>()
+  let dayInMonthWeekday = $derived(pickedDayInMonthWeekday ?? weekdayFor(dtstart))
+  let pickedYearMonth = $state<number>()
+  let yearMonth = $derived(pickedYearMonth ?? monthOf(dtstart))
   let yearlyDayMode = $state<'none' | 'dayOfMonth' | 'nthWeekday'>('none')
   let endMode = $state<'never' | 'until' | 'count'>('never')
   let endDate: string = $state(INITIAL_DTSTART)
@@ -87,7 +88,7 @@
     { value: '5', label: '5th' },
     { value: '-1', label: 'Last' },
   ]
-  const timezoneOptions = [
+  const listedTimezones = [
     { value: 'System default', label: 'System default' },
     { value: 'UTC', label: 'UTC' },
     { value: 'America/Chicago', label: 'America/Chicago' },
@@ -97,6 +98,12 @@
     { value: 'Europe/Berlin', label: 'Europe/Berlin' },
     { value: 'Asia/Tokyo', label: 'Asia/Tokyo' },
   ]
+  // A zone chosen elsewhere stays shown as itself, not as System default.
+  let timezoneOptions = $derived(
+    listedTimezones.some((option) => option.value === timezone)
+      ? listedTimezones
+      : [...listedTimezones, { value: timezone, label: timezone }],
+  )
   const priorityOptions = [
     { value: '', label: '(none)' },
     { value: '0', label: 'P0' },
@@ -128,7 +135,9 @@
   // edit-mode prefill block (below) can set it before any $derived
   // reads it.
   let mode_ = $state<'common' | 'advanced'>('common')
-  let advancedText: string = $state('')
+  // Rule text typed or loaded in Advanced mode. While unset, the
+  // Advanced text follows the form.
+  let typedRrule = $state<string>()
 
   // --- Submit state ----------------------------------------------
   let submitError: string | null = $state(null)
@@ -141,7 +150,7 @@
   // --- Prefill --------------------------------------------------
   // Runs once at component instantiation. Mutates the $state vars
   // declared above so the form reflects the incoming Recurrence, or in
-  // create mode the task it starts from (never its metadata).
+  // create mode the task it starts from (including its reset checklist).
   // Must run AFTER all `let X = $state(...)` declarations and BEFORE
   // the first `$derived` that reads them. We read `mode` (a prop)
   // directly here rather than `baselineRecurrence` (a $state) to
@@ -160,6 +169,10 @@
     owner = task.owner ?? ''
     priority = task.priority ?? null
     labelsText = (task.labels ?? []).join(', ')
+    if (task.checklist?.length) {
+      const checklist = task.checklist.map((item) => ({ ...item, done: false }))
+      metadataText = JSON.stringify({ checklist }, null, 2)
+    }
   }
 
   function applyRecurrenceToForm(rec: KataRecurrence): void {
@@ -176,11 +189,11 @@
     timezone = rec.timezone
     const parsed = parseRRule(rec.rrule)
     if (parsed.kind !== 'common') {
-      advancedText = rec.rrule
+      typedRrule = rec.rrule
       mode_ = 'advanced'
       return
     }
-    applyCommonRuleToForm(parsed.rrule, rec.rrule)
+    applyCommonRuleToForm(parsed.rrule)
   }
 
   // applyCommonRuleToForm canonically resets every schedule field
@@ -188,22 +201,31 @@
   // Advanced → Common toggle so toggling never leaves stale state
   // for fields the new rule omits (e.g. an unset byDay would
   // otherwise keep the previous selection). Always switches mode_
-  // to "common" and updates advancedText so a subsequent toggle
-  // back to Advanced sees the canonical serialization.
-  function applyCommonRuleToForm(c: CommonRule, rawRrule: string | undefined = undefined): void {
+  // to "common".
+  function applyCommonRuleToForm(c: CommonRule): void {
     freq = c.freq
     interval = c.interval
-    byDay = c.byDay ?? [weekdayFor(dtstart)]
+    // In a new series, fields the rule omits follow the start date. A
+    // saved series keeps the ones its stored start date gave it.
+    const saved = mode.kind === 'edit'
+    pickedByDay = c.byDay ?? (saved ? [weekdayFor(dtstart)] : undefined)
     dayInMonthMode = c.dayInMonth?.kind ?? 'dayOfMonth'
     dayInMonthLastDay = c.dayInMonth?.kind === 'dayOfMonth' && c.dayInMonth.day === -1
-    dayInMonthDay =
+    pickedDayInMonthDay =
       c.dayInMonth?.kind === 'dayOfMonth' && c.dayInMonth.day > 0
         ? c.dayInMonth.day
-        : dayOfMonth(dtstart)
-    dayInMonthOrdinal = c.dayInMonth?.kind === 'nthWeekday' ? c.dayInMonth.ordinal : 1
-    dayInMonthWeekday =
-      c.dayInMonth?.kind === 'nthWeekday' ? c.dayInMonth.weekday : weekdayFor(dtstart)
-    yearMonth = c.byMonth ?? monthOf(dtstart)
+        : saved
+          ? dayOfMonth(dtstart)
+          : undefined
+    pickedDayInMonthOrdinal =
+      c.dayInMonth?.kind === 'nthWeekday' ? c.dayInMonth.ordinal : saved ? 1 : undefined
+    pickedDayInMonthWeekday =
+      c.dayInMonth?.kind === 'nthWeekday'
+        ? c.dayInMonth.weekday
+        : saved
+          ? weekdayFor(dtstart)
+          : undefined
+    pickedYearMonth = c.byMonth ?? (saved ? monthOf(dtstart) : undefined)
     yearlyDayMode =
       c.freq === 'YEARLY'
         ? c.dayInMonth === undefined
@@ -215,11 +237,11 @@
     endMode = c.end?.kind ?? 'never'
     endDate = c.end?.kind === 'until' ? c.end.date : dtstart
     endCount = c.end?.kind === 'count' ? c.end.count : 10
-    advancedText = rawRrule ?? serializeRRule(c)
     mode_ = 'common'
   }
 
   let currentCommonRule = $derived<CommonRule>(buildCommonRuleFromForm())
+  let advancedText = $derived(typedRrule ?? serializeRRule(currentCommonRule))
 
   let advancedParse = $derived<ParseResult>(
     mode_ === 'advanced' ? parseRRule(advancedText) : { kind: 'common', rrule: currentCommonRule },
@@ -300,6 +322,24 @@
     if (mode.kind === 'edit') return hasEditChanges()
     return true
   }
+  // What the user would lose by closing the form.
+  function formText(): string {
+    return JSON.stringify([
+      title,
+      body,
+      owner,
+      priority,
+      labelsText,
+      metadataText,
+      dtstart,
+      timezone,
+      activeRrule,
+    ])
+  }
+  const initialForm = formText()
+  export function hasChanges(): boolean {
+    return formText() !== initialForm
+  }
   export async function trySave(): Promise<void> {
     submitError = null
     if (mode_ === 'advanced' && parseRRule(advancedText).kind === 'invalid') return
@@ -319,7 +359,10 @@
           initialIssueRef: mode.initialIssueRef,
           rrule: activeRrule,
           dtstart,
-          timezone: resolvedTimezone(),
+          // System default lets the daemon's default zone apply, then this browser's.
+          ...(timezone === 'System default'
+            ? { fallbackTimezone: resolvedTimezone() }
+            : { timezone }),
           template,
         })
         onSaved()
@@ -336,8 +379,8 @@
     const templateDiff = templateChanges(rec, template)
     if (templateDiff) patch.template = templateDiff
 
-    const newTz = resolvedTimezone()
-    if (newTz !== rec.timezone) patch.timezone = newTz
+    if (timezone === 'System default') patch.fallbackTimezone = resolvedTimezone()
+    else if (timezone !== rec.timezone) patch.timezone = timezone
     if (dtstart !== rec.dtstart) patch.dtstart = dtstart
 
     if (mode_ === 'advanced') {
@@ -440,7 +483,7 @@
       return false
     }
     if (templateChanges(rec, template)) return true
-    if (resolvedTimezone() !== rec.timezone) return true
+    if (timezone !== rec.timezone) return true
     if (dtstart !== rec.dtstart) return true
     if (mode_ === 'advanced') return advancedText !== rec.rrule
     const originalParse = parseRRule(rec.rrule)
@@ -462,14 +505,20 @@
   function toCommonOrStay() {
     const r = parseRRule(advancedText)
     if (r.kind !== 'common') return // advanced/invalid → stay in advanced
+    // In a new series, text the user never typed adds nothing to the
+    // form, and applying it would stop the form following the start date.
+    if (mode.kind === 'create' && typedRrule === undefined) {
+      mode_ = 'common'
+      return
+    }
     // Delegate to the canonical reset helper so omitted optional
     // fields (e.g. parsing FREQ=WEEKLY with no BYDAY) don't leave
     // stale values from the previous form state.
-    applyCommonRuleToForm(r.rrule, advancedText)
+    applyCommonRuleToForm(r.rrule)
   }
 
   function toAdvanced() {
-    advancedText = serializeRRule(currentCommonRule)
+    typedRrule = undefined
     mode_ = 'advanced'
   }
 
@@ -480,7 +529,7 @@
     // equal but JSON.stringify-different from [MO,WE,FR], producing a
     // spurious `rrule` field in the edit-mode PATCH diff.
     const next = byDay.includes(d) ? byDay.filter((x) => x !== d) : [...byDay, d]
-    byDay = WEEKDAYS.filter((w) => next.includes(w))
+    pickedByDay = WEEKDAYS.filter((w) => next.includes(w))
   }
 
   // --- Helpers ---------------------------------------------------
@@ -498,11 +547,14 @@
   function templatePayload() {
     let metadata: Record<string, unknown> | undefined
     if (metadataText.trim() !== '') {
+      let parsed: unknown
       try {
-        metadata = JSON.parse(metadataText)
+        parsed = JSON.parse(metadataText)
       } catch {
         throw new Error('Metadata must be valid JSON')
       }
+      if (!isJSONObject(parsed)) throw new Error('Metadata must be a JSON object')
+      metadata = parsed
     }
     const labels = labelsText
       .split(',')
@@ -518,6 +570,10 @@
     }
   }
 
+  function isJSONObject(value: unknown): value is Record<string, unknown> {
+    return typeof value === 'object' && value !== null && !Array.isArray(value)
+  }
+
   function initialBaselineRecurrence(): KataRecurrence | null {
     return mode.kind === 'edit' ? mode.recurrence : null
   }
@@ -531,6 +587,9 @@
     return WEEKDAY_LONG[d as Weekday] ?? d
   }
   function initialDtstart(): string {
+    if (mode.kind === 'create' && mode.initialStartDate && validISODate(mode.initialStartDate)) {
+      return mode.initialStartDate
+    }
     const today = new Date()
     const y = today.getFullYear()
     const m = String(today.getMonth() + 1).padStart(2, '0')
@@ -549,6 +608,11 @@
   }
   function dayOfMonth(iso: string): number {
     return Number(iso.split('-')[2] ?? 1)
+  }
+  // The 29th and later fall in a fifth week that most months lack.
+  function ordinalFor(iso: string): Ordinal {
+    const week = Math.ceil(dayOfMonth(iso) / 7)
+    return (week > 4 ? -1 : week) as Ordinal
   }
 </script>
 
@@ -615,7 +679,9 @@
             ariaLabel="Day of month"
             min={1}
             max={31}
-            bind:value={dayInMonthDay}
+            bind:value={
+              () => dayInMonthDay, (value: number | null) => (pickedDayInMonthDay = value)
+            }
             disabled={dayInMonthMode !== 'dayOfMonth' || dayInMonthLastDay}
           />
           <span>of the month</span>
@@ -633,7 +699,7 @@
             options={ordinalOptions}
             disabled={dayInMonthMode !== 'nthWeekday'}
             onchange={(value) => {
-              dayInMonthOrdinal = Number(value) as Ordinal
+              pickedDayInMonthOrdinal = Number(value) as Ordinal
             }}
           />
           <SelectDropdown
@@ -642,7 +708,7 @@
             options={weekdayOptions}
             disabled={dayInMonthMode !== 'nthWeekday'}
             onchange={(value) => {
-              dayInMonthWeekday = value as Weekday
+              pickedDayInMonthWeekday = value as Weekday
             }}
           />
         </div>
@@ -657,7 +723,7 @@
           value={String(yearMonth)}
           options={monthOptions}
           onchange={(value) => {
-            yearMonth = Number(value)
+            pickedYearMonth = Number(value)
           }}
         />
       </label>
@@ -681,7 +747,7 @@
           ariaLabel="Day of month"
           min={1}
           max={31}
-          bind:value={dayInMonthDay}
+          bind:value={() => dayInMonthDay, (value: number | null) => (pickedDayInMonthDay = value)}
           disabled={yearlyDayMode !== 'dayOfMonth'}
         />
         <div class="row">
@@ -691,7 +757,7 @@
             options={ordinalOptions}
             disabled={yearlyDayMode !== 'nthWeekday'}
             onchange={(value) => {
-              dayInMonthOrdinal = Number(value) as Ordinal
+              pickedDayInMonthOrdinal = Number(value) as Ordinal
             }}
           />
           <SelectDropdown
@@ -700,7 +766,7 @@
             options={weekdayOptions}
             disabled={yearlyDayMode !== 'nthWeekday'}
             onchange={(value) => {
-              dayInMonthWeekday = value as Weekday
+              pickedDayInMonthWeekday = value as Weekday
             }}
           />
         </div>
@@ -711,7 +777,10 @@
   {#if mode_ === 'advanced'}
     <label class="row advanced">
       <span>RRULE</span>
-      <textarea bind:value={advancedText} rows="3" aria-invalid={advancedParse.kind === 'invalid'}
+      <textarea
+        bind:value={() => advancedText, (value: string) => (typedRrule = value)}
+        rows="3"
+        aria-invalid={advancedParse.kind === 'invalid'}
       ></textarea>
     </label>
     <div class="row feedback" data-testid="rrule-feedback">
@@ -731,7 +800,7 @@
     <DatePicker
       ariaLabel="Start date"
       value={dtstart}
-      onchange={(value) => {
+      onchange={(value: string) => {
         dtstart = value
       }}
     />
@@ -757,7 +826,7 @@
         <DatePicker
           ariaLabel="End date"
           value={endDate}
-          onchange={(value) => {
+          onchange={(value: string) => {
             endDate = value
           }}
         />

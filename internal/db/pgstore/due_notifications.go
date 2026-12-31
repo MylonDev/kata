@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"go.kenn.io/kata/internal/db"
+	"go.kenn.io/kata/internal/db/crondb"
 	"go.kenn.io/kata/internal/metadata"
 )
 
@@ -38,6 +39,15 @@ func (s *Store) ListDueNotificationIssueIDs(ctx context.Context, now time.Time) 
 				  WHERE entry.key LIKE 'notify.%'
 				    AND entry.value ->> 'from' = 'system'
 			 )
+			 OR ((i.metadata)::jsonb -> 'notify_on_unblock' = 'true'::jsonb
+			  AND EXISTS (SELECT 1 FROM links l WHERE l.type = 'blocks' AND l.to_issue_id = i.id)
+			  AND NOT EXISTS (
+				 SELECT 1 FROM links l
+				   JOIN issues blocker ON blocker.id = l.from_issue_id
+				   JOIN projects bp ON bp.id = blocker.project_id
+				  WHERE l.type = 'blocks' AND l.to_issue_id = i.id
+				    AND blocker.status = 'open' AND blocker.deleted_at IS NULL AND bp.deleted_at IS NULL
+			 ))
 		   )
 		 ORDER BY i.id`, metadata.ScheduleDueCutoff(now))
 	if err != nil {
@@ -63,6 +73,7 @@ func (s *Store) ListDueNotificationIssueIDs(ctx context.Context, now time.Time) 
 // metadata event as a manual patch. A newly reached scheduled_on value is also
 // recorded as issue.scheduled_reached, whether or not the inbox slot is free.
 func (s *Store) ReconcileDueNotification(ctx context.Context, input db.ReconcileDueNotificationIn) (db.ReconcileDueNotificationOut, error) {
+	ctx = db.WithoutEventTeammate(ctx)
 	var output db.ReconcileDueNotificationOut
 	err := s.withSerializableTx(ctx, func(tx *sql.Tx) error {
 		output = db.ReconcileDueNotificationOut{}
@@ -102,9 +113,15 @@ func (s *Store) ReconcileDueNotification(ctx context.Context, input db.Reconcile
 				return err
 			}
 		}
-		patch, err := db.PlanDueNotification(
+		var unblocked crondb.Unblocked
+		if crondb.NotifyOnUnblock(jsontext.Value(issue.Metadata)) {
+			if unblocked, err = blockerStatesTx(ctx, tx, issue.ID); err != nil {
+				return err
+			}
+		}
+		patch, err := crondb.PlanDueNotification(
 			jsontext.Value(issue.Metadata), owner, issue.Author, input.Now,
-			input.DefaultTimezone, scheduledTimezone, history,
+			input.DefaultTimezone, scheduledTimezone, history, unblocked,
 		)
 		if err != nil {
 			// The reached event needs no recipient, so record it regardless.
@@ -116,7 +133,7 @@ func (s *Store) ReconcileDueNotification(ctx context.Context, input db.Reconcile
 				return fmt.Errorf("marshal scheduled reached event: %w", err)
 			}
 			event, err := s.insertEventTx(ctx, tx,
-				issueEventInput(issue, project, db.ScheduledReachedEventType, "system", string(payload)))
+				issueEventInput(issue, project, db.ScheduledReachedEventType, db.SystemActor, string(payload)))
 			if err != nil {
 				return err
 			}
@@ -131,7 +148,7 @@ func (s *Store) ReconcileDueNotification(ctx context.Context, input db.Reconcile
 				return fmt.Errorf("validate %q: %w", key, err)
 			}
 		}
-		updated, diff, err := patchedMetadata(issue.Metadata, patch)
+		updated, diff, err := patchAndDiffMetadata(issue.Metadata, patch)
 		if err != nil {
 			return err
 		}
@@ -145,16 +162,12 @@ func (s *Store) ReconcileDueNotification(ctx context.Context, input db.Reconcile
 			string(updated), newRevision, updatedAt, issue.ID); err != nil {
 			return mapSQLError(err, nil)
 		}
-		payload, err := json.Marshal(struct {
-			Diff        map[string]metadataKeyDiffPayload `json:"diff"`
-			RevisionNew int64                             `json:"revision_new"`
-			UpdatedAt   string                            `json:"updated_at"`
-		}{Diff: diff, RevisionNew: newRevision, UpdatedAt: updatedAt})
+		payload, err := db.MarshalIssueMetadataUpdatePayload(diff, newRevision, updatedAt)
 		if err != nil {
 			return fmt.Errorf("marshal due notification event: %w", err)
 		}
 		event, err := s.insertEventTx(ctx, tx,
-			issueEventInput(issue, project, "issue.metadata_updated", "system", string(payload)))
+			issueEventInput(issue, project, "issue.metadata_updated", db.SystemActor, string(payload)))
 		if err != nil {
 			return err
 		}
@@ -180,9 +193,52 @@ func enabledSpokeProjectTx(ctx context.Context, tx *sql.Tx, projectID int64) (bo
 	return enabled == 1 && role == string(db.FederationRoleSpoke), nil
 }
 
+// blockerStatesSQL lists every blocker of one issue with the state flags and the
+// latest local event that closed it, deleted it, or archived its project. Only explicit events
+// count: issue.closed (native or ingested), issue.soft_deleted and
+// project.removed, with no payload inspection. A blocker that departed without
+// one (connector sync, re-run import, snapshot restatement) reports event id 0.
+// A subquery runs only for a state the blocker is in. It applies the
+// ready-queue predicate without actor authorization because the sweeper runs as
+// the system. Events match by issue id, or by uid for an event ingested without
+// a local issue row.
+var blockerStatesSQL = `
+	SELECT blocker.uid, blocker.project_id <> target.project_id, blocker.status <> 'open', blocker.deleted_at IS NOT NULL, bp.deleted_at IS NOT NULL,
+	       COALESCE(CASE WHEN blocker.status <> 'open' THEN (SELECT MAX(e.id) FROM events e WHERE e.type = 'issue.closed' AND (e.issue_id = blocker.id OR (e.issue_id IS NULL AND e.issue_uid = blocker.uid))) END, 0),
+	       COALESCE(CASE WHEN blocker.deleted_at IS NOT NULL THEN (SELECT MAX(e.id) FROM events e WHERE e.type = 'issue.soft_deleted' AND (e.issue_id = blocker.id OR (e.issue_id IS NULL AND e.issue_uid = blocker.uid))) END, 0),
+	       COALESCE(CASE WHEN bp.deleted_at IS NOT NULL THEN (SELECT MAX(e.id) FROM events e WHERE e.type = 'project.removed' AND e.project_id = bp.id) END, 0)
+	  FROM links l
+	  JOIN issues target ON target.id = l.to_issue_id
+	  JOIN issues blocker ON blocker.id = l.from_issue_id
+	  JOIN projects bp ON bp.id = blocker.project_id
+	 WHERE l.type = 'blocks' AND l.to_issue_id = $1
+	 ORDER BY blocker.id`
+
+// blockerStatesTx returns the departure of the blocker that stopped blocking
+// last, or the zero value when the issue has no blockers or any is still open.
+func blockerStatesTx(ctx context.Context, tx *sql.Tx, issueID int64) (crondb.Unblocked, error) {
+	rows, err := tx.QueryContext(ctx, blockerStatesSQL, issueID)
+	if err != nil {
+		return crondb.Unblocked{}, fmt.Errorf("read due notification blockers: %w", mapSQLError(err, nil))
+	}
+	defer func() { _ = rows.Close() }()
+	var blockers []crondb.BlockerState
+	for rows.Next() {
+		var b crondb.BlockerState
+		if err := rows.Scan(&b.UID, &b.OtherProject, &b.Closed, &b.Deleted, &b.Archived, &b.ClosedEvent, &b.DeletedEvent, &b.ArchiveEvent); err != nil {
+			return crondb.Unblocked{}, fmt.Errorf("scan due notification blocker: %w", mapSQLError(err, nil))
+		}
+		blockers = append(blockers, b)
+	}
+	if err := rows.Err(); err != nil {
+		return crondb.Unblocked{}, fmt.Errorf("read due notification blockers: %w", mapSQLError(err, nil))
+	}
+	return crondb.LastDeparture(blockers), nil
+}
+
 func issueMetadataHistoryTx(ctx context.Context, tx *sql.Tx, issueID int64, issueUID string) ([]db.Event, error) {
 	rows, err := tx.QueryContext(ctx, `
-		SELECT uid, origin_instance_uid, type, payload, hlc_physical_ms, hlc_counter, created_at
+		SELECT id, uid, origin_instance_uid, type, actor, payload, hlc_physical_ms, hlc_counter, created_at
 		  FROM events
 		 WHERE (issue_id = $1 OR (issue_id IS NULL AND issue_uid = $2))
 		   AND type IN ('issue.created', 'issue.snapshot', 'issue.restated', 'issue.metadata_updated', 'issue.scheduled_reached', 'recurrence.materialized')
@@ -195,7 +251,7 @@ func issueMetadataHistoryTx(ctx context.Context, tx *sql.Tx, issueID int64, issu
 	for rows.Next() {
 		var event db.Event
 		var createdAt string
-		if err := rows.Scan(&event.UID, &event.OriginInstanceUID, &event.Type, &event.Payload,
+		if err := rows.Scan(&event.ID, &event.UID, &event.OriginInstanceUID, &event.Type, &event.Actor, &event.Payload,
 			&event.HLCPhysicalMS, &event.HLCCounter, &createdAt); err != nil {
 			return nil, fmt.Errorf("scan due notification history: %w", mapSQLError(err, nil))
 		}

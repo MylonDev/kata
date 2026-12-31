@@ -1,5 +1,5 @@
 ---
-last_edited: 2026-11-23
+last_edited: 2026-12-24
 ---
 
 # Agent workflows
@@ -36,7 +36,7 @@ For consumer Muse, you can generate standing instructions, a Kata skill, and a
 recurring poll specification. This support requires Kata 0.19.0 or later.
 
 ```sh
-kata agent-hook instructions install muse --home /path/to/muse-home --actor example-agent --dry --json
+kata agent-hook instructions install muse --home /path/to/muse-home --actor example-agent --dry-run --json
 kata agent-hook instructions install muse --home /path/to/muse-home --actor example-agent
 kata agent-hook instructions status muse --home /path/to/muse-home
 kata agent-hook instructions uninstall muse --home /path/to/muse-home
@@ -44,13 +44,52 @@ kata agent-hook instructions uninstall muse --home /path/to/muse-home
 
 `--home` is required and points to the Muse home directory. Under that
 directory, the installer manages a block in `AGENTS.md`,
-`workspace/skills/kata/SKILL.md`, and `workspace/skills/kata/POLL.md`, all
-carrying the canonical hook contract. Pass `--dry` to inspect existing files and
-print the proposed contents without writing files or creating directories.
+`workspace/custom-skills/kata/SKILL.md`, and
+`workspace/custom-skills/kata/POLL.md`, all carrying the canonical hook
+contract, plus a block in `workspace/custom-skills/kata/skill.yaml`. Pass
+`--dry-run` to inspect existing files and print the proposed contents without
+writing files or creating directories.
+
+In the reported consumer Muse deployment, custom skills are discovered in
+`workspace/custom-skills`. Muse reads each skill's title, description, category,
+and `include_in_prompt` setting from `skill.yaml`. Kata sets
+`include_in_prompt: true`, which lists the skill in every conversation. Install
+refreshes only the marked block, and uninstall
+deletes the file only if nothing else remains. You can add your own keys outside
+the block, but don't repeat Kata's keys there: a key defined twice makes the
+file invalid YAML. To change one of Kata's values, remove the markers; the file
+then belongs to you. Unlike an unmarked `SKILL.md` or `POLL.md`, which stops the
+install, a `skill.yaml` without Kata's markers is reported as `unmanaged` and
+left untouched.
+
+If your Muse reads skills from another directory, pass `--skills-dir <dir>` to
+all three commands. The directory must be relative to `--home` and stay inside
+it. Kata adds the `kata` folder.
+
+Kata 0.24.0 and earlier installed the skill under `workspace/skills/kata/`.
+Unless you select that directory, `status` also lists a managed copy there,
+`install` moves it to the new location, and `uninstall` removes it. Custom text
+moves with each file when its destination is absent. If the destination already
+exists and the old file has custom text, install stops before writing; reconcile
+the two files, then retry. If the old file cannot be removed, install keeps the
+new copy and reports the old path. To keep using `workspace/skills`, pass
+`--skills-dir workspace/skills`. If you linked `workspace/custom-skills/kata` to the old
+location with a symlink, remove the link first; the installer refuses symlinks
+in the location it writes to. An install using `--skills-dir` manages that
+directory and the old default; it does not remove a copy in another selected
+directory. Use that directory's `--skills-dir` with `uninstall` to remove it.
 
 Installation preserves bytes outside the marked blocks along with existing file
-modes, and reinstalling identical instructions leaves files untouched. Keep each
-marker on its own line; LF or CRLF line endings and a missing final newline are
+modes, and reinstalling identical instructions leaves files untouched. Install
+and uninstall replace each file atomically. On Linux and macOS, if renaming over
+an existing file fails with a permission error, as it does for Muse's
+runtime-managed `AGENTS.md`, they try writing that file in place instead,
+keeping its owner and mode. That works only for a writable regular file with no
+other hard links, and it is not atomic, so Muse could briefly read a partial
+file. If a later file fails, either command tries to restore the earlier files.
+If an in-place restore finds a new hard link or a symlink at the path, the
+command reports the failure; check that file before retrying. Keep each marker
+on its own line; LF or CRLF line endings and a missing final newline are
 accepted. Before writing anything, the installer stops with an error if it finds
 an existing unmarked skill or poll file, malformed markers, or a symlink at the
 home directory or inside its managed tree. Parent aliases such as macOS's `/var`
@@ -113,25 +152,33 @@ initialize a project, or configure embeddings.
 
 ## Contract in every session
 
-In unreleased builds, you can load Kata's contract in Claude Code and Codex
-sessions that start inside a Kata workspace on this machine. Setup selects
-whichever are installed:
+In Kata 0.24.0 and later, you can load Kata's contract in Claude Code and Codex
+sessions that start inside a Kata workspace on this machine. In releases after
+0.28.0, setup also connects oh-my-pi and OpenCode. Setup selects whichever are
+installed:
 
 ```sh
 kata agent setup
 ```
 
-Open Codex and run `/hooks` to trust its hooks. You can check readiness with
+Open Codex and run `/hooks` to trust its hooks, and restart oh-my-pi or OpenCode
+to load their extensions. You can check readiness with
 `kata agent setup --check`.
 
-To set up other agents, name them with `kata agent setup gemini pi`, or run
-`kata agent-hook install` to set up every configured agent. The
+To install hooks for other agents, run `kata agent-hook install` (to set up every
+configured agent) or name specific harnesses such as `kata agent-hook install gemini pi`;
+then check their user-scope readiness with `kata agent setup --check gemini pi`. The
 `agent-hook install` command and `--contract-only` require Kata 0.19.0 or later.
 User scope is the default. Running bare installation discovers configured agents
 and installs their contract along with every available attention direction.
 Dedicated agent configuration directories count as evidence, while `.github/`
 and `.agents/` alone do not. `--all` uses the same discovery. You can also name
 agents explicitly to select them even before their configuration exists.
+
+Add `--dry-run` to install or uninstall to preview the
+selected changes without writing or prompting. OpenCode install previews still
+probe `opencode --version`. Muse previews need `--managed-attention` to include
+the user-wide forwarding policy change.
 
 You can install for specific agents, use project scope, or add hooks during
 project initialization:
@@ -141,6 +188,7 @@ kata agent-hook install codex pi
 kata agent-hook install codex --local
 kata init --agent-hooks=codex,pi
 kata agent-hook install codex --contract-only
+kata agent-hook install claude --contract=false
 ```
 
 `init --agent-hooks` accepts comma-separated names and installs a project
@@ -149,9 +197,21 @@ attention. `--local` is shorthand for `--scope project`. Automatic local setup
 can use configured user agents as evidence and selects only project-capable
 targets. Conflicting scope or component flags fail before writing anything.
 
+For Kit-backed agents, a hook tagged by another manager is left in place. Install leaves the requested bundle unchanged and reports the owner; uninstall still removes Kata's own hooks. Use `kata agent-hook install <agent> --replace` to take over selected components, or pass `--replace` to uninstall to remove them. With `--contract=false`, foreign contract hooks remain in place even when `--replace` is set. Status shows `managed_by`; setup and doctor show `foreign` and the takeover command. Untagged copies of Kata commands remain Kata-owned.
+
 If a script only needs the contract, pass `--contract-only` or
-`--attention=false` (`--attention` remains accepted). Repeatable
-`init --with-agent-hooks` also installs project bundles. The older
+`--attention=false` (`--attention` remains accepted). If another plugin or tool
+already supplies Kata's contract and you only want Kata's attention hooks, pass
+`--contract=false`: on install it writes or updates attention hooks, removes
+Kata's owned contract hook while keeping foreign hooks, and in default user
+scope (without `--local`, `--config`, or `--dry-run`) records
+`[agent_hooks.<agent>].contract = false` in `<KATA_HOME>/config.toml` so
+`kata agent setup`, `kata agent setup --check`, and `kata doctor` accept
+attention-only hooks (`ok` with `contract supplied elsewhere`) without
+re-adding the contract hook. Reinstalling in default user scope with contracts
+enabled clears that preference; see
+[Agent hook preferences](../reference/configuration.md#agent-hook-preferences).
+Repeatable `init --with-agent-hooks` also installs project bundles. The older
 `--with-hooks` and `--with-codex-hooks` flags keep their commands and trust
 identities. Do not combine another hook selector with `--agent-hooks`.
 
@@ -167,8 +227,8 @@ stays in place. Fix the error and rerun `init`; its
 completed project result separately from the hook failure.
 
 Most contract hooks use SessionStart, while Hermes uses first-turn
-`pre_llm_call`, Kimi Code uses UserPromptSubmit, and Antigravity uses its first
-PreInvocation. Pi, Amp, OpenCode, and OpenClaw use native code extensions. The
+`pre_llm_call` and Kimi Code uses UserPromptSubmit. Pi, oh-my-pi, Amp, OpenCode,
+and OpenClaw use native code extensions. The
 contract loads only when the session starts inside a Kata workspace, which is a
 directory under a `.kata.toml` written by `kata init`. Sessions in other
 directories receive no Kata context, so agents are not told to track work in a
@@ -190,10 +250,11 @@ environment policy can still stop a configured hook from running.
 | `qwen` | Yes | Yes | Yes | User/project |
 | `hermes` | Yes | Yes | Yes | User only; `on_session_finalize` ends a session, `on_session_reset` starts its replacement |
 | `droid` (`factory`) | Yes | Yes | Yes | User/project; native hooks.json with settings.json fallback |
-| `antigravity` (`agy`) | Yes | Launcher | Launcher | User/project; first-invocation context |
+| `antigravity` (`agy`) | Yes | Yes | Launcher | User/project; SessionStart does not fire on `--conversation` resume |
 | `amp` | Yes | Yes | Launcher | User or project installations; simultaneous owned user/project configurations rejected |
 | `opencode` | Yes | Yes | Launcher | User/project; runtime version selects the matching v1/v2 API |
 | `pi` | Yes | Yes | Yes | User/project; Pi 0.99.1 or newer; graceful quit only |
+| `omp` | Yes | Yes | Yes | oh-my-pi; user/project; graceful exit only; `/new` and `/resume` keep the first session's attention |
 | `openclaw` | Yes | Yes | Yes | User/project; OpenClaw 2026.9.7 or newer; authorized workspace capture required; shared inbox is opt-in |
 | `kimi-code` | Yes | Yes | Yes | User only; UserPromptSubmit context |
 | `kimi` | No | Yes | Yes | Archived Kimi CLI; user only; use committed AGENTS.md for context |
@@ -230,7 +291,8 @@ kata agent-hook status pi --json
 A pi child leaves attention to its lead when both sessions run in the same
 working directory, use the same `KATA_REF`, and reach the same daemon (as
 reported by `kata daemon locate`). In that case, the child does not mark the
-lead's issue as needing a human. The refs must match exactly: `abc4` and
+lead's issue as needing a human. While the lead is alive, the child also skips
+the lead's contract and inbox on each prompt. The refs must match exactly: `abc4` and
 `spoke-project#abc4` count as different issues. Otherwise the child tracks its
 own attention, because a different directory can select a different project for
 a bare ref. Rerun `kata agent-hook install pi` and restart pi to pick up the
@@ -240,6 +302,19 @@ This protection requires inheriting the lead's `KATA_ATTENTION_HOST` marker
 after its attention start succeeds; children launched earlier may still track
 the lead's issue. The PID check confirms liveness, though it cannot distinguish
 a reused PID from the original host.
+
+oh-my-pi loads `kata-omp.js` from `extensions/` under its agent directory
+(`~/.omp/agent`, or the active profile's) or under `.omp/` in the workspace, and
+appends the contract and inbox to the system prompt before each prompt in its
+main session; subagents get neither. The file name differs from Pi's `kata.js`,
+so a `PI_CODING_AGENT_DIR` shared by both keeps both adapters, and each ignores
+the other host. Restart oh-my-pi after installation.
+
+The third-party kata-plugin oh-my-pi plugin also supplies the contract and inbox
+and tracks attention itself. Installing both gives each session the contract
+twice and two attention owners. If you use the plugin, run
+`kata agent-hook uninstall omp`, and name the agents you want
+(`kata agent setup claude codex`) so setup does not reinstall it.
 
 Pi uses its structured extension API; reload extensions or restart Pi and
 complete project trust. Amp hidden context requires plugin SDK
@@ -259,6 +334,14 @@ existing bundle before changing its API. Follow the installed plugin's
 dependency and reload guidance. An exact owned v2 package manifest keeps
 registration ownership if its generated entrypoint is missing, so repair and
 removal can recover safely, while edited or ambiguous artifacts stay untouched.
+A session OpenCode starts with a parent, such as a task-tool subagent, gets
+neither the contract nor the inbox; its lead keeps both. With v1 plugins,
+children still receive them when OpenCode's system-transform hook passes no
+session id or the session lookup fails or takes longer than 10 seconds; a v2
+plugin adds neither when the lookup fails. A v1 plugin reuses a session's
+resolved parent, while a lookup that fails or times out keeps the contract and
+is tried again on the next call. Rerun `kata agent-hook install opencode` with
+the flags you installed it with and restart OpenCode to pick up this behavior.
 
 OpenClaw installs a native package along with its discovery and permission
 registration. Prompt and workspace capture must be authorized even for
@@ -295,6 +378,14 @@ and identity variables. Project Muse hooks use launcher attention. Because
 native project discovery for Hermes, Kimi CLI, Kimi Code, and ZCode is
 unverified, Kata rejects `--scope project` for them.
 
+The third-party [kata-plugin](https://github.com/Dangerboi/kata-plugin)
+turns plan items into Kata child issues and links them to the agents doing
+the work. The plugin supports oh-my-pi, pi, OpenCode, Claude Code, Codex,
+dsh (the DeepSeek Harness), Antigravity, and Hermes Agent.
+On OpenCode, the plugin builds on `kata agent-hook install opencode`.
+See the plugin README for each host’s setup requirements.
+Kata does not ship or support the plugin.
+
 ### Inspect, customize and remove
 
 ```sh
@@ -303,6 +394,7 @@ kata agent-hook status codex --config /path/to/second-codex-home/hooks.json
 kata agent-hook install pi --source ./agent-prompt.txt
 kata agent-hook uninstall pi
 kata agent-hook uninstall pi --contract-only
+kata agent-hook uninstall claude --contract=false
 ```
 
 `status` runs offline and reports capabilities separately from owned configured
@@ -329,7 +421,9 @@ workspace.
 A contract-only reinstall is additive and leaves existing attention enabled.
 Default uninstall removes the full owned bundle, while
 `uninstall --contract-only` (or `--attention=false`) removes contracts and keeps
-independent attention, including attention-only extensions where needed.
+independent attention, including attention-only extensions where needed, and
+`uninstall --contract=false` removes only attention hooks while preserving the
+contract hook.
 Generated code records a digest so unchanged extensions remain upgradeable and
 removable when Kata's templates change. Foreign hooks and edited code, metadata,
 or package manifests are preserved. Automatic skips and Muse partial setup
@@ -375,9 +469,12 @@ export KATA_TEAMMATE=teammate-1
 export KATA_INBOX_USER=coordinator/teammate-1
 ```
 
-`KATA_TEAMMATE` attributes comments and newly created issues. `KATA_INBOX_USER`
-only selects which exact inbox to read; it does not change the actor or set
-attribution.
+Without an explicit teammate, issue history can show `coordinator / claude`
+or `coordinator / codex` for CLI writes. If Codex runs inside Claude Code, or
+the reverse, it shows `coordinator` alone unless you set `KATA_TEAMMATE`. This [session attribution](../reference/cli.md#session-attribution)
+never moves replies to a different inbox. Set `KATA_TEAMMATE=` to opt out.
+`KATA_INBOX_USER` only selects the exact inbox to read. It does not change the
+actor or set attribution.
 
 Default to `--agent` for ordinary reads and mutations in agent logs, and use
 `--json` only when a script needs full structured data.
@@ -405,7 +502,7 @@ issue, claim it, and close it with evidence. It points agents to
 [agent orchestration](../operations/agent-orchestration.md)), and planning
 dates. Rerunning refreshes only Kata's block, so a repository initialized with
 an older version of Kata gets the current contract on the next run. If a target
-file still carries a Beads integration block, Kata leaves it untouched and
+file has a Beads integration or Codex setup block, Kata leaves it untouched and
 writes a `<file>.kata-proposed` sidecar for you to adopt or discard; see
 [`--with-agents`](../get-started/quickstart.md#initialize-a-workspace). If
 `AGENTS.md` is a symlink, Kata refuses to manage it before reading the target,
@@ -429,8 +526,63 @@ kata meta unset <ref> someday
 
 When a schedule or deadline is reached, the daemon writes the same `notify.*`
 request that `kata notify` uses for the current owner, or for the author when
-the issue is unowned. The recipient clears it with
-`kata notify <ref> --to <recipient> --clear`.
+the issue is unowned. A `scheduled_on` last changed as `kata-web`, the web UI without
+sign-in, raises none, and setting the same date again doesn't restore the
+reminder. The recipient clears it with
+`kata notify <ref> --to <recipient> --clear`. An issue with
+`notify_on_unblock` set to `true` gets the same kind of request when its last
+open blocker closes.
+
+### Waiting on a person
+
+Keep the issue assigned to the person waiting for an answer. Label it `waiting`,
+address the ask to the other person, and set when to follow up in one command:
+
+```sh
+kata label add abc4 waiting
+kata notify abc4 --to alex --message "Please decide on the proposed host names" --follow-up 2026-11-10
+
+# All waiting work, all asks addressed to alex, and an agent queue without waits.
+kata list --all --label waiting
+kata inbox --for alex --all
+kata ready --no-label waiting
+
+# Nudge and replace the issue's follow-up date.
+kata notify abc4 --to alex --message "Following up" --follow-up 2026-11-24
+
+# Delivered: clear the ask, label, and date. If another ask on the issue is
+# still outstanding, clear only this ask; to move the shared date to the next
+# wait, rerun its notify with --follow-up instead of removing label and date.
+kata notify abc4 --to alex --clear
+kata label rm abc4 waiting
+kata schedule abc4 -
+```
+
+`alex` may be an outside person's handle; it need not name a Kata actor.
+This creates a request in that exact Kata inbox. It does not contact the person
+through email or another service.
+
+`--follow-up` uses the same dates and timezone rules as `kata schedule`, including
+past dates. A future date parks the issue. On that date, the schedule gate opens
+and the daemon reminds the current owner, or the author when unowned. Other
+gates such as `someday` or an open blocker still apply; `--no-label waiting`
+continues excluding the issue while it has that label.
+
+The reminder uses the owner's ordinary inbox slot and waits if another request
+occupies it. Clear a handled reminder with `kata notify abc4 --to <owner> --clear`;
+clearing alex's request is separate. A reminder already delivered and cleared
+for the same recipient and date is not sent again. One that a reply replaced
+returns once the slot is empty. On federated projects, the hub generates
+reminders and replication delivers them; a disconnected spoke does not generate
+its own reminders. Upgrade the hub before its spokes, because an older hub never restores
+a date reminder that an upgraded spoke's reply replaced.
+
+Every follow-up replaces the issue's single shared schedule, while requests to
+other people remain. Clearing or answering an ask leaves the date in place, so
+clear it explicitly when the wait ends. Keep a separate promise issue only for a
+real deliverable: assigning it to the other person sends its due reminder to
+them. A permanent umbrella blocker keeps work blocked after its date arrives;
+use a schedule on the waiting issue instead.
 
 Guidance files encourage good habits, not enforcement: an agent can still end a
 session without updating its issue. For Claude Code workspaces,
@@ -444,9 +596,11 @@ launcher-provided `KATA_REF` and intentionally do nothing when it is absent.
 
 For Codex CLI workspaces, `kata init --with-codex-hooks` installs attention and,
 when needed, contract `SessionStart` hooks in `.codex/hooks.json`. The contract
-hook injects the canonical briefing on startup, resume, clear, and context
+hook injects the canonical briefing on startup, resume, clear, fork, and context
 compaction. The attention hook runs `kata attention-hook start` on startup,
-resume, and clear (not compaction), using the same launcher-provided `KATA_REF`.
+resume, clear, and fork (not compaction), using the same launcher-provided
+`KATA_REF`. To update an older user install that skips forks, rerun
+`kata agent-hook install codex` and review the updated hooks in Codex.
 The init command also installs `kata attention-hook end` on genuine SessionEnd.
 Older Codex runtimes without that event need launcher cleanup; see
 [agent orchestration](../operations/agent-orchestration.md#keep-attention-truthful-with-hooks)
@@ -473,9 +627,8 @@ semantics.
 ## Teammate heads-up
 
 A teammate is a temporary participant working under an existing actor's
-identity. Several teammates can comment on the same issue while keeping track
-of who contributed each comment, and a teammate can also create a tracked child
-issue:
+identity. Several teammates can work on the same issue while recording
+who contributed each requested CLI action. A teammate can also create a tracked child issue:
 
 ```sh
 export KATA_TEAMMATE=teammate-1
@@ -497,6 +650,11 @@ and new issues store `metadata.teammate` in the creation transaction. Passing
 `--teammate` overrides the environment default, and an explicit empty value
 suppresses it. Commenting on an existing issue does not change that issue's
 creating teammate.
+
+Comment and history views show the accountable actor alongside the retained
+contributor, such as `coordinator / teammate-1`. A comment keeps its creation
+contributor when a different teammate edits it; the edit's history line shows
+the contributor who made that edit. Routing and inbox addresses remain separate.
 
 Before you rely on federation to preserve teammate attribution, upgrade every
 participating daemon. A teammate handle records who contributed, without
@@ -532,6 +690,17 @@ allocated, even while teammates are idle. When a request is pending, the harness
   exited or is unknown;
 - discards a failed inbox fetch rather than treating stale context as a new
   wakeup signal.
+
+Use `kata inbox --for coordinator/teammate-1 --watch --json` for a stream of
+new or changed attention hints. Select the authorized hub with `--daemon`
+when the harness reads there directly. This uses outbound polling and emits
+the initial backlog; it does not install a runtime dispatcher. Run one
+dispatcher for each address and coalesce by `project_uid` and `issue_uid`
+before resuming a worker. Re-read current attention before acting on a queued
+hint: removals emit nothing, and restarting the watcher replays pending work.
+Keep oversized hints visible to the coordinator. See the
+[watch contract](../reference/cli.md#watch-an-exact-inbox) for transport,
+scope, failure and coalescing limits.
 
 The teammate reads the current issue state and applies its normal authorization
 and task instructions before acting. Reading the inbox or scheduling a wakeup
@@ -629,8 +798,8 @@ and readers only see authorized comments and links.
 
 ```sh
 kata show abc4 --thread c:xbzxrq
-kata show abc4 --inbound coordinator
-kata show abc4 --inbound coordinator --kind refute
+kata show abc4 --inbound=coordinator
+kata show abc4 --inbound=coordinator --kind refute
 kata show abc4 --since c:xbzxrq
 ```
 
@@ -638,8 +807,9 @@ kata show abc4 --since c:xbzxrq
 project in chronological order. It is cycle-safe, caps output at 50 comments,
 and states when results are truncated. `--inbound [<actor>[/<teammate>]]` finds
 comments anywhere in the project that link to that author's comments on this
-issue. Combine either view with `--kind <reply|confirm|refute|supersede>` to
-filter by kind.
+issue. The actor is optional: use `--inbound` for your own actor, or attach
+an explicit actor with `=`, for example `--inbound=coordinator`. Combine
+either view with `--kind <reply|confirm|refute|supersede>` to filter by kind.
 
 `--since <cref>` reads comments after that handle in `(created_at, uid)` order.
 A late federated comment can sort before the handle, so use the inbox to learn
@@ -694,9 +864,11 @@ Every linked comment notifies the target's author and teammate, except that
 replies to your own comments do not notify you. Each issue has one
 `notify.<recipient>` slot per exact recipient, and later link notifications
 replace earlier ones. The inbox shows the latest kind and comment handle; its
-count, if present, is only a hint. A link replaces only an earlier link
-notification and never replaces a request (with or without a `re` comment
-pointer). When a request takes precedence, the reply still appears in `show`.
+count, if present, is only a hint. A link replaces an earlier link notification
+or an automatic reminder (a reached date, or no open blockers), and never
+replaces a request from a person or agent (with or without a `re` comment
+pointer). When a request takes precedence, the reply still appears in `show`. A
+replaced reminder returns once the slot is cleared, if it still applies.
 
 A `confirm` also notifies the issue owner, the parent owner's address for a
 child issue, and up to 8 earlier linkers of the same target, newest first. Any
@@ -708,7 +880,8 @@ An inbox slot's `re` field holds the comment UID the recipient should open. Any
 typed answer to that comment (`--reply`, `--confirm`, `--refute`, or
 `--supersede`) clears the matching slot in the same transaction on whichever
 issue it was requested, and you can post the answer on any issue in the project.
-The requester's slot on the requested issue then reports the answer, waking a
+The requester's slot on the requested issue then reports the answer, unless a
+request from a person or agent fills it. Either way, the answer wakes a
 `wait --until reply` there. Only slots with `re` auto-clear; ordinary human
 requests still require explicit `notify --clear` after handling. To point one
 worker at a specific comment, run:
@@ -732,16 +905,23 @@ and the coordinator reads its exact inbox and inbound links:
 kata inbox --for coordinator
 kata wait abc4 --until reply --timeout 5m
 kata inbox --for coordinator
-kata show abc4 --inbound coordinator
+kata show abc4 --inbound=coordinator
 ```
 
 `wait --until reply` watches for changes to the waiter's notification slot after
 its first poll. Use the same actor and teammate identity as the intended
 recipient; `KATA_INBOX_USER` selects an inbox read rather than comment
 attribution. A notification already present at the first poll does not satisfy
-the wait, while a later slot replacement or clear can satisfy it, so check the
-inbox and linked comments to see what changed. Fast replies can arrive before
-the first poll, so inspect the inbox both before waiting and after a timeout.
+the wait, while a later slot replacement or clear can satisfy it. An answer to a
+request you sent with `--re` also satisfies it while a request from a person or
+agent fills your slot. `kata inbox` doesn't list that answer, so read the comment
+whose UID appears as `re` in the `--json` or `--agent` result. There, `kind` marks a comment reply,
+`automatic` identifies a date reminder (`scheduled_on` or `deadline_on`) or a
+notice that no open blockers remain (`unblocked`), and
+`cleared=true` means the slot was emptied. Fast replies can arrive before the
+first poll, so inspect the inbox and the issue's comments both before waiting and
+after a timeout. Upgrade the daemon that saves the reply for these answers to
+wake the wait.
 Latest-wins slots can also replace a reply between polls, and this wait has no
 comment-target filter.
 
@@ -799,8 +979,21 @@ daemons.
 
 ## Use Kata through MCP
 
-Agents with an MCP client can start Kata as a stdio server bound to the current
-workspace's project:
+To register `kata mcp serve` alongside the hooks for installed Claude Code and
+Codex clients, run these commands from a Kata workspace. The second command
+checks the hooks and server without installing anything.
+
+```sh
+kata agent setup --mcp
+kata agent setup --mcp --check
+```
+
+To select one client, add its name, as in `kata agent setup --mcp claude` or
+`kata agent setup --mcp codex`. See the [agent setup reference](../reference/cli.md#agent-setup)
+for workspace and configuration details.
+
+Other MCP clients can launch the same stdio server for the current workspace's
+project with this command.
 
 ```sh
 kata mcp serve
@@ -818,11 +1011,11 @@ kata mcp serve \
   --http-token-env KATA_MCP_HTTP_TOKEN
 ```
 
-The server starts with section loaders, so an agent loads only the detailed
-issue, project, administration, automation, or event tools it needs for its
-task. Pass `--workspace` or `--project` for an explicit project, `--projects`
-for a fixed allowlist, or `--all` to use every project visible to the selected
-daemon. The actor stays fixed at startup. See the
+The server starts with issue discovery and mutation tools, `kata_close`, and
+`kata_projects`, plus `kata_project_create` with `--all`. Section loaders add
+other detailed tools as needed. Pass `--workspace` or `--project` for an
+explicit project, `--projects` for a fixed allowlist, or `--all` to use every
+project visible to the selected daemon. The actor stays fixed at startup. See the
 [MCP reference](../reference/mcp.md) for transport configuration and exact
 schemas.
 
@@ -842,7 +1035,10 @@ kata create "fix login race" \
 ```
 
 Search results include owner, priority, revision, and a short body excerpt when
-present. Run `kata show <ref> --agent` for the full record. Both `list` and
+present. For a local hit found only in comments, read `comment_excerpt`
+and use the `comment=c:…` handle to locate the matching comment. In JSON,
+look for `matched_comment.handle` and `matched_comment.excerpt`.
+Run `kata show <ref> --agent` for the full record. Both `list` and
 `show` also report the revision needed for guarded writes.
 
 If creation reports `create_outcome_unknown`, check whether the issue exists
@@ -876,6 +1072,10 @@ which lets workers sharing an identity compete for unassigned work. On a
 conflict, run `next` again. A timed assignment becomes eligible for `next` again
 when it expires; repeat the claim with `--ttl` and without `--if-unowned` before expiry to renew
 it.
+
+On a local Kata without a token, a task you hand over by setting Owner on its
+page can be claimed by any agent under any name, `--if-unowned` included, unless
+the project is shared through federation or Kata stores its data in PostgreSQL.
 
 Before continuing or handing off work, check the effective identity, issue
 status, revision, owner, and lease:
@@ -959,7 +1159,7 @@ Use `--related` only for context.
 
 ## Close only when verified
 
-Record an open issue's PR in `work.pr_url` and attach it with `--pr <url>` when closing it as done.
+Record an open issue's PR in `work.pr_url` and attach it with `--pr <url>` when closing it as done. Before replacing the URL, clear `work.pr_state`; the tool with forge access records the new state as `open`, including for drafts and queued PRs.
 
 Do not close an issue because you attempted the work. Close it only when the
 requested work is complete and freshly verified:
@@ -1043,5 +1243,5 @@ asks for that exact operation and issue ref. `delete` is reversible, while
 4. Comment with findings a later reader needs; keep status in `work.attention_msg`.
 5. Implement and verify.
 6. Commit repository changes.
-7. Record an open PR in `work.pr_url` and close verified work with `--pr <url>` when it has a PR, or other evidence otherwise.
+7. Record an open PR in `work.pr_url`; before replacing the URL, clear `work.pr_state`, then have the tool with forge access record `open` for the new PR. Close verified work with `--pr <url>` when it has a PR, or other evidence otherwise.
 8. Move to the next ready issue.

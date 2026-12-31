@@ -9,15 +9,16 @@ import (
 	"github.com/stretchr/testify/require"
 	"go.kenn.io/kata/internal/db"
 	"go.kenn.io/kata/internal/db/pgstore"
-	"go.kenn.io/kata/internal/testenv"
+	"go.kenn.io/kata/internal/testenv/pgenv"
 )
 
 func TestRemoveFreshSchemaWaitsForServingLease(t *testing.T) {
 	if testing.Short() {
 		t.Skip("requires postgres testcontainer")
 	}
+	pgstore.ParallelTestSlot(t)
 	ctx := t.Context()
-	dsn, cleanup := testenv.NewPostgresContainer(t, ctx)
+	dsn, cleanup := pgenv.NewPostgresContainer(t, ctx)
 	t.Cleanup(cleanup)
 	serving, err := pgstore.Open(ctx, dsn, db.Serving())
 	require.NoError(t, err)
@@ -33,7 +34,8 @@ func TestRemoveFreshSchemaWaitsForServingLease(t *testing.T) {
 		err := serving.QueryRowContext(ctx, `
 			SELECT EXISTS (
 				SELECT 1 FROM pg_catalog.pg_locks
-				WHERE locktype = 'advisory'
+				WHERE database = (SELECT oid FROM pg_catalog.pg_database WHERE datname = current_database())
+				  AND locktype = 'advisory'
 				  AND mode = 'ExclusiveLock'
 				  AND NOT granted
 			)`).Scan(&waiting)
@@ -60,8 +62,9 @@ func TestRemoveFreshSchemaRefusesChangedIdentityOrDomainState(t *testing.T) {
 	if testing.Short() {
 		t.Skip("requires postgres testcontainer")
 	}
+	pgstore.ParallelTestSlot(t)
 	ctx := t.Context()
-	dsn, cleanup := testenv.NewPostgresContainer(t, ctx)
+	dsn, cleanup := pgenv.NewPostgresContainer(t, ctx)
 	t.Cleanup(cleanup)
 	store, err := pgstore.Open(ctx, dsn)
 	require.NoError(t, err)
@@ -87,8 +90,9 @@ func TestRemoveFreshSchemaRefusesExternalDependents(t *testing.T) {
 	if testing.Short() {
 		t.Skip("requires postgres testcontainer")
 	}
+	pgstore.ParallelTestSlot(t)
 	ctx := t.Context()
-	dsn, cleanup := testenv.NewPostgresContainer(t, ctx)
+	dsn, cleanup := pgenv.NewPostgresContainer(t, ctx)
 	t.Cleanup(cleanup)
 	store, err := pgstore.Open(ctx, dsn)
 	require.NoError(t, err)
@@ -126,8 +130,9 @@ func TestRemoveFreshSchemaRefusesExternalFunctionDependents(t *testing.T) {
 	if testing.Short() {
 		t.Skip("requires postgres testcontainer")
 	}
+	pgstore.ParallelTestSlot(t)
 	ctx := t.Context()
-	dsn, cleanup := testenv.NewPostgresContainer(t, ctx)
+	dsn, cleanup := pgenv.NewPostgresContainer(t, ctx)
 	t.Cleanup(cleanup)
 	store, err := pgstore.Open(ctx, dsn)
 	require.NoError(t, err)

@@ -7,7 +7,9 @@ import (
 
 	"go.kenn.io/kata/internal/authorname"
 	"go.kenn.io/kata/internal/commentref"
+	"go.kenn.io/kata/internal/db"
 	"go.kenn.io/kata/internal/metadata"
+	"go.kenn.io/kata/internal/tui/tuiclient"
 
 	"github.com/charmbracelet/x/ansi"
 	"github.com/mattn/go-runewidth"
@@ -32,7 +34,7 @@ type tabState struct {
 // placeholder chunk via tabPlaceholder. The chunks ARE the rendered
 // content — detailDocumentLines emits them directly without a second
 // markdown pass.
-func commentChunks(cs []CommentEntry, width, cursor int, ts tabState) []entryChunk {
+func commentChunks(cs []tuiclient.CommentEntry, width, cursor int, ts tabState) []entryChunk {
 	if placeholder := tabPlaceholder(ts, "comments", "(no comments)", len(cs)); placeholder != nil {
 		return []entryChunk{*placeholder}
 	}
@@ -48,7 +50,7 @@ func commentChunks(cs []CommentEntry, width, cursor int, ts tabState) []entryChu
 			header += "  (edited)"
 		}
 		// Preserve the full header and cursor gutter before adding indentation.
-		depth := min(c.depth, max(0, (width-max(32, ansi.StringWidth(header)+2))/2))
+		depth := min(c.Depth, max(0, (width-max(32, ansi.StringWidth(header)+2))/2))
 		renderWidth := width - 2*depth
 		lines := []string{applyActivityCursor(header, i == cursor)}
 		for _, row := range creationAttributionLines(c.AttributionView, c.Author, c.Teammate, max(1, renderWidth-2)) {
@@ -66,8 +68,8 @@ func commentChunks(cs []CommentEntry, width, cursor int, ts tabState) []entryChu
 			line := "  ↳ " + commentOutgoingLabel(r.Kind) + " " + label
 			if r.Author != "" {
 				line += " by " + authorname.Display(r.Author)
-				if r.Teammate != "" {
-					line += " / " + r.Teammate
+				if contribution := db.CommentDisplayContribution(r.AttributedTeammate, r.Teammate); contribution != "" {
+					line += " / " + contribution
 				}
 			}
 			if r.Status != "" && r.Handle != "" {
@@ -89,11 +91,11 @@ func commentChunks(cs []CommentEntry, width, cursor int, ts tabState) []entryChu
 			lines = append(lines, commentEvidenceLines(c, renderWidth, ts.commentLinkCursor)...)
 		}
 		lines = indentLines(lines, depth)
-		for _, leaf := range c.leaves {
-			leafDepth := min(leaf.depth, max(0, (width-32)/2))
+		for _, leaf := range c.Leaves {
+			leafDepth := min(leaf.Depth, max(0, (width-32)/2))
 			leafWidth := width - 2*leafDepth
-			rows := wrapDetailRow("  ", "↳ "+sanitizeForDisplay(leaf.link.Kind)+" "+commentEvidenceHeader(leaf.link), leafWidth)
-			if leaf.link.TargetEdited {
+			rows := wrapDetailRow("  ", "↳ "+sanitizeForDisplay(leaf.Link.Kind)+" "+commentEvidenceHeader(leaf.Link), leafWidth)
+			if leaf.Link.TargetEdited {
 				rows = append(rows, wrapDetailRow("  ", "Target edited after this reply", leafWidth)...)
 			}
 			lines = append(lines, indentLines(rows, leafDepth)...)
@@ -117,8 +119,9 @@ func wrapCommentTags(tags string, width int) []string {
 // "[type] timestamp actor — description". issue.closed events expand
 // to additional indented lines surfacing the close message and each
 // evidence item so reviewers can audit the close from the events tab
-// without dropping to `kata audit closes`.
-func eventChunks(es []EventLogEntry, width, cursor int, ts tabState) []entryChunk {
+// without dropping to `kata audit closes`; issue.soft_deleted events with
+// a reason add wrapped "reason:" rows.
+func eventChunks(es []tuiclient.EventLogEntry, width, cursor int, ts tabState) []entryChunk {
 	if placeholder := tabPlaceholder(ts, "events", "(no events yet)", len(es)); placeholder != nil {
 		return []entryChunk{*placeholder}
 	}
@@ -137,7 +140,7 @@ func eventChunks(es []EventLogEntry, width, cursor int, ts tabState) []entryChun
 // Task 18 owns the final visual shape (kata#abc4 qualified rendering);
 // this commit only swaps the wire field names so the package compiles
 // against the new LinkEntry shape.
-func linkChunks(ls []LinkEntry, width, cursor int, ts tabState) []entryChunk {
+func linkChunks(ls []tuiclient.LinkEntry, width, cursor int, ts tabState) []entryChunk {
 	_ = width
 	if placeholder := tabPlaceholder(ts, "links", "(no links)", len(ls)); placeholder != nil {
 		return []entryChunk{*placeholder}
@@ -159,7 +162,7 @@ func linkChunks(ls []LinkEntry, width, cursor int, ts tabState) []entryChunk {
 // above are also reachable via detailModel.activeChunks for the
 // unified detail document; the per-tab renderers stay for tests that
 // need windowing behaviour at a fixed height.
-func renderCommentsTab(cs []CommentEntry, width, height, cursor int, ts tabState) string {
+func renderCommentsTab(cs []tuiclient.CommentEntry, width, height, cursor int, ts tabState) string {
 	chunks := commentChunks(cs, width, cursor, ts)
 	if len(chunks) == 0 {
 		return ""
@@ -170,7 +173,7 @@ func renderCommentsTab(cs []CommentEntry, width, height, cursor int, ts tabState
 	return assembleTab(nil, chunks, width, height, cursor)
 }
 
-func renderEventsTab(es []EventLogEntry, width, height, cursor int, ts tabState) string {
+func renderEventsTab(es []tuiclient.EventLogEntry, width, height, cursor int, ts tabState) string {
 	chunks := eventChunks(es, width, cursor, ts)
 	if len(chunks) == 0 {
 		return ""
@@ -181,7 +184,7 @@ func renderEventsTab(es []EventLogEntry, width, height, cursor int, ts tabState)
 	return assembleTab(nil, chunks, width, height, cursor)
 }
 
-func renderLinksTab(ls []LinkEntry, width, height, cursor int, ts tabState) string {
+func renderLinksTab(ls []tuiclient.LinkEntry, width, height, cursor int, ts tabState) string {
 	chunks := linkChunks(ls, width, cursor, ts)
 	if len(chunks) == 0 {
 		return ""
@@ -209,7 +212,7 @@ func isPlaceholderChunks(chunks []entryChunk, ts tabState, n int) bool {
 func tabPlaceholder(ts tabState, tab, emptyHint string, n int) *entryChunk {
 	if ts.err != nil {
 		return &entryChunk{lines: []string{
-			errorStyle.Render(tab + ": " + ts.err.Error()),
+			errorStyle.Render(tab + ": " + sanitizeProseLine(ts.err.Error())),
 		}}
 	}
 	if ts.loading {
@@ -234,23 +237,23 @@ func commentAuthorStyle(author string) string {
 	return titleStyle.Render(sanitizeForDisplay(author))
 }
 
-func commentAuthorWidth(cs []CommentEntry, availableWidth int) int {
+func commentAuthorWidth(cs []tuiclient.CommentEntry, availableWidth int) int {
 	width := 0
 	for _, c := range cs {
 		w := runewidth.StringWidth(sanitizeForDisplay(commentAttribution(c)))
-		if c.Teammate == "" {
+		if db.CommentDisplayContribution(c.AttributedTeammate, c.Teammate) == "" {
 			w = min(w, 16)
 		}
 		width = max(width, w)
 	}
 	return min(width, max(1, availableWidth-16))
 }
-func commentAttribution(c CommentEntry) string {
-	author := authorname.Display(c.Author)
-	if c.Teammate == "" {
-		return author
+func commentAttribution(c tuiclient.CommentEntry) string {
+	contribution := db.CommentDisplayContribution(c.AttributedTeammate, c.Teammate)
+	if contribution == "" {
+		return authorname.Display(c.Author)
 	}
-	return author + " / " + c.Teammate
+	return authorname.Display(c.Author) + " / " + contribution
 }
 
 // applyActivityCursor prefixes activity rows with a text cursor marker
@@ -384,7 +387,7 @@ func commentOutgoingLabel(kind string) string {
 	}
 }
 
-func commentRelationSummaryLines(c CommentEntry, width int) []string {
+func commentRelationSummaryLines(c tuiclient.CommentEntry, width int) []string {
 	kinds := []string{"reply", "confirm", "refute", "supersede"}
 	labels := []string{"Replies", "Confirmations", "Refutations", "Superseding replies"}
 	counts := make(map[string]int)
@@ -420,8 +423,8 @@ func commentRelationSummaryLines(c CommentEntry, width int) []string {
 	return rows
 }
 
-func commentEvidenceLines(c CommentEntry, width, cursor int) []string {
-	links := (detailModel{comments: []CommentEntry{c}}).commentLinks()
+func commentEvidenceLines(c tuiclient.CommentEntry, width, cursor int) []string {
+	links := (detailModel{comments: []tuiclient.CommentEntry{c}}).commentLinks()
 	if len(links) == 0 {
 		return nil
 	}
@@ -437,7 +440,7 @@ func commentEvidenceLines(c CommentEntry, width, cursor int) []string {
 		evidence = []commentref.Link{selected}
 	}
 	slices.SortFunc(evidence, compareCommentLinks)
-	lines := wrapDetailRow("  ", fmt.Sprintf("evidence %d/%d: %s %s", index+1, len(links), selected.Kind, selected.Handle), width)
+	lines := wrapDetailRow("  ", fmt.Sprintf("evidence %d/%d: %s %s", index+1, len(links), sanitizeForLine(selected.Kind), sanitizeForLine(selected.Handle)), width)
 	for _, link := range evidence {
 		header := commentEvidenceHeader(link)
 		if link.UID == selected.UID {
@@ -469,8 +472,8 @@ func indentLines(lines []string, depth int) []string {
 
 func commentEvidenceHeader(link commentref.Link) string {
 	actor := authorname.Display(link.Author)
-	if link.Teammate != "" {
-		actor += " / " + link.Teammate
+	if contribution := db.CommentDisplayContribution(link.AttributedTeammate, link.Teammate); contribution != "" {
+		actor += " / " + contribution
 	}
 	header := link.Handle + "  " + actor + "  " + formatDocumentTime(link.CreatedAt)
 	if link.EditedAt != nil {

@@ -9,17 +9,18 @@ import (
 	"github.com/stretchr/testify/require"
 	"go.kenn.io/kata/internal/db"
 	"go.kenn.io/kata/internal/db/pgstore"
-	"go.kenn.io/kata/internal/testenv"
+	"go.kenn.io/kata/internal/testenv/pgenv"
 )
 
 func TestReadyIndexMigrationUpgrades(t *testing.T) {
 	if testing.Short() {
 		t.Skip("requires PostgreSQL")
 	}
+	pgstore.ParallelTestSlot(t)
 	for _, sourceVersion := range []int{45, 46, 48} {
 		t.Run(fmt.Sprint(sourceVersion), func(t *testing.T) {
 			ctx := t.Context()
-			dsn, cleanup := testenv.NewPostgresContainer(t, ctx)
+			dsn, cleanup := pgenv.NewPostgresContainer(t, ctx)
 			t.Cleanup(cleanup)
 			const schema = "ready_priority_upgrade"
 			store, err := pgstore.OpenWithConfig(ctx, dsn, pgstore.Config{Schema: schema, SchemaMode: pgstore.SchemaModeBootstrap})
@@ -39,8 +40,7 @@ func TestReadyIndexMigrationUpgrades(t *testing.T) {
 				require.NoError(t, err)
 				dropMCPEventSubscriptionsSchema(ctx, t, admin, schema)
 			}
-			_, err = admin.ExecContext(ctx, `UPDATE ready_priority_upgrade.meta SET value=$1 WHERE key='schema_version'`, fmt.Sprint(sourceVersion))
-			require.NoError(t, err)
+			stampSchemaVersion(ctx, t, admin, "ready_priority_upgrade", fmt.Sprint(sourceVersion))
 			upgraded, err := pgstore.OpenWithConfig(ctx, dsn, pgstore.Config{Schema: schema, SchemaMode: pgstore.SchemaModeBootstrap})
 			require.NoError(t, err)
 			t.Cleanup(func() { _ = upgraded.Close() })

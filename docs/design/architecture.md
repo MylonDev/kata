@@ -64,10 +64,12 @@ The standalone daemon listens on a Unix socket by default on Unix platforms
 (parent directory `0700`, socket `0600`) and loopback TCP by default on Windows;
 TCP binds are validated as loopback unless an operator opts into a remote
 listener. Runtime state is namespaced per database: a `<dbhash>` derived from
-the absolute database path keeps two databases from colliding on sockets,
-runtime files, or logs. Clients discover a running daemon by computing the
-`<dbhash>`, scanning its runtime files, probing `/api/v1/ping`, and auto-starting
-a daemon only if none is live.
+the absolute database path, with links resolved, keeps two databases from
+colliding on sockets, runtime files, or logs. If following links changes a
+SQLite path's hash, the daemon also writes its runtime record, without the web
+UI keys, under the hash of the path as typed, where older apps look. Clients
+discover a running daemon by computing the `<dbhash>`, scanning its runtime
+files, probing `/api/v1/ping`, and auto-starting a daemon only if none is live.
 
 The embedded service is listener-free. Its host application owns the network
 listener, TLS, signal handling, and process shutdown, and must choose a kata
@@ -135,10 +137,17 @@ Metadata remains forbidden. Exact Host validation stays ahead of the exception
 as the DNS-rebinding boundary. All later data requests require both the HttpOnly
 instance cookie and tab-local session header; mutations also require its CSRF
 value and exact Origin. A static daemon token does not disable this path;
-identity authentication, proxy authentication, a proxy origin, or a non-loopback
-listener does. Other processes or users able to connect from the same host are
+identity authentication, proxy authentication, or a non-loopback public origin
+does, unless the operator lists that origin's hostname in `web.local_hostnames`. A non-loopback `listen` address never offers local sign-in itself. The
+daemon opens a second, loopback browser address that does, unless identity
+authentication, proxy authentication, any `web.public_origin`, or
+`--insecure-readonly` is set. The network address still requires its configured
+authentication. Other processes or users able to connect from the same host are
 inside this ordinary browser-UI boundary; local-web authority does not include
-token administration.
+token administration. On a shared host, any local user who can reach the browser
+listener can use the web UI without the token, and can list and link paths as the
+daemon owner; use identity or proxy authentication to disable the local-web
+session mint.
 
 **Shared and remote modes** add a network boundary. They require a bearer token
 and an explicit trust opt-in before the daemon will put credentials on a
@@ -149,6 +158,174 @@ established differ. Operational detail lives in the
 [remote daemon](../operations/remote-daemon.md),
 [hosted mode](../operations/hosted-mode.md), and
 [federation](../operations/federation.md) guides.
+
+## Web UI trust model and snapshot consistency
+
+The web UI is another client of the Kata daemon, not a separate proxy or
+authorization service. Because browsers carry ambient credentials, browser
+changes must preserve these boundaries:
+
+- **Direct local browser authority trusts the loopback host.** On Unix, the
+  daemon normally keeps its API on the owner-only socket and binds a separate
+  loopback browser listener on an automatically chosen port that it saves and
+  reuses. A direct tab on that listener creates a
+  local-web session only when the exact `Host` matches, the request arrives
+  directly from loopback, no forwarding headers are present, and daemon
+  identity/proxy authentication is unconfigured. A static daemon token does not
+  disable this owner-local path. The mint normally requires the exact `Origin`;
+  an embedded owner-local browser may omit or send an empty `Origin` only on
+  this mint, while exact `Host` validation remains the DNS-rebinding boundary
+  and cross-site Fetch Metadata remains forbidden. `kata ui` and the URL
+  advertised by `kata daemon status` open this origin directly without a launch
+  credential or CLI authorization ceremony. The local-session path grants
+  ordinary UI authority, never token administration, and is disabled for
+  proxied and identity-authenticated deployments.
+- **A local hostname is an operator declaration, never an inference.**
+  `web.local_hostnames` lets the exact `web.public_origin` hostname use local
+  sign-in and plain HTTP, for a loopback proxy or port redirect on the same
+  computer. It changes only how that origin is classified. Listener and peer
+  loopback checks stay literal, forwarding headers still refuse the mint, and the
+  exact `Host` and `Origin` checks still apply. The daemon refuses to start with a
+  non-loopback listener, `web.allowed_hosts`, proxy authentication, or tokenless
+  network writes. It cannot see who reaches the proxy, so keeping the proxy on
+  loopback is the operator's part of the boundary. Clients still reject a remote
+  daemon that advertises local sign-in on such a hostname, and an auto-started
+  daemon does not shut down when idle.
+- **A network listener keeps a separate local browser address.** When `listen`
+  is non-loopback, the daemon also binds `127.0.0.1` on an available port and
+  advertises that origin to local programs, so the person at that computer
+  doesn't need the token there. It doesn't bind `web.listen` with any TCP
+  `listen`, so a `web.listen` port already in use can't stop the daemon from
+  starting. The network address never mints a local-web session, even for a
+  loopback peer, and refuses one created at the loopback address. Anyone logged
+  in to the computer can use the loopback address without the token. Token identity, proxy authentication, or
+  any `web.public_origin` turns the address off, and `--insecure-readonly` doesn't
+  need it. Managing tokens still takes a token sign-in at the network address.
+  Both addresses share one session manager, so each response reports the origin
+  of the listener that received the request.
+- **Browser sessions use split authority.** Every browser data request requires
+  both the HttpOnly instance cookie and `X-Kata-Web-Session`; neither is
+  sufficient alone. The cookie is ambient and shared across tabs for one daemon
+  instance, while the session header and matching `X-Kata-CSRF` value are
+  tab-local. Issuing or logging out one tab must not rotate or delete the
+  ambient cookie or invalidate another tab. Mutations additionally require
+  `X-Kata-CSRF` and same-origin validation. Database-token-backed sessions must
+  stop working when their token is revoked, and all browser sessions have a
+  bounded lifetime. SSE streams revalidate that authority before every event,
+  reset, and heartbeat so logout, expiry, and revocation terminate open streams.
+  Authenticated responses are private, non-cacheable, and vary on both session
+  credentials so a proxy cannot replay one principal's data to another. Browser
+  authentication and credentialed API fetches reject redirects so daemon tokens
+  and session credentials cannot cross origins.
+- **Capabilities follow the browser principal.** An owner-local direct session
+  becomes a local-web principal that may perform ordinary attributed UI writes
+  through the explicit SPA route allowlist. It may initialize a project with an
+  absolute daemon-owner filesystem path, but cannot use aliases, replacement, or
+  reassignment, administer tokens, federation, or integrations, or purge data.
+  Configured logins retain their token principal; in identity mode the bootstrap
+  principal remains non-writable. A
+  browser `401` clears tab-local credentials and fences accepted snapshots and
+  drafts from further writes. A direct loopback tab attempts one transparent
+  local-session renewal; authenticated deployments return to explicit token
+  login, which waits for token exchange before reading authority. Every mutation
+  path, including project creation, uses that rejection path and keeps controls
+  disabled while authority is stale or read-only or while another mutation is
+  pending.
+  A local browser can import a named GitHub repository into its own project
+  through the daemon serving the page. The daemon gateway cannot forward it.
+- **The daemon switcher is a credential broker, not an authority upgrade.**
+  Configured target daemons and their tokens are operator-trusted, but target
+  credentials stay server-side and exercise only the source browser principal's
+  ordinary SPA authority. The gateway rejects source mutations when that
+  principal is non-writable, intersects advertised capabilities with source
+  policy, and hides credentialed targets from anonymous read-only clients. It
+  builds outbound requests from an explicit API-header allowlist so browser
+  credentials, forwarding headers, and trusted-proxy actor assertions never
+  reach a target. Targets are canonical root HTTP(S) origins, bearer credentials
+  are pinned to that origin, and redirects are rejected. Identity-bound browser
+  principals stay read-only across a remote gateway hop because Kata has no
+  delegated-identity protocol; request-actor sources stay writable when the
+  target advertises the same actor policy or binds its credential to an account
+  (recording writes as that account, just like the CLI with the same catalog
+  token). Before every remote mutation, the gateway rechecks the exact target
+  origin and credential's live writable and actor-policy capabilities without
+  projection reads. Proxied SSE stays disabled until the gateway can revalidate
+  source sessions before every event and heartbeat; remote workspaces poll
+  meanwhile.
+- **Host validation is the DNS-rebinding boundary.** Dedicated browser listeners
+  validate the exact configured browser authority before session or route
+  handling. A shared TCP listener validates every request `Host` against its
+  configured public authority, concrete backend authority, and exact
+  `[web].allowed_hosts` entries before classifying the request, including
+  ordinary API reads with no browser markers. `allowed_hosts` lists explicit
+  container, proxy, or backend authorities (not origins) and is never inferred
+  from request headers. Browser routes and browser-bearing mutations require the
+  exact configured `Origin` (with only the direct-loopback local-session mint
+  exception above). Ordinary CLI, health, and federation requests continue
+  through daemon bearer/private-network auth, bearer headers never bypass `Host`
+  validation, and bearer CLI event streams remain CLI traffic.
+- **The daemon `/mcp` mount is a gateway client class.** When `[mcp]` mounts
+  `/mcp`, it requires its own constant-time MCP bearer (`[mcp].token_file` or
+  `token_env`) outside identity mode, or each caller's database identity token
+  when `[auth].require_token_identity = true` (where static `[mcp]` token
+  settings are ignored; see
+  [Daemon mount with identity tokens](../reference/mcp.md#daemon-mount-with-identity-tokens)).
+  It skips the browser-listener `Origin` requirement unless the request carries
+  browser evidence (`Origin`, Fetch Metadata, session headers, or session
+  cookies), and leaves media-type checks to the MCP SDK. `Host` validation still
+  applies. Outside identity mode, its REST self-calls use the bootstrap token or
+  owner-local socket, so an all-project mount is daemon-wide authority and must
+  be opted into with `all_projects = true`; the mount never registers token,
+  team, or storage tools. An unmounted `/mcp` is an ordinary browser route.
+- **Plain HTTP is local or explicit private-network trust.** Loopback browser
+  origins may use HTTP, as may a hostname in `web.local_hostnames` outside
+  identity mode. Any other non-loopback HTTP public origin requires
+  `[auth].trust_private_network = true` and is intended only for an
+  operator-trusted overlay; otherwise terminate HTTPS. Configured-remote UI
+  login applies the same bearer-target validation before opening a page that can
+  submit a daemon token, requiring private-network trust or `allow_insecure` for
+  plaintext non-loopback targets.
+- **Proxy authority is configured, never inferred.** `web.public_origin` is the
+  exact canonical browser origin with default HTTP/HTTPS ports removed to match
+  browser `Host` and `Origin` serialization. Forwarded headers never change it,
+  and path-prefixed standalone origins are unsupported (embedded Go hosts mount
+  below a path prefix through [`Service.HandlerAt`](../development/embedding.md#mount-below-a-url-path)).
+  Proxies must preserve that origin, streaming, authenticated-response cache
+  policy, and root-relative SPA/API routes. When the browser listener itself is
+  in `trusted_proxy_listeners`, its asserted actor is exchanged for a tab-scoped
+  browser session; Kata must not advertise token login unless a daemon token can
+  satisfy it.
+- **Anonymous mode is strictly read-only.** `--insecure-readonly` may serve the
+  shell and read snapshots without a browser session, but must never mint
+  writable authority, accept mutations, or expose session/token administration.
+  `kata ui` opens that validated origin directly. Cookie-only ambient state is
+  ignored; a session header still opts into split cookie-plus-header auth.
+- **CSP keeps code strict while allowing required layout state.** Production
+  scripts stay same-origin-only, with `script-src 'self' 'wasm-unsafe-eval'` for
+  Shiki's regex engine; JavaScript `eval` and inline scripts stay blocked.
+  Dynamic positioning and CSS custom properties use the narrow
+  `style-src-attr 'unsafe-inline'` allowance—never extend that exception to
+  scripts.
+- **Snapshot consistency and post-commit event delivery.** Matching snapshot
+  ETags perform no projection reads, and a built snapshot captures its cursor
+  inside the same consistent backend read. SQLite and PostgreSQL must preserve
+  identical scoping, filtering, and project isolation. A `sync.reset_required`
+  frame latches unconditional refresh until a `200` snapshot succeeds; failed
+  resets retry and cannot fall through to ETag `304` acceptance or writable
+  stale authority. Every visible mutation, including project merge, durably
+  advances the cursor. Project catalog mutations (including config-reconciled
+  federation replica creation, host-service project creation, and recurrence
+  CRUD) return their exact transaction event, broadcast it to live clients, and
+  enqueue it for mutation hooks without post-commit rediscovery—delivering it
+  immediately after commit before response-only reads or credential persistence
+  can fail. If project initialization fails after commit, it still delivers the
+  retained event; successful orphan cleanup instead broadcasts the reset cursor
+  reserved by that cleanup transaction. Recurrence deletion requires `If-Match`
+  and checks the visible revision atomically in the deletion transaction.
+  User-initiated project events retain the attributed actor (`system` is
+  reserved for internal project creation, rename, and merge). Project and
+  recurrence events remain hook-eligible for both exact and `*` subscriptions,
+  and relationship and link projections exclude endpoints in archived projects.
 
 ## Actor attribution
 

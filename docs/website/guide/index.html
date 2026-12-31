@@ -6,7 +6,9 @@
     <title>The kata — a nine-stop tour of the operating loop</title>
     <meta name="description" content="The kata operating loop in nine stops: bind a workspace, seed the ledger, claim work, keep durable notes, coordinate agents, close with evidence, supervise, sync across machines, own your data.">
     <link rel="canonical" href="https://katatracker.com/guide/">
-    <link rel="icon" href="/favicon.svg" type="image/svg+xml">
+    <link rel="icon" href="/favicon.ico" sizes="32x32">
+    <link rel="icon" href="/icon.svg" type="image/svg+xml">
+    <link rel="apple-touch-icon" href="/apple-touch-icon.png">
     <link rel="alternate" type="text/markdown" href="https://katatracker.com/guide.md">
     <link rel="stylesheet" href="/styles/site.css">
     <meta property="og:type" content="website">
@@ -14,16 +16,21 @@
     <meta property="og:description" content="Bind, seed, claim, note, coordinate, close, supervise, sync, own. The form humans and coding agents run against a local-first issue ledger.">
     <meta property="og:url" content="https://katatracker.com/guide/">
     <meta property="og:site_name" content="kata">
-    <meta property="og:image" content="https://katatracker.com/docs/assets/screenshots/web-ui/workspace.png">
+    <meta property="og:image" content="https://katatracker.com/assets/og.png">
+    <meta property="og:image:width" content="1200">
+    <meta property="og:image:height" content="630">
+    <meta property="og:image:type" content="image/png">
+    <meta property="og:image:alt" content="kata カタ — The issue tracker that runs inside the loop. Local-first, katatracker.com.">
     <meta name="twitter:card" content="summary_large_image">
     <meta name="twitter:title" content="The kata — a tour of the operating loop">
     <meta name="twitter:description" content="Bind, seed, claim, note, coordinate, close, supervise, sync, own. The form humans and coding agents run against a local-first issue ledger.">
-    <meta name="twitter:image" content="https://katatracker.com/docs/assets/screenshots/web-ui/workspace.png">
+    <meta name="twitter:image" content="https://katatracker.com/assets/og.png">
+    <meta name="twitter:image:alt" content="kata カタ — The issue tracker that runs inside the loop. Local-first, katatracker.com.">
   </head>
   <body>
     <a class="skip-link" href="#main">Skip to content</a>
     <header class="site-header">
-      <a class="wordmark" href="/">kata <span class="kana">カタ</span></a>
+      <a class="wordmark" href="/"><img class="mark" src="/favicon.svg" alt="" width="24" height="24">kata <span class="kana" role="img" aria-label="カタ"></span></a>
       <nav aria-label="Primary navigation">
         <a href="/guide/" aria-current="page">Guide</a>
         <a href="/docs/">Docs</a>
@@ -62,6 +69,12 @@
           <li><a href="#sync">08 Sync</a></li>
           <li><a href="#own">09 Own</a></li>
         </ol>
+        <div class="agent-links" aria-label="Machine-readable documentation">
+          <span class="agent-links-label">For agents</span>
+          <a href="/guide.md">This page as Markdown</a>
+          <button type="button" class="agent-link-button" data-copy-markdown="/guide.md">Copy Markdown</button>
+          <a href="/llms.txt">llms.txt</a>
+        </div>
       </section>
 
       <ol class="guide-stops">
@@ -100,9 +113,9 @@
     --body "Double-submit in Safari callback." \
     --idempotency-key "login-race-2026-05-31" \
     --agent</span>
-<span class="ok">OK</span> <span class="out">create abc4</span>
+<span class="ok">OK</span> <span class="out">create your-repo#abc4</span>
 <span class="ps1">$</span> <span class="cmd">kata create "add regression test" --parent abc4 --agent</span>
-<span class="ok">OK</span> <span class="out">create d4ex</span></code></pre>
+<span class="ok">OK</span> <span class="out">create your-repo#d4ex</span></code></pre>
             </figure>
           </div>
         </li>
@@ -121,7 +134,7 @@
               <pre><code><span class="ps1">$</span> <span class="cmd">kata next --unowned --agent</span>
 <span class="ok">OK</span> <span class="out">next issue=abc4 priority=1 title="fix login race"</span>
 <span class="ps1">$</span> <span class="cmd">kata claim abc4 --ttl 2h --agent</span>
-<span class="ok">OK</span> <span class="out">claim abc4</span>
+<span class="ok">OK</span> <span class="out">claim your-repo#abc4</span>
 <span class="out"># another agent's claim on abc4 now fails —</span>
 <span class="out"># it runs `next` again and takes different work</span></code></pre>
             </figure>
@@ -174,7 +187,7 @@
     --message "Fixed the Safari double-submit; race test passes." \
     --commit 4f2a91c --test "go test ./internal/auth/..." \
     --agent</span>
-<span class="ok">OK</span> <span class="out">close abc4</span>
+<span class="ok">OK</span> <span class="out">close your-repo#abc4</span>
 <span class="out"># not actually done? don't close:</span>
 <span class="ps1">$</span> <span class="cmd">kata label add abc4 needs-review --agent</span></code></pre>
             </figure>
@@ -184,9 +197,9 @@
         <li class="guide-stop" id="supervise">
           <div class="guide-copy">
             <h2>Steer from the terminal or the browser.</h2>
-            <p>Run <code>kata tui</code> to triage issues in the terminal, or run <code>kata ui</code> to open the daemon's own browser workspace with projects, collections, editing, recurrences, and a relationship graph of how the work connects.</p>
+            <p>Run <code>kata tui</code> to triage issues in the terminal, or run <code>kata ui</code> to open the daemon's own browser workspace with list views, a status board, a Needs attention queue, inline editing, recurrences, and a relationship graph of how the work connects.</p>
             <p>Both tools read the same database that agents write to, so there is nothing to sync and nothing to export.</p>
-            <p><a href="/docs/guide/web-ui/">Web UI guide</a></p>
+            <p><a href="/docs/guide/web-ui/">Web UI guide</a> · <a href="/docs/guide/web-ui/#work-on-a-board">Status board</a> · <a href="/docs/guide/web-ui/#needs-attention">Needs attention</a></p>
           </div>
           <div class="guide-media">
             <figure class="capture">

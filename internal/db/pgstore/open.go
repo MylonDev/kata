@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -23,14 +24,22 @@ import (
 // statementTimeout bounds each ordinary statement on a store connection.
 var statementTimeout = "30s"
 
-// Default connection pool sizing. Conservative for v1 single-daemon
-// deployments. Future phases may expose these through DSN params or
-// [storage] config.
+// Default connection pool sizing. Callers may override primary, idempotency,
+// and federation-lock ceilings via Config; event-clock and poll-wake pools
+// remain fixed at their minimal two-connection sizes.
 const (
-	defaultMaxOpenConns        = 25
-	defaultMaxIdleConns        = 5
-	idempotencyMaxOpenConns    = 4
-	idempotencyMaxIdleConns    = 1
+	defaultMaxOpenConns = 25
+	defaultMaxIdleConns = 5
+	// Serving stores hold one primary connection for the serving lease and a
+	// second when the federation runner holds leadership, leaving at least one
+	// connection for ordinary queries.
+	minServingMaxOpenConns  = 3
+	idempotencyMaxOpenConns = 4
+	idempotencyMaxIdleConns = 1
+	// Only the holder of the event sequence lock reads the clock, so one
+	// connection serves a store; the second absorbs a replacement.
+	eventClockMaxOpenConns     = 2
+	eventClockMaxIdleConns     = 1
 	federationLockMaxOpenConns = 25
 	federationLockMaxIdleConns = 1
 	// One connection listens for poll wakeups while it is serving; the other
@@ -84,6 +93,13 @@ func openInternal(
 	if !bypassLifecycle && pgConfig.SchemaMode == SchemaModeValidate && pgConfig.SchemaOwner == "" {
 		return nil, fmt.Errorf("postgres schema owner is required in validation mode")
 	}
+	pools := pgConfig.resolvePoolSizes()
+	if !bypassLifecycle && serving && pools.maxOpen < minServingMaxOpenConns {
+		return nil, fmt.Errorf(
+			"invalid postgres max_open_conns %d: serving mode requires at least %d connections",
+			pools.maxOpen, minServingMaxOpenConns,
+		)
+	}
 	connConfig, err := pgx.ParseConfig(dsn)
 	if err != nil {
 		// pgx.ParseConfig errors can echo DSN fragments — a quoted bad
@@ -122,7 +138,7 @@ func openInternal(
 		connConfig.RuntimeParams["default_transaction_read_only"] = "on"
 	}
 
-	sdb := newPostgresPool(*connConfig, defaultMaxOpenConns, defaultMaxIdleConns)
+	sdb := newPostgresPool(*connConfig, pools.maxOpen, pools.maxIdle)
 	if err := sdb.PingContext(ctx); err != nil {
 		_ = sdb.Close()
 		return nil, fmt.Errorf("ping pgx: %w", err)
@@ -146,7 +162,7 @@ func openInternal(
 	s := &Store{
 		DB: sdb, dsn: dsn, schema: pgConfig.Schema, schemaOwner: schemaOwner, readOnly: readOnly,
 		federationLease:     &federationRunnerLeaseState{},
-		federationLockSlots: make(chan struct{}, federationLockMaxOpenConns),
+		federationLockSlots: make(chan struct{}, pools.federationLockMaxOpen),
 		relayHistoryCache:   newRelayHistoryValidationCache(),
 	}
 	if bypassLifecycle {
@@ -175,22 +191,17 @@ func openInternal(
 		return nil, err
 	}
 	s.installedFreshSchema = installedFresh
-	s.idempotencyDB = newPostgresPool(*connConfig, idempotencyMaxOpenConns, idempotencyMaxIdleConns)
-	if err := s.idempotencyDB.PingContext(ctx); err != nil {
-		_ = s.Close()
-		return nil, fmt.Errorf("ping postgres idempotency coordinator: %w", err)
-	}
+	// Secondary pools share connConfig, which sdb.PingContext and schema
+	// validation already verified; open their connections lazily on first use
+	// so idle stores do not hold extra PostgreSQL backends.
+	s.idempotencyDB = newPostgresPool(*connConfig, pools.idempotencyMaxOpen, pools.idempotencyMaxIdle)
+	s.eventClockDB = newPostgresPool(*connConfig, eventClockMaxOpenConns, eventClockMaxIdleConns)
 	s.federationLockDB = newPostgresPool(
-		*connConfig, federationLockMaxOpenConns, federationLockMaxIdleConns,
+		*connConfig, pools.federationLockMaxOpen, pools.federationLockMaxIdle,
 	)
-	// Opened lazily: only a serving hub listens or publishes poll wakeups.
 	s.pollWakeDB = newPostgresPool(*connConfig, pollWakeMaxOpenConns, pollWakeMaxOpenConns)
 	// The store owns this context's lifetime; Close cancels it.
 	s.pollWakeCtx, s.stopPollWake = context.WithCancel(context.Background())
-	if err := s.federationLockDB.PingContext(ctx); err != nil {
-		_ = s.Close()
-		return nil, fmt.Errorf("ping postgres federation lock coordinator: %w", err)
-	}
 	if serving {
 		if err := s.acquireServingLease(ctx); err != nil {
 			_ = s.Close()
@@ -480,21 +491,24 @@ func recordSchemaVersion(ctx context.Context, tx *sql.Tx, version int, source st
 	return nil
 }
 
+const schemaMigrationLockKey = "kata:pgstore:migrations"
+
 func acquireSchemaMigrationLock(ctx context.Context, tx *sql.Tx) error {
 	_, err := tx.ExecContext(ctx,
-		`SELECT pg_advisory_xact_lock(hashtextextended('kata:pgstore:migrations', 0))`)
+		`SELECT pg_advisory_xact_lock(hashtextextended($1, 0))`, schemaMigrationLockKey)
 	return err
 }
 
 func (s *Store) validateSchema(ctx context.Context) error {
-	if err := s.validateSchemaOwnership(ctx); err != nil {
+	foundTables, err := s.validateSchemaOwnership(ctx)
+	if err != nil {
 		return err
 	}
 	if err := s.validateRuntimePrivileges(ctx); err != nil {
 		return err
 	}
-	if err := s.validateSchemaManifest(ctx); err != nil {
-		return err
+	if _, ok := foundTables["meta"]; !ok {
+		return fmt.Errorf("postgres schema %q is missing canonical relation %q", s.schema, "meta")
 	}
 	current, err := s.currentVersion(ctx)
 	if err != nil {
@@ -507,11 +521,32 @@ func (s *Store) validateSchema(ctx context.Context) error {
 	if current != currentBinary {
 		return fmt.Errorf("postgres schema_version %d does not match binary schema %d", current, currentBinary)
 	}
+	if err := validateCanonicalRelations(s.schema, foundTables); err != nil {
+		return err
+	}
+	if err := s.validateSchemaManifest(ctx); err != nil {
+		return err
+	}
+	return nil
+}
+
+func validateCanonicalRelations(schema string, foundTables map[string]struct{}) error {
+	names := make([]string, 0, len(canonicalTableNames))
+	for name := range canonicalTableNames {
+		names = append(names, name)
+	}
+	sort.Strings(names)
+	for _, name := range names {
+		if _, ok := foundTables[name]; !ok {
+			return fmt.Errorf("postgres schema %q is missing canonical relation %q", schema, name)
+		}
+	}
 	return nil
 }
 
 var canonicalTableNames = map[string]struct{}{
 	"teams": {}, "team_memberships": {}, "project_access_policies": {}, "project_access_teams": {},
+	"cron_access_policies": {}, "cron_access_teams": {},
 	"api_tokens": {}, "comments": {}, "events": {}, "external_field_mappings": {},
 	"external_field_states": {}, "external_root_bindings": {}, "federation_bindings": {},
 	"federation_embedding_artifacts": {}, "federation_enrollments": {}, "federation_event_provenance": {},
@@ -525,6 +560,8 @@ var canonicalTableNames = map[string]struct{}{
 }
 
 var optionalVectorTableNames = map[string]struct{}{
+	"comment_vector_chunks": {}, "comment_vector_generations": {},
+	"comment_vector_mirror": {}, "comment_vector_stamps": {},
 	"issue_vector_chunks": {}, "issue_vector_generations": {},
 	"issue_vector_mirror": {}, "issue_vector_stamps": {},
 }
@@ -535,30 +572,30 @@ func knownTableName(name string) bool {
 	return core || vector
 }
 
-func (s *Store) validateSchemaOwnership(ctx context.Context) error {
+func (s *Store) validateSchemaOwnership(ctx context.Context) (map[string]struct{}, error) {
 	var actualOwner string
 	err := s.QueryRowContext(ctx, `
 		SELECT pg_catalog.pg_get_userbyid(n.nspowner)
 		  FROM pg_catalog.pg_namespace n
 		 WHERE n.nspname = $1`, s.schema).Scan(&actualOwner)
 	if errors.Is(err, sql.ErrNoRows) {
-		return fmt.Errorf("postgres schema %q is not installed", s.schema)
+		return nil, fmt.Errorf("postgres schema %q is not installed", s.schema)
 	}
 	if err != nil {
-		return fmt.Errorf("inspect postgres schema %q owner: %w", s.schema, err)
+		return nil, fmt.Errorf("inspect postgres schema %q owner: %w", s.schema, err)
 	}
 	if actualOwner != s.schemaOwner {
-		return fmt.Errorf(
+		return nil, fmt.Errorf(
 			"postgres schema %q owner %q does not match trusted owner %q",
 			s.schema, actualOwner, s.schemaOwner,
 		)
 	}
 	createGrantee, err := untrustedSchemaCreateGrantee(ctx, s, s.schema)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	if createGrantee != "" {
-		return fmt.Errorf(
+		return nil, fmt.Errorf(
 			"postgres schema %q grants CREATE privilege to non-owner %q",
 			s.schema, createGrantee,
 		)
@@ -571,7 +608,7 @@ func (s *Store) validateSchemaOwnership(ctx context.Context) error {
 		  JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
 		 WHERE n.nspname = $1`, s.schema)
 	if err != nil {
-		return fmt.Errorf("inspect postgres schema %q relations: %w", s.schema, err)
+		return nil, fmt.Errorf("inspect postgres schema %q relations: %w", s.schema, err)
 	}
 	defer func() { _ = rows.Close() }()
 	foundTables := make(map[string]struct{}, len(canonicalTableNames))
@@ -579,31 +616,26 @@ func (s *Store) validateSchemaOwnership(ctx context.Context) error {
 		var name, kind, owner string
 		var rowSecurity, forceRowSecurity bool
 		if err := rows.Scan(&name, &kind, &owner, &rowSecurity, &forceRowSecurity); err != nil {
-			return fmt.Errorf("scan postgres schema %q relation ownership: %w", s.schema, err)
+			return nil, fmt.Errorf("scan postgres schema %q relation ownership: %w", s.schema, err)
 		}
 		if owner != s.schemaOwner {
-			return fmt.Errorf(
+			return nil, fmt.Errorf(
 				"postgres schema %q relation %q owner %q does not match trusted owner %q",
 				s.schema, name, owner, s.schemaOwner,
 			)
 		}
 		if _, expected := canonicalTableNames[name]; expected {
 			if kind != "r" && kind != "p" {
-				return fmt.Errorf("postgres schema %q relation %q has unexpected kind %q", s.schema, name, kind)
+				return nil, fmt.Errorf("postgres schema %q relation %q has unexpected kind %q", s.schema, name, kind)
 			}
 			if rowSecurity || forceRowSecurity {
-				return fmt.Errorf("postgres schema %q relation %q has row security enabled", s.schema, name)
+				return nil, fmt.Errorf("postgres schema %q relation %q has row security enabled", s.schema, name)
 			}
 			foundTables[name] = struct{}{}
 		}
 	}
 	if err := rows.Err(); err != nil {
-		return fmt.Errorf("iterate postgres schema %q relations: %w", s.schema, err)
-	}
-	for name := range canonicalTableNames {
-		if _, ok := foundTables[name]; !ok {
-			return fmt.Errorf("postgres schema %q is missing canonical relation %q", s.schema, name)
-		}
+		return nil, fmt.Errorf("iterate postgres schema %q relations: %w", s.schema, err)
 	}
 
 	var untrustedKind, untrustedName, untrustedOwner string
@@ -635,15 +667,15 @@ func (s *Store) validateSchemaOwnership(ctx context.Context) error {
 		 WHERE object_owner <> $2
 		 LIMIT 1`, s.schema, s.schemaOwner).Scan(&untrustedKind, &untrustedName, &untrustedOwner)
 	if err == nil {
-		return fmt.Errorf(
+		return nil, fmt.Errorf(
 			"postgres schema %q %s %q owner %q does not match trusted owner %q",
 			s.schema, untrustedKind, untrustedName, untrustedOwner, s.schemaOwner,
 		)
 	}
 	if !errors.Is(err, sql.ErrNoRows) {
-		return fmt.Errorf("inspect postgres schema %q object ownership: %w", s.schema, err)
+		return nil, fmt.Errorf("inspect postgres schema %q object ownership: %w", s.schema, err)
 	}
-	return nil
+	return foundTables, nil
 }
 
 type schemaRowQueryer interface {

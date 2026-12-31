@@ -6,6 +6,7 @@ import (
 	"fmt"
 
 	"go.kenn.io/kata/internal/db"
+	"go.kenn.io/kata/internal/db/feddb"
 )
 
 type contextExecer interface {
@@ -22,8 +23,11 @@ func deleteProjectRelayMetadata(ctx context.Context, execer contextExecer, proje
 	transitionPrefix := db.RootKeyTransitionMetadataPrefix + projectUID + "."
 	pendingPrefix := db.PendingCreationMetadataPrefix + projectUID + "."
 	supersededPrefix := db.RelayResetSupersededMetadataPrefix + projectUID + "."
+	bootstrapPrefix := db.RelayResetBootstrapMetadataPrefix + projectUID + "."
 	identityDependencyPrefix := db.FederationProjectIdentityDependencyPrefix + projectUID + "."
 	ackPrefix := db.FederationAcknowledgedEventPrefix + projectUID + "."
+	recurrencePrefix := db.FederationRecurrenceMetadataPrefix + projectUID + "."
+	prunedCronPrefix := db.CronPrunedEventMetadataPrefix + projectUID + "."
 	_, err := execer.ExecContext(ctx, `DELETE FROM meta
 		WHERE key = ?
 		   OR key = ?
@@ -33,11 +37,19 @@ func deleteProjectRelayMetadata(ctx context.Context, execer contextExecer, proje
 		   OR substr(key, 1, length(?)) = ?
 		   OR substr(key, 1, length(?)) = ?
 		   OR substr(key, 1, length(?)) = ?
+		   OR substr(key, 1, length(?)) = ?
+		   OR substr(key, 1, length(?)) = ?
+		   OR substr(key, 1, length(?)) = ?
 		   OR substr(key, 1, length(?)) = ?`,
 		resetKey, db.AttributionUIResetMetadataPrefix+projectUID, db.ProjectStreamResetMetadataPrefix+projectUID,
 		resetPrefix, resetPrefix, transitionPrefix, transitionPrefix, pendingPrefix, pendingPrefix,
-		supersededPrefix, supersededPrefix, identityDependencyPrefix, identityDependencyPrefix, ackPrefix, ackPrefix)
-	return err
+		supersededPrefix, supersededPrefix, bootstrapPrefix, bootstrapPrefix,
+		identityDependencyPrefix, identityDependencyPrefix, ackPrefix, ackPrefix,
+		prunedCronPrefix, prunedCronPrefix, recurrencePrefix, recurrencePrefix)
+	if err != nil {
+		return err
+	}
+	return feddb.ClearDisplacedRelayReceipts(ctx, execer, projectUID)
 }
 
 func retireProjectFederationUIDStateTx(ctx context.Context, tx *sql.Tx, projectUID string) error {

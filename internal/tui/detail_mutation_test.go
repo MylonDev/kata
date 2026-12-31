@@ -7,13 +7,14 @@ import (
 	"time"
 
 	tea "charm.land/bubbletea/v2"
+	"go.kenn.io/kata/internal/tui/tuiclient"
 )
 
 // dmFixture seeds a minimal detailModel suitable for mutation tests:
 // a single issue and a known scope/actor so the asserts are direct.
 // No comments/events/links; the mutation paths don't touch those.
 func dmFixture() detailModel {
-	iss := Issue{ProjectID: 7, UID: "01TEST-42aa", ShortID: "42aa", Title: "fix bug", Status: "open"}
+	iss := tuiclient.Issue{ProjectID: 7, UID: "01TEST-42aa", ShortID: "42aa", Title: "fix bug", Status: "open"}
 	return detailModel{issue: &iss, scopePID: 7, actor: "tester"}
 }
 
@@ -23,7 +24,7 @@ func dmFixture() detailModel {
 func setupMutationTest(t *testing.T) (*fakeDetailAPI, detailModel, keymap) {
 	t.Helper()
 	api := &fakeDetailAPI{
-		mutationResult: &MutationResp{Issue: &Issue{UID: "01TEST-42aa", ShortID: "42aa"}},
+		mutationResult: &tuiclient.MutationResp{Issue: &tuiclient.Issue{UID: "01TEST-42aa", ShortID: "42aa"}},
 	}
 	return api, dmFixture(), newKeymap()
 }
@@ -52,7 +53,7 @@ func executePromptCommit(
 	kind inputKind, val string,
 ) detailModel {
 	t.Helper()
-	_, cmd := dm.dispatchPanelPromptCommit(api, kind, val)
+	_, cmd := dm.dispatchPanelPromptCommit(api, kind, val, 0)
 	if cmd == nil {
 		t.Fatal("expected dispatch cmd")
 	}
@@ -74,24 +75,6 @@ func runDetailCmd(
 	msg := cmd()
 	out, _ := dm.Update(msg, km, api)
 	return out
-}
-
-// typeRunes used to feed runes through dm.Update for the now-retired
-// dm.modal in-place input. After M3b the panel-local prompt lives on
-// Model.input; the dispatch tests call dispatchPanelPromptCommit
-// directly with the buffer string, so this helper has no callers.
-// Kept as a tiny no-op stub so the historical test signature can be
-// re-introduced without touching imports if a future test wants it.
-//
-//nolint:unused // retained for future re-use if a test needs dm-level typing
-func typeRunes(
-	t *testing.T, dm detailModel, s string, km keymap, api detailAPI,
-) detailModel {
-	t.Helper()
-	for _, r := range s {
-		dm, _ = dm.Update(runeKey(r), km, api)
-	}
-	return dm
 }
 
 // TestDetail_Close_DispatchesAPI: pressing 'x' calls api.Close exactly
@@ -228,7 +211,7 @@ func TestDetail_AddLink_Parent(t *testing.T) {
 }
 
 // TestDetail_AddLink_Blocks: 'b' opens an inputBlockerPrompt;
-// commit of "xyz4" calls api.AddLink({Type:blocks, ToRef:"xyz4"}).
+// commit of "xyz4" calls api.AddLink with xyz4 as the incoming blocker.
 func TestDetail_AddLink_Blocks(t *testing.T) {
 	api, dm, km := setupMutationTest(t)
 
@@ -238,8 +221,8 @@ func TestDetail_AddLink_Blocks(t *testing.T) {
 	if api.addLinkCalls != 1 {
 		t.Fatalf("addLinkCalls = %d, want 1", api.addLinkCalls)
 	}
-	if api.lastLinkBody.Type != "blocks" || api.lastLinkBody.ToRef != "xyz4" {
-		t.Fatalf("lastLinkBody = %+v, want {blocks xyz4}", api.lastLinkBody)
+	if api.lastLinkBody.Type != "blocks" || api.lastLinkBody.ToRef != "xyz4" || !api.lastLinkBody.Incoming {
+		t.Fatalf("lastLinkBody = %+v, want {blocks xyz4 incoming}", api.lastLinkBody)
 	}
 }
 
@@ -338,7 +321,7 @@ func TestDetail_AddLink_EmptyTrimmedFails(t *testing.T) {
 // error's Code/Message.
 func TestDetail_MutationError_SurfacesStatus(t *testing.T) {
 	api := &fakeDetailAPI{
-		mutationErr: &APIError{Code: "validation_error", Message: "bad label"},
+		mutationErr: &tuiclient.APIError{Code: "validation_error", Message: "bad label"},
 	}
 	km := newKeymap()
 	dm := dmFixture()
@@ -377,7 +360,7 @@ func TestDetail_MutationError_PlainError(t *testing.T) {
 // call landed by inspecting api.lastGetIssue after running the batch.
 func TestDetail_MutationSuccess_DispatchesRefetch(t *testing.T) {
 	api, dm, km := setupMutationTest(t)
-	api.getIssueResult = &Issue{UID: "01TEST-42aa", ShortID: "42aa", Status: "closed"}
+	api.getIssueResult = &tuiclient.Issue{UID: "01TEST-42aa", ShortID: "42aa", Status: "closed"}
 
 	out, cmd := dm.Update(runeKey('x'), km, api)
 	if cmd == nil {
@@ -406,7 +389,7 @@ func TestDetail_QuitGate_RoutesToBuffer(t *testing.T) {
 	m := initialModel(Options{})
 	m.scope = scope{projectID: 7}
 	m.list.loading = false
-	iss := Issue{ProjectID: 7, UID: "01TEST-42aa", ShortID: "42aa", Title: "fix bug", Status: "open"}
+	iss := tuiclient.Issue{ProjectID: 7, UID: "01TEST-42aa", ShortID: "42aa", Title: "fix bug", Status: "open"}
 	m.detail.issue = &iss
 	m.detail.scopePID = 7
 	m.detail.actor = "tester"
@@ -443,7 +426,7 @@ func TestDetail_QuitGate_RoutesToBuffer(t *testing.T) {
 func TestDetail_EmptyBufferCommit_NoDispatch(t *testing.T) {
 	api := &fakeDetailAPI{}
 	dm := dmFixture()
-	_, dispatchCmd := dm.dispatchPanelPromptCommit(api, inputLabelPrompt, "")
+	_, dispatchCmd := dm.dispatchPanelPromptCommit(api, inputLabelPrompt, "", 0)
 	// The dispatcher itself doesn't gate on empty buffer (Model
 	// trims and gates first); when called directly with "", the
 	// inner dispatchLabel will emit a no-op call. Verify the empty

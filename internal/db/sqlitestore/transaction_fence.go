@@ -6,22 +6,26 @@ import (
 	"errors"
 
 	"go.kenn.io/kata/internal/db"
+	"go.kenn.io/kata/internal/db/feddb"
 )
 
 // BeginTx applies a request-scoped transaction fence before returning a
 // transaction to storage code. Contexts without a host fence retain the
 // ordinary standalone behavior.
 func (d *Store) BeginTx(ctx context.Context, opts *sql.TxOptions) (*sql.Tx, error) {
+	if opts != nil && opts.ReadOnly {
+		if d.readPool != nil {
+			return d.readPool.BeginTx(ctx, opts)
+		}
+		return d.DB.BeginTx(ctx, opts)
+	}
 	tx, err := d.DB.BeginTx(ctx, opts)
 	if err != nil {
 		return nil, err
 	}
-	if opts != nil && opts.ReadOnly {
-		return tx, nil
-	}
 	err = db.ApplyTransactionFence(ctx, tx)
 	if err == nil {
-		err = db.ApplyRootAttributionFence(ctx, d, tx)
+		err = feddb.ApplyRootAttributionFence(ctx, d, tx)
 	}
 	if err != nil {
 		rollbackErr := tx.Rollback()
@@ -57,7 +61,7 @@ func (d *Store) beginImmediateTransaction(ctx context.Context, conn *sql.Conn) e
 	}
 	err := db.ApplyTransactionFence(ctx, conn)
 	if err == nil {
-		err = db.ApplyRootAttributionFence(ctx, d, conn)
+		err = feddb.ApplyRootAttributionFence(ctx, d, conn)
 	}
 	if err != nil {
 		_, rollbackErr := conn.ExecContext(context.WithoutCancel(ctx), "ROLLBACK")

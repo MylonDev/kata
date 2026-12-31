@@ -11,6 +11,14 @@ func RelayResetSupersededMetadataKey(projectUID, bindingUID string) string {
 	return RelayResetSupersededMetadataPrefix + projectUID + "." + bindingUID
 }
 
+// RelayResetBootstrapMetadataPrefix marks a root relay enrollment whose epoch 1
+// event stream was intentionally left unseeded because the project already held
+// events authored by the enrolling instance. Self-origin events cannot travel in
+// the event stream without violating hop path cycle rules, so the enrollment
+// bootstraps once from a signed root checkpoint and clears this marker on epoch
+// activation.
+const RelayResetBootstrapMetadataPrefix = "relay_reset_bootstrap."
+
 // RelayResetSupersededDeliveries records the event and artifact deliveries a
 // downstream had not acknowledged when its root captured or relay installed a
 // root reset. The checkpoint carries the root's authoritative state for them, so
@@ -32,19 +40,6 @@ type RelayResetSupersededDeliveries struct {
 	ThroughID int64 `json:"through_id"`
 	Events    int   `json:"events"`
 	Artifacts int   `json:"artifacts"`
-}
-
-// RelayDeliverySupersedable reports whether a forwarded checkpoint may stand
-// in for an unacknowledged downstream delivery, or the delivery may simply
-// stay owed. Artifact offers are reseeded from the installed projection and
-// receipts are root-issued and stay owed, so neither blocks. Event deliveries
-// block unless the root already accepted their source, through a retained
-// receipt or a receipt in the checkpoint being installed.
-func RelayDeliverySupersedable(stream, sourceUID, sourceHash string, hasReceipt bool, rootAccepted map[string]string) bool {
-	if stream == RelayStreamArtifact || stream == RelayStreamReceipt {
-		return true
-	}
-	return hasReceipt || rootAccepted[sourceUID] == sourceHash
 }
 
 // BoundaryFor returns the outbox row ID at or below which rows of stream in

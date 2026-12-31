@@ -125,7 +125,7 @@ func (r *adapter) Prepare(ctx context.Context, binding db.IssueSyncBinding, sync
 	if err != nil {
 		return issuesync.Prepared{Binding: binding}, err
 	}
-	batch.Items = orderImportItemsForLinkTargets(batch.Items)
+	batch.Items = issuesync.OrderItemsForLinkTargets(batch.Items)
 	prepared := issuesync.Prepared{Binding: binding, Batch: batch}
 	for _, issue := range issues {
 		if !IsPullRequestIssue(issue) && issue.ID > 0 && issue.Number > 0 {
@@ -133,21 +133,8 @@ func (r *adapter) Prepare(ctx context.Context, binding db.IssueSyncBinding, sync
 		}
 	}
 
-	if parentLinkBackfill {
-		prepared.Finalize = func(ctx context.Context) (db.IssueSyncBinding, error) {
-			backfilledConfig := ghConfig.WithParentLinksBackfilled()
-			configJSON, err := EncodeConfig(backfilledConfig)
-			if err != nil {
-				return binding, err
-			}
-			return r.config.Store.RefreshIssueSyncBinding(ctx, db.IssueSyncBindingUpdateParams{
-				BindingID:        binding.ID,
-				DisplayName:      backfilledConfig.DisplayName(),
-				Config:           configJSON,
-				StartedAt:        &syncStartedAt,
-				BindingUpdatedAt: new(binding.UpdatedAt),
-			})
-		}
+	prepared.Finalize = func(ctx context.Context, result db.ImportBatchResult) (db.IssueSyncBinding, error) {
+		return r.finalize(ctx, binding, ghConfig, parentData, parentLinkBackfill, syncStartedAt, result)
 	}
 	return prepared, nil
 }
@@ -178,6 +165,11 @@ func (r *adapter) parentRequest(ctx context.Context, binding db.IssueSyncBinding
 	if err != nil {
 		return ParentRequest{}, err
 	}
+	skipped, err := skippedParentChildren(binding.Config)
+	if err != nil {
+		return ParentRequest{}, err
+	}
+	numbers = append(numbers, skipped...)
 	return ParentRequest{Since: syncSince(binding.LastCursorAt), IssueNumbers: numbers, ChildrenOf: childrenOf}, nil
 }
 
@@ -340,6 +332,7 @@ func (r *adapter) firstImportsBefore(ctx context.Context, binding db.IssueSyncBi
 	}
 	var numbers []int
 	for _, issue := range issues {
+		issuesync.ReportActivity(ctx)
 		if IsPullRequestIssue(issue) || issue.Number <= 0 || issue.CreatedAt == nil || issue.CreatedAt.After(*before) {
 			continue
 		}
@@ -371,6 +364,7 @@ func (r *adapter) appendScannedParentReconcileItems(ctx context.Context, batch d
 	sort.Ints(numbers)
 	items := append([]db.ImportItem(nil), batch.Items...)
 	for _, number := range numbers {
+		issuesync.ReportActivity(ctx)
 		childExternalID := fmt.Sprintf("issue-id:%d", parentData.ScannedChildIDs[number])
 		if _, ok := present[childExternalID]; ok {
 			continue
@@ -405,24 +399,8 @@ func (r *adapter) appendScannedParentReconcileItems(ctx context.Context, batch d
 			}
 			return nil, fmt.Errorf("lookup github scanned child issue %q: %w", childExternalID, err)
 		}
-		item := db.ImportItem{
-			ExternalID: childExternalID,
-			Title:      issue.Title,
-			Body:       issue.Body,
-			Author:     issue.Author,
-			Owner:      issue.Owner,
-			Status:     issue.Status,
-			CreatedAt:  issue.CreatedAt,
-			UpdatedAt:  issue.UpdatedAt,
-			ClosedAt:   issue.ClosedAt,
-			LinkTypesAuthoritative: map[string]bool{
-				"parent": parentData.ChildScanned(number),
-			},
-		}
-		if issue.ClosedReason != nil {
-			reason := *issue.ClosedReason
-			item.ClosedReason = &reason
-		}
+		item := issuesync.LocalReconcileItem(issue, childExternalID)
+		item.LinkTypesAuthoritative = map[string]bool{"parent": parentData.ChildScanned(number)}
 		if parentID, ok := parentData.ParentID(number); ok {
 			item.Links = append(item.Links, db.ImportLink{
 				Type:             "parent",
@@ -445,6 +423,7 @@ func (r *adapter) filterUnresolvableParentLinks(ctx context.Context, batch db.Im
 	}
 	items := append([]db.ImportItem(nil), batch.Items...)
 	for i := range items {
+		issuesync.ReportActivity(ctx)
 		if len(items[i].Links) == 0 {
 			continue
 		}
@@ -493,37 +472,4 @@ func syncSince(lastCursorAt *time.Time) *time.Time {
 	}
 	since := lastCursorAt.Add(-2 * time.Minute)
 	return &since
-}
-
-func orderImportItemsForLinkTargets(items []db.ImportItem) []db.ImportItem {
-	if len(items) < 2 {
-		return items
-	}
-	byExternalID := make(map[string]int, len(items))
-	for i, item := range items {
-		byExternalID[item.ExternalID] = i
-	}
-	ordered := make([]db.ImportItem, 0, len(items))
-	state := make([]uint8, len(items))
-	var visit func(int)
-	visit = func(i int) {
-		switch state[i] {
-		case 2:
-			return
-		case 1:
-			return
-		}
-		state[i] = 1
-		for _, link := range items[i].Links {
-			if targetIndex, ok := byExternalID[link.TargetExternalID]; ok {
-				visit(targetIndex)
-			}
-		}
-		state[i] = 2
-		ordered = append(ordered, items[i])
-	}
-	for i := range items {
-		visit(i)
-	}
-	return ordered
 }

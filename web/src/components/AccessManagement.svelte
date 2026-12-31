@@ -6,6 +6,7 @@
     Avatar,
     Button,
     Checkbox,
+    ConfirmDialog,
     Disclosure,
     Notice,
     SelectDropdown,
@@ -30,13 +31,12 @@
   interface Props {
     projects: readonly UIProject[]
     pending: boolean
-    message?: string | undefined
     onMutation: (
       draft: unknown,
       mutate: (context: MutationContext) => Promise<MutationResult>,
     ) => Promise<boolean>
   }
-  let { projects, pending, message, onMutation }: Props = $props()
+  let { projects, pending, onMutation }: Props = $props()
   let teams = $state<Team[]>([])
   let name = $state('')
   let naming = $state(false)
@@ -229,9 +229,11 @@
     }
   }
 
+  let removingTeam = $state('')
+
   async function removeTeam(uid: string): Promise<void> {
     const selectedProjectID = projectID
-    if (!uid || !confirm('Delete this team and revoke its project access?')) return
+    if (!uid) return
     if (
       await mutate({ teamUID: uid }, (context) =>
         deleteTeam({ teamUid: uid }, { headers: context.headers, signal: lifetime.signal }),
@@ -284,9 +286,41 @@
 
 {#snippet errorIcon()}<CircleAlertIcon />{/snippet}
 
-<div class="access-management">
-  {#if message}<Notice variant="inline" live tone="error" icon={errorIcon} {message} />{/if}
+{#snippet newTeam()}
+  {#if naming}
+    <form
+      class="inline-field"
+      onsubmit={(event) => {
+        event.preventDefault()
+        void create()
+      }}
+    >
+      <!-- svelte-ignore a11y_autofocus -->
+      <input
+        bind:value={name}
+        aria-label="New team name"
+        placeholder="Team name"
+        autofocus
+        required
+        pattern=".*\S.*"
+        {disabled}
+      />
+      <Button type="submit" size="sm" disabled={disabled || loading}>Create team</Button>
+    </form>
+  {:else}
+    <button
+      type="button"
+      class="add-row"
+      disabled={disabled || loading}
+      onclick={() => (naming = true)}
+    >
+      <PlusIcon size={14} aria-hidden="true" />
+      <span>New team</span>
+    </button>
+  {/if}
+{/snippet}
 
+<div class="access-management">
   <SettingsSection title="Teams">
     <div class="settings-title-action">
       <Button
@@ -306,6 +340,7 @@
     {#if loading && teams.length === 0}
       <p class="note" role="status">Loading teams…</p>
     {:else if teams.length === 0}
+      {@render newTeam()}
       <p class="note">No teams yet.</p>
     {:else}
       <ul class="teams" aria-label="Teams">
@@ -396,7 +431,7 @@
                   class="text-action"
                   aria-label={`Delete ${team.name}`}
                   disabled={disabled || teamLoading || loading}
-                  onclick={() => void removeTeam(team.uid)}>Delete…</button
+                  onclick={() => (removingTeam = team.uid)}>Delete…</button
                 >
               </div>
             {/if}
@@ -405,36 +440,8 @@
       </ul>
     {/if}
 
-    {#if naming}
-      <form
-        class="inline-field"
-        onsubmit={(event) => {
-          event.preventDefault()
-          void create()
-        }}
-      >
-        <!-- svelte-ignore a11y_autofocus -->
-        <input
-          bind:value={name}
-          aria-label="New team name"
-          placeholder="Team name"
-          autofocus
-          required
-          pattern=".*\S.*"
-          {disabled}
-        />
-        <Button type="submit" size="sm" disabled={disabled || loading}>Create team</Button>
-      </form>
-    {:else}
-      <button
-        type="button"
-        class="add-row"
-        disabled={disabled || loading}
-        onclick={() => (naming = true)}
-      >
-        <PlusIcon size={14} aria-hidden="true" />
-        <span>New team</span>
-      </button>
+    {#if loading || teams.length > 0}
+      {@render newTeam()}
     {/if}
   </SettingsSection>
 
@@ -445,7 +452,7 @@
     {#if projectOptions.length === 0}
       <p class="note">No projects yet.</p>
     {:else}
-      <div class="settings-row">
+      <div class="access-row">
         <span class="row-label">Project</span>
         <SelectDropdown
           title="Project"
@@ -457,7 +464,7 @@
           }}
         />
       </div>
-      <div class="settings-row">
+      <div class="access-row">
         <span class="row-label">Visibility</span>
         <SelectDropdown
           title="Visibility"
@@ -475,7 +482,7 @@
         />
       </div>
       {#if visibility === 'teams'}
-        <fieldset class="settings-row team-picks" disabled={policyDisabled}>
+        <fieldset class="access-row team-picks" disabled={policyDisabled}>
           <legend class="row-label">Teams with access</legend>
           <div class="picks">
             {#each teams as team (team.uid)}
@@ -516,6 +523,19 @@
     {/if}
   </SettingsSection>
 </div>
+
+<ConfirmDialog
+  open={removingTeam !== ''}
+  title="Delete this team?"
+  message="This also revokes its project access."
+  confirmLabel="Delete team"
+  onconfirm={() => {
+    const uid = removingTeam
+    removingTeam = ''
+    void removeTeam(uid)
+  }}
+  oncancel={() => (removingTeam = '')}
+/>
 
 <style>
   .access-management {
@@ -587,67 +607,10 @@
     overflow-wrap: anywhere;
   }
 
-  .text-action,
-  .add-row {
-    border: 0;
-    background: none;
-    color: var(--text-secondary);
-    font: inherit;
-    font-size: var(--font-size-md);
-    cursor: pointer;
-  }
-
-  .text-action {
-    padding: 2px var(--space-3);
-    border-radius: var(--radius-sm);
-  }
-
-  .text-action:hover:not(:disabled) {
-    background: var(--bg-surface-hover);
-    color: var(--text-primary);
-  }
-
-  .text-action:disabled,
-  .add-row:disabled {
-    cursor: wait;
-    opacity: var(--opacity-disabled);
-  }
-
-  .add-row {
-    display: inline-flex;
-    align-items: center;
-    gap: var(--space-2);
-    width: fit-content;
-    min-height: 32px;
-    padding: 0;
-  }
-
-  .add-row:hover:not(:disabled) {
-    color: var(--text-primary);
-  }
-
-  .inline-field {
-    display: flex;
-    align-items: center;
-    gap: var(--space-2);
-  }
-
-  .inline-field input {
-    box-sizing: border-box;
-    width: var(--layout-settings-select-w);
-    max-width: 100%;
-    padding: 6px 10px;
-    border: 1px solid var(--border-default);
-    border-radius: var(--radius-md);
-    background: var(--bg-primary);
-    color: var(--text-primary);
-    font: inherit;
-  }
-
   /* A settings row: a 160px label column with its control right after it. */
-  .settings-row {
+  .access-row {
     display: grid;
-    grid-template-columns: var(--layout-settings-label-w) minmax(0, var(--layout-settings-select-w));
+    grid-template-columns: var(--layout-settings-label-w) var(--layout-settings-select-w);
     align-items: center;
     min-height: 40px;
     margin: 0;
@@ -656,7 +619,7 @@
     min-width: 0;
   }
 
-  .settings-row :global(.kit-select-dropdown) {
+  .access-row :global(.kit-select-dropdown) {
     width: 100%;
   }
 
@@ -685,9 +648,13 @@
   }
 
   @media (max-width: 760px) {
-    .settings-row {
+    .access-row {
       grid-template-columns: 1fr;
       gap: var(--space-2);
+    }
+
+    .access-row :global(.kit-select-dropdown) {
+      max-width: none;
     }
 
     .team-picks .row-label {

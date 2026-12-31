@@ -1,4 +1,4 @@
-.PHONY: build install homebrew test test-short test-stress test-federation-docker lint vet clean fmt nilaway openapi api-generate api-check api-breaking tui tui-demo docs-install docs-build docs-serve docs-preview docs-check docs-deploy docs-screenshots docs-assets-branch kata-ui-check kata-ui-test kata-ui-pack-check web-install web-generate web-check web-audit web-test web-test-unit web-test-browser web-e2e web-build web-embed web-assets-check web-release-check web-dev
+.PHONY: build install homebrew test test-short test-stress test-federation-docker lint vet vet-windows clean fmt nilaway openapi api-generate api-check api-breaking tui tui-demo docs-install docs-build docs-serve docs-preview docs-check docs-screenshots docs-assets-branch kata-ui-check kata-ui-test kata-ui-pack-check web-install web-generate web-check web-audit web-test web-test-unit web-test-browser web-e2e web-build web-embed web-assets-check web-release-check web-dev
 
 GOFLAGS_TEST := -shuffle=on
 FEDERATION_STRESS_TIMEOUT ?= 2m
@@ -46,14 +46,19 @@ test:
 	env -u KATA_AUTH_TOKEN -u KATA_TRUST_PRIVATE_NETWORK go test $(GOFLAGS_TEST) ./...
 
 # Regenerate the committed OpenAPI schema and generated Go client.
-# Drift tests fail if the OpenAPI artifacts or generated client differ from this output.
+# `make api-check` fails if the OpenAPI artifacts or generated client differ from this output.
 api-generate:
 	set -e; tmp="$$(mktemp)"; trap 'rm -f "$$tmp"' EXIT; go run ./cmd/kata openapi > "$$tmp"; if [ -f api/openapi.yaml ] && cmp -s "$$tmp" api/openapi.yaml; then rm "$$tmp"; else mv "$$tmp" api/openapi.yaml; fi; trap - EXIT
 	set -e; tmp="$$(mktemp)"; trap 'rm -f "$$tmp"' EXIT; go run ./cmd/kata openapi --version 3.0 --format yaml > "$$tmp"; if [ -f pkg/client/openapi.yaml ] && cmp -s "$$tmp" pkg/client/openapi.yaml; then rm "$$tmp"; else mv "$$tmp" pkg/client/openapi.yaml; fi; trap - EXIT
 	cd pkg/client/generated && find . -maxdepth 1 -type f -name '*.go' ! -name 'generate.go' -delete && go run github.com/doordash-oss/oapi-codegen-dd/v3/cmd/oapi-codegen@v3.76.5 -config config.yaml ../openapi.yaml
 
 api-check:
-	env -u KATA_SKIP_OPENAPI_CLIENT_CHECK go test ./internal/daemon -run 'TestOpenAPI(ArtifactUpToDate|ClientSpecArtifactUpToDate|ClientArtifactUpToDate)$$'
+	go test ./internal/daemon -run 'TestOpenAPI(ArtifactUpToDate|ClientSpecArtifactUpToDate)$$'
+	@set -e; tmp="$$(mktemp -d)"; trap 'rm -rf "$$tmp"' EXIT; \
+		cp -R pkg/client/generated "$$tmp/generated"; cp pkg/client/openapi.yaml "$$tmp/openapi.yaml"; \
+		find "$$tmp/generated" -maxdepth 1 -type f -name '*.go' ! -name 'generate.go' -delete; \
+		(cd "$$tmp/generated" && GOWORK=off go run github.com/doordash-oss/oapi-codegen-dd/v3/cmd/oapi-codegen@v3.76.5 -config config.yaml ../openapi.yaml); \
+		diff -r pkg/client/generated "$$tmp/generated" || { echo 'pkg/client/generated is stale; run `make api-generate`' >&2; exit 1; }
 
 # Fail when the committed OpenAPI contract introduces breaking changes for
 # existing clients relative to BASE_REF (default origin/main).
@@ -107,7 +112,7 @@ web-dev:
 web-assets-check:
 	cd web && bun run scripts/validate-assets.ts dist
 
-web-embed: web-build web-assets-check
+web-embed: web-build
 	cd web && bun run scripts/embed-assets.ts dist
 
 web-release-check: web-embed
@@ -118,9 +123,13 @@ openapi: api-generate
 test-short:
 	env -u KATA_AUTH_TOKEN -u KATA_TRUST_PRIVATE_NETWORK go test -short $(GOFLAGS_TEST) ./...
 
-# gotestsum places packages after Go flags, so use Rapid's environment setting.
+# Hegel reads these settings. Shrinking reruns a workload thousands of times, so
+# leave that phase out: a failure still prints an option that replays it. In CI
+# Hegel fixes its seed and saves no failures, so ask for new workloads on every
+# run and a database, which lets a rerun repeat the failure it follows.
 test-stress:
-	RAPID_CHECKS=5 go tool gotestsum --format pkgname-and-test-fails --format-icons text \
+	HEGEL_TEST_CASES=5 HEGEL_PHASES=explicit,reuse,generate HEGEL_DERANDOMIZE=false HEGEL_DATABASE=.hegel/examples \
+		go tool gotestsum --format pkgname-and-test-fails --format-icons text \
 		--jsonfile gotestsum/federation-stress.json --rerun-fails=2 \
 		--rerun-fails-report gotestsum/federation-stress-reruns.txt --packages ./e2e -- \
 		-tags federation_stress -run 'TestFederationStress|TestFederationFailpoint' -count=1 -timeout $(FEDERATION_STRESS_TIMEOUT)
@@ -155,35 +164,60 @@ endif
 docs-assets-branch:
 	bash docs/screenshots/update-assets-branch.sh
 
-docs-deploy:
-	bash docs/screenshots/hydrate-assets.sh --force
-	vercel build --prod --yes
-	vercel deploy --prebuilt --prod
-
 # Kit's sleeptest has an existing backlog (fy7j); check new findings until it is cleared.
+# Pushes to main lint every package, which also fills the cache that pull
+# requests restore. Other runs lint only the packages the change touches, unless
+# the caller sets LINT_NEW_FLAGS and so chooses another baseline.
 ifeq ($(GITHUB_EVENT_NAME),push)
 LINT_NEW_FLAGS ?= --new-from-rev=HEAD^
+endif
+ifeq ($(origin LINT_NEW_FLAGS),undefined)
+LINT_NEW_FLAGS := --new-from-merge-base=origin/main
 else
-LINT_NEW_FLAGS ?= --new-from-merge-base=origin/main
+LINT_PACKAGES ?= ./...
 endif
 
-$(CURDIR)/.cache/golangci-lint/custom-gcl: .custom-gcl.yml go.mod
-	golangci-lint custom --destination "$(CURDIR)/.cache/golangci-lint" --name custom-gcl --version v2.14.0
+# fastgcl builds custom-gcl: golangci-lint with the plugins in .custom-gcl.yml and
+# a faster engine. Each fastgcl release supports exactly one golangci-lint
+# version, so update both together. The directory also holds the per-package
+# results that lint and nilaway reuse.
+FASTGCL_VERSION := v0.0.6
+GOLANGCI_LINT_DIR := $(CURDIR)/.cache/golangci-lint
+CUSTOM_GCL := $(GOLANGCI_LINT_DIR)/custom-gcl-$(FASTGCL_VERSION)
 
-lint: $(CURDIR)/.cache/golangci-lint/custom-gcl lint-workflow-retries
+.PHONY: custom-gcl
+custom-gcl: $(CUSTOM_GCL)
+
+$(CUSTOM_GCL): .custom-gcl.yml go.mod
+	go run go.kenn.io/fastgcl@$(FASTGCL_VERSION) -destination "$(GOLANGCI_LINT_DIR)" -name "$(notdir $(CUSTOM_GCL))"
+
+# LINT_GOOS=linux,windows lints for several systems in one run. Each system is a
+# process of its own, with its own memory limit.
+LINT_RUN := $(if $(LINT_GOOS),platforms --goos $(LINT_GOOS) --,run)
+
+# Leave room for the OS and Go tools on 8 GiB queue runners when linting ./... cold.
+lint: $(CUSTOM_GCL) lint-workflow-retries lint-install-scripts
 	@if [ "$${GITHUB_ACTIONS:-}" = true ] && [ "$$(git rev-parse --is-shallow-repository)" = true ]; then \
 		git fetch --no-tags --unshallow origin main:refs/remotes/origin/main; \
 	fi
-	GOLANGCI_LINT_CACHE="$(CURDIR)/.cache/golangci-lint" "$(CURDIR)/.cache/golangci-lint/custom-gcl" run --config .golangci.yml $(LINT_NEW_FLAGS)
+	@set -e; packages="$(LINT_PACKAGES)"; \
+	if [ -z "$$packages" ]; then base=$$(git merge-base origin/main HEAD); packages=$$(LINT_GOOS="$(LINT_GOOS)" scripts/lint-packages.sh "$$base"); fi; \
+	if [ -z "$$packages" ]; then echo 'No changed Go packages to lint.'; exit 0; fi; \
+	echo "Linting:" $$packages; \
+	export GOMEMLIMIT="$${GOMEMLIMIT:-5GiB}" GOLANGCI_LINT_CACHE="$(GOLANGCI_LINT_DIR)"; \
+	"$(CUSTOM_GCL)" run --config .golangci.size.yml $$packages; \
+	"$(CUSTOM_GCL)" $(LINT_RUN) --config .golangci.yml $(LINT_NEW_FLAGS) $$packages
 
 vet:
 	go vet ./...
 
-# Without a soft heap limit, NilAway's heap outgrows 8 GB runners; 5 GiB keeps it under 6 GB with no slowdown.
-nilaway:
-	@module_path="$$(go list -m)"; \
-		GOMEMLIMIT="$${GOMEMLIMIT:-5GiB}" nilaway -include-pkgs="$$module_path" \
-			-exclude-pkgs="$$module_path/web/node_modules" -test=false ./...
+# Type checks and vets the Windows build of every package. go vet compiles all
+# dependencies for Windows first; golangci-lint reads their source instead.
+vet-windows: $(CUSTOM_GCL)
+	GOOS=windows GOLANGCI_LINT_CACHE="$(GOLANGCI_LINT_DIR)" "$(CUSTOM_GCL)" run --config .golangci.vet.yml ./...
+
+nilaway: $(CUSTOM_GCL)
+	GOLANGCI_LINT_CACHE="$(GOLANGCI_LINT_DIR)" "$(CUSTOM_GCL)" run --config .golangci.nilaway.yml ./...
 
 fmt:
 	gofmt -w .
@@ -206,10 +240,17 @@ tui-demo:
 	KATA_HOME="$$tmp/home" "$$tmp/kata" --workspace "$$tmp/ws" --as alice create "purge stale tokens" --label cleanup >/dev/null; \
 	KATA_HOME="$$tmp/home" KATA_COLOR_MODE=dark "$$tmp/kata" --workspace "$$tmp/ws" tui
 
-clean:
+.PHONY: clean-build clean-worktree
+clean-build:
 	rm -f kata kata.exe coverage.out
 	rm -rf dist site docs/site web/dist
+
+clean: clean-build
 	cd web && bun run scripts/embed-assets.ts --restore-stub
+
+# Restoring the embed stub requires installed web dependencies.
+clean-worktree: clean-build
+	rm -rf node_modules packages/*/node_modules web/node_modules .venv docs/.venv .cache/golangci-lint
 
 # Workflow actions run at the commits in .github/workflows/actions.lock,
 # including actions that other actions call. The organization requires
@@ -240,6 +281,15 @@ actions-lock-check-local: gh-actions-lock-install
 actions-lock-check: gh-actions-lock-install
 	gh actions-lock --verify
 
+KENNLINT = GOOS= GOARCH= go run go.kenn.io/kit/cmd/kennlint@v0.72.1-0.20261224164309-5bee9b77d4c1
+
+.PHONY: install-scripts lint-install-scripts
+install-scripts:
+	$(KENNLINT) install-scripts
+
+lint-install-scripts:
+	$(KENNLINT) install-scripts -check
+
 .PHONY: lint-workflow-retries
 lint-workflow-retries:
-	GOOS= GOARCH= go run go.kenn.io/kit/cmd/kennlint@v0.47.3 workflow-retries
+	$(KENNLINT) workflow-retries

@@ -17,12 +17,12 @@ func checkRunNames(t *testing.T, store db.Storage) error {
 	ctx := t.Context()
 	project, err := store.CreateProject(ctx, "example-project")
 	require.NoError(t, err)
-	job, workflow := nativeFederationDefinitions(t, store, project)
+	job, workflow := NativeFederationDefinitions(t, store, project)
 	live, _, err := store.CreateIssue(ctx, db.CreateIssueParams{ProjectID: project.ID, Title: "Live", Author: "worker"})
 	require.NoError(t, err)
 	gone, _, err := store.CreateIssue(ctx, db.CreateIssueParams{ProjectID: project.ID, Title: "Gone", Author: "worker"})
 	require.NoError(t, err)
-	_, _, _, err = store.SoftDeleteIssue(ctx, gone.ID, "worker")
+	_, _, _, err = store.SoftDeleteIssue(ctx, gone.ID, "worker", "")
 	require.NoError(t, err)
 
 	observe := func(withWorkflow bool, issue db.Issue) string {

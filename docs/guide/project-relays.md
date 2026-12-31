@@ -1,7 +1,7 @@
 ---
 title: Share projects between hubs
 description: Connect a selected project to another Kata daemon, relay it to your devices, and understand sync and recovery.
-last_edited: 2026-11-21
+last_edited: 2026-12-26
 ---
 
 # Share projects between hubs
@@ -202,7 +202,7 @@ Issue and comment creation show one of three states:
 | --- | --- |
 | `pending` | Created locally; still waiting for root proof. |
 | `verified` | The root receipt certifies the accountable actor. |
-| `legacy` | Historical content without creation proof. |
+| `legacy` | No creation proof is available. This can include new work, such as issues created on a spoke joined with `kata federation join` when the hub sends no receipt for them. |
 
 These states describe attribution, not review or approval of the work. Source
 actor and teammate labels stay visible while proof is pending. For work
@@ -216,9 +216,8 @@ can be stale, and concurrent changes have
 Cross-project issue moves are unsupported when either project is connected
 through a relay, including a hub with active downstream relays. The root can
 link issues across projects that share a relay group, root authority, and
-audience, and relays retain the link until both issues arrive. If a relay
-reports `409 unsupported_event_features`, upgrade that peer and retry. The
-event stream pauses at the crossing until the peer is upgraded.
+audience, and relays retain the link until both issues arrive. If a relay reports `409 unsupported_event_features` (for example, when a project uses structured run summaries or literal `argv` workflow steps), upgrade that peer and retry. The
+event stream and reset checkpoints pause at the crossing without advancing cursors until the peer is upgraded.
 
 Embeddings are optional. A project can select one producer and share compatible
 vectors so each device does not need to generate them again. See
@@ -252,7 +251,9 @@ kata federation bridge disconnect --project shared-replica
 ```
 
 Disconnecting revokes the saved upstream enrollment and keeps the local project
-and its issues. If the request is interrupted, retry the same command. Do not
+and its issues. Issues you move to another local project while disconnected
+[stay there when you reconnect](../operations/federation.md#issues-moved-while-disconnected).
+If the request is interrupted, retry the same command. Do not
 use `--local-only` as a routine sync repair.
 
 For full credential, retention, reset, and signing rules, see the

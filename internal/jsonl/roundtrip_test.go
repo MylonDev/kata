@@ -14,6 +14,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"go.kenn.io/kata/internal/db"
+	"go.kenn.io/kata/internal/db/dbtest/syncfixture"
 	"go.kenn.io/kata/internal/db/sqlitestore"
 	"go.kenn.io/kata/internal/jsonl"
 	"go.kenn.io/kata/internal/uid"
@@ -353,6 +354,7 @@ func TestRoundtrip_ReplaysAPITokensFromTokenEvents(t *testing.T) {
 		Actor:          "wesm",
 		Name:           &name,
 		AdminActor:     db.BootstrapActor,
+		Access:         db.APITokenAccessRead,
 	})
 	require.NoError(t, err)
 	revoked, _, err := src.CreateAPIToken(ctx, db.CreateAPITokenParams{
@@ -380,6 +382,7 @@ func TestRoundtrip_ReplaysAPITokensFromTokenEvents(t *testing.T) {
 	assert.Empty(t, tokens[0].TokenHash)
 	assert.Nil(t, tokens[0].LastUsedAt, "last_used_at is projection-only and resets on import")
 	assert.NotNil(t, tokens[1].RevokedAt)
+	assert.Equal(t, db.APITokenAccessWrite, tokens[1].Access)
 
 	got, err := dst.ResolveAPIToken(ctx, "active-token")
 	require.NoError(t, err)
@@ -387,6 +390,7 @@ func TestRoundtrip_ReplaysAPITokensFromTokenEvents(t *testing.T) {
 	assert.Equal(t, "wesm", got.Actor)
 	require.NotNil(t, got.Name)
 	assert.Equal(t, "laptop", *got.Name)
+	assert.Equal(t, db.APITokenAccessRead, got.Access)
 
 	_, err = dst.ResolveAPIToken(ctx, "revoked-token")
 	assert.ErrorIs(t, err, db.ErrNotFound)
@@ -581,7 +585,7 @@ func TestGitHubSyncRoundTrip(t *testing.T) {
 	dstDB := openImportTargetDB(t)
 	require.NoError(t, jsonl.Import(ctx, bytes.NewReader(buf.Bytes()), dstDB))
 
-	gotBinding, err := dstDB.IssueSyncBindingByProject(ctx, p.ID)
+	gotBinding, err := syncfixture.SingleIssueSyncBinding(ctx, dstDB, p.ID)
 	require.NoError(t, err)
 	assert.Equal(t, binding.ID, gotBinding.ID)
 	assert.Equal(t, "github", gotBinding.Provider)
@@ -593,7 +597,7 @@ func TestGitHubSyncRoundTrip(t *testing.T) {
 	assert.Equal(t, 900, gotBinding.IntervalSeconds)
 	assertTimePtrEqual(t, mustParseTime(t, "2026-06-01T10:00:00.000Z"), gotBinding.LastCursorAt)
 
-	gotStatus, err := dstDB.IssueSyncStatusByProject(ctx, p.ID)
+	gotStatus, err := syncfixture.SingleIssueSyncStatus(ctx, dstDB, p.ID)
 	require.NoError(t, err)
 	assert.Equal(t, binding.ID, gotStatus.BindingID)
 	assert.Nil(t, gotStatus.SyncStartedAt, "ordinary restore discards host-local claims")
@@ -677,9 +681,9 @@ func TestClaimRoundTripRows(t *testing.T) {
 		INSERT INTO pending_claim_requests(
 		  request_uid, project_id, issue_id, issue_uid, holder,
 		  holder_instance_uid, client_kind, claim_kind, ttl_seconds, purpose, requested_at,
-		  last_attempt_at, last_error
+		  last_attempt_at, last_error, accepted_upstream
 		)
-		VALUES(?, ?, ?, ?, ?, ?, 'cli', 'timed', 900, ?, ?, ?, ?)`,
+		VALUES(?, ?, ?, ?, ?, ?, 'cli', 'timed', 900, ?, ?, ?, ?, 1)`,
 		requestUID, p.ID, issue.ID, issue.UID, "tester",
 		holderInstanceUID, "offline edit", "2026-05-23T12:01:00.000Z",
 		"2026-05-23T12:02:00.000Z", "hub offline")
@@ -707,18 +711,20 @@ func TestClaimRoundTripRows(t *testing.T) {
 
 	var gotRequestUID, gotPendingIssueUID, gotPendingHolderInstanceUID, gotPendingClientKind string
 	var gotRejectedAt, gotResolvedAt sql.NullString
+	var accepted bool
 	require.NoError(t, dstDB.QueryRowContext(ctx, `
-		SELECT request_uid, issue_uid, holder_instance_uid, client_kind, CAST(rejected_at AS TEXT), CAST(resolved_at AS TEXT)
+		SELECT request_uid, issue_uid, holder_instance_uid, client_kind, CAST(rejected_at AS TEXT), CAST(resolved_at AS TEXT), accepted_upstream
 		  FROM pending_claim_requests
 		 WHERE request_uid = ?`, requestUID).Scan(
 		&gotRequestUID, &gotPendingIssueUID, &gotPendingHolderInstanceUID,
-		&gotPendingClientKind, &gotRejectedAt, &gotResolvedAt))
+		&gotPendingClientKind, &gotRejectedAt, &gotResolvedAt, &accepted))
 	assert.Equal(t, requestUID, gotRequestUID)
 	assert.Equal(t, issue.UID, gotPendingIssueUID)
 	assert.Equal(t, holderInstanceUID, gotPendingHolderInstanceUID)
 	assert.Equal(t, "cli", gotPendingClientKind)
 	assert.False(t, gotRejectedAt.Valid, "pending request must stay unrejected")
 	assert.False(t, gotResolvedAt.Valid, "pending request must stay unresolved")
+	assert.True(t, accepted)
 }
 
 func assertSQLiteSequenceRows(t *testing.T, src, dst *sqlitestore.Store) {

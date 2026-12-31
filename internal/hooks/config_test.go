@@ -30,37 +30,6 @@ func absTestCommandWithSpaces() string {
 	return "/Applications/Some App/bin/notify"
 }
 
-func TestResolvedHook_MatchExact(t *testing.T) {
-	h := ResolvedHook{Event: "issue.created", Match: func(s string) bool { return s == "issue.created" }}
-	if !h.Match("issue.created") {
-		t.Fatal("exact match failed")
-	}
-	if h.Match("issue.updated") {
-		t.Fatal("exact match accepted wrong event")
-	}
-}
-
-func TestConfig_ZeroValueIsZero(t *testing.T) {
-	var c Config
-	if c.PoolSize != 0 || c.QueueCap != 0 || c.OutputDiskCap != 0 {
-		t.Fatal("zero-value Config should have zero ints")
-	}
-	if c.QueueFullLogInterval != 0 {
-		t.Fatal("zero-value duration must be 0")
-	}
-}
-
-func TestLoadedConfig_FieldsExist(t *testing.T) {
-	lc := LoadedConfig{Snapshot: Snapshot{}, Config: Config{}, UnchangedTunables: nil}
-	_ = lc.Snapshot
-	_ = lc.Config
-	_ = lc.UnchangedTunables
-	rt := reflect.TypeOf(lc)
-	if _, ok := rt.FieldByName("UnchangedTunables"); !ok {
-		t.Fatal("UnchangedTunables field missing")
-	}
-}
-
 // setupKataHome creates a temp directory and points $KATA_HOME at it.
 func setupKataHome(t *testing.T) string {
 	t.Helper()
@@ -475,7 +444,7 @@ func TestMatch_IssueMetadataUpdatedRecognized(t *testing.T) {
 	}
 }
 
-func TestMatch_ExternalRootEventsRecognized(t *testing.T) {
+func TestMatch_ExternalAndPublicationEventsRecognized(t *testing.T) {
 	eventTypes := []string{
 		"issue.external_root_bound",
 		"issue.external_root_paused",
@@ -493,7 +462,8 @@ func TestMatch_ExternalRootEventsRecognized(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, eventType := range eventTypes {
+	publicationEvents := []string{"issue.published", "issue.publication_resolved"}
+	for _, eventType := range append(eventTypes, publicationEvents...) {
 		t.Run(eventType, func(t *testing.T) {
 			_, exact, err := compileEventMatcher(eventType)
 			if err != nil {
@@ -541,7 +511,7 @@ func TestMatch_ProjectAndRecurrenceEventsRecognized(t *testing.T) {
 	eventTypes := []string{
 		"project.created", "project.renamed", "project.merged", "project.removed",
 		"project.restored", "project.alias_removed", "project.author_rewritten",
-		"project.federation_enabled",
+		"project.cron_runs_pruned", "project.federation_enabled",
 		"recurrence.created", "recurrence.updated", "recurrence.deleted",
 		"recurrence.materialized", "recurrence.materialization_skipped",
 	}

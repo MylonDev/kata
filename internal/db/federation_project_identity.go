@@ -22,139 +22,12 @@ func IsFederationLocalMetaKey(key string) bool {
 	return strings.HasPrefix(key, FederationSpokeNamePrefix) ||
 		strings.HasPrefix(key, FederationHeldCursorPrefix) ||
 		strings.HasPrefix(key, FederationAcknowledgedEventPrefix) ||
+		strings.HasPrefix(key, DisplacedRelayReceiptPrefix) ||
 		strings.HasPrefix(key, FederationAcceptedCommentPrefix) ||
-		strings.HasPrefix(key, FederationLeaveFencePrefix)
-}
-
-// IsFederationRetainedProject reports whether the identity is a placeholder.
-func IsFederationRetainedProject(ctx context.Context, queryer interface {
-	QueryRowContext(context.Context, string, ...any) *sql.Row
-}, uid string) (bool, error) {
-	var found bool
-	err := queryer.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM meta WHERE key=$1)`, FederationRetainedProjectPrefix+uid).Scan(&found)
-	return found, err
-}
-
-// ClearFederationRetainedProject retires placeholder ownership and the held cursor on deletion.
-func ClearFederationRetainedProject(ctx context.Context, tx interface {
-	ExecContext(context.Context, string, ...any) (sql.Result, error)
-}, uid string) error {
-	if _, err := tx.ExecContext(ctx, `DELETE FROM meta WHERE key=$1`, FederationHeldCursorPrefix+uid); err != nil {
-		return err
-	}
-	if _, err := tx.ExecContext(ctx, `DELETE FROM meta WHERE substr(key,1,length($1))=$1`, FederationAcceptedCommentPrefix+uid+"."); err != nil {
-		return err
-	}
-	_, err := tx.ExecContext(ctx, `DELETE FROM meta WHERE key=$1`, FederationRetainedProjectPrefix+uid)
-	return err
-}
-
-// CheckFederationProjectIdentityRetirement protects only former identities
-// still referenced by another joined project's portable issue history. Archive
-// and leave retain the identity; purge and merge must wait for those streams to
-// detach. Local history covered by an adoption baseline creates no dependency.
-func CheckFederationProjectIdentityRetirement(ctx context.Context, tx federationHistoryQuery, project Project) error {
-	joinedIDs, joinedUIDs := map[int64]bool{}, map[string]bool{}
-	rows, err := tx.QueryContext(ctx, `SELECT p.id,p.uid FROM projects p
- JOIN federation_bindings b ON b.project_id=p.id WHERE p.id<>$1`, project.ID)
-	if err != nil {
-		return err
-	}
-	for rows.Next() {
-		var id int64
-		var uid string
-		if err := rows.Scan(&id, &uid); err != nil {
-			_ = rows.Close()
-			return err
-		}
-		joinedIDs[id], joinedUIDs[uid] = true, true
-	}
-	readErr, closeErr := rows.Err(), rows.Close()
-	if readErr != nil {
-		return readErr
-	}
-	if closeErr != nil {
-		return closeErr
-	}
-	if len(joinedIDs) == 0 {
-		return nil
-	}
-	for dependentUID := range joinedUIDs {
-		key := FederationProjectIdentityDependencyPrefix + dependentUID + "." + project.UID
-		var depends bool
-		if err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM meta WHERE key=$1)`, key).Scan(&depends); err != nil {
-			return err
-		}
-		if depends {
-			return ErrFederationProjectIdentityRequired
-		}
-	}
-	owners := map[string]int64{}
-	cutoffs := map[string]int64{}
-	var afterID int64
-	for {
-		const limit = 1000
-		rows, err := tx.QueryContext(ctx, `SELECT e.id,e.issue_uid,e.project_id,e.type,e.payload,i.project_id FROM events e
- JOIN issues i ON i.uid=e.issue_uid
- WHERE (e.project_id=$1 OR e.type='issue.moved') AND e.type<>'sync.reset_required' AND e.id>$2
- ORDER BY e.id LIMIT $3`, project.ID, afterID, limit)
-		if err != nil {
-			return err
-		}
-		var events []Event
-		for rows.Next() {
-			var event Event
-			var issueUID, payload string
-			var ownerID int64
-			if err := rows.Scan(&event.ID, &issueUID, &event.ProjectID, &event.Type, &payload, &ownerID); err != nil {
-				_ = rows.Close()
-				return err
-			}
-			event.IssueUID, event.Payload = new(issueUID), payload
-			owners[issueUID] = ownerID
-			events = append(events, event)
-		}
-		readErr, closeErr := rows.Err(), rows.Close()
-		if readErr != nil {
-			return readErr
-		}
-		if closeErr != nil {
-			return closeErr
-		}
-		if err := loadFederationMoveHistoryCutoffs(ctx, tx, events, cutoffs); err != nil {
-			return err
-		}
-		for _, event := range events {
-			afterID = event.ID
-			if event.ID < cutoffs[*event.IssueUID] {
-				continue
-			}
-			payload := PayloadMap([]byte(event.Payload))
-			from, _ := StringValue(payload["from_project_uid"])
-			nativeMove := event.Type == "issue.moved" && payload["snapshot"] != nil
-			// Match the ordinary native feed: current ownership, original
-			// envelope, or an outbound move from a still-joined source/transit.
-			exposed := joinedIDs[owners[*event.IssueUID]] || joinedIDs[event.ProjectID] || (nativeMove && joinedUIDs[from])
-			if !exposed {
-				continue
-			}
-			if event.ProjectID == project.ID {
-				return ErrFederationProjectIdentityRequired
-			}
-			if !nativeMove {
-				continue // Bare local moves do not establish native federation lineage.
-			}
-			for _, key := range []string{"from_project_uid", "to_project_uid"} {
-				endpoint, _ := StringValue(payload[key])
-				if endpoint == project.UID {
-					return ErrFederationProjectIdentityRequired
-				}
-			}
-		}
-		if len(events) < limit {
-			return nil
-		}
-	}
+		strings.HasPrefix(key, FederationLeaveFencePrefix) ||
+		strings.HasPrefix(key, PrivateIssuePrefix) ||
+		strings.HasPrefix(key, FederationRecurrenceMetadataPrefix) ||
+		strings.HasPrefix(key, CronPrunedEventMetadataPrefix)
 }
 
 // PreserveFederationProjectIdentityDependencies records native move endpoints
@@ -208,12 +81,4 @@ func PreserveFederationProjectIdentityDependencies(ctx context.Context, tx *sql.
 		}
 	}
 	return nil
-}
-
-// ClearFederationProjectIdentityDependencies retires the identity holds owned
-// by a replica after its federation stream has been detached.
-func ClearFederationProjectIdentityDependencies(ctx context.Context, tx *sql.Tx, dependentUID string) error {
-	prefix := FederationProjectIdentityDependencyPrefix + dependentUID + "."
-	_, err := tx.ExecContext(ctx, `DELETE FROM meta WHERE substr(key,1,length($1))=$1`, prefix)
-	return err
 }

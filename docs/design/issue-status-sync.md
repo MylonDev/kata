@@ -11,7 +11,10 @@ in Kata. All three providers use the same delivery and recovery rules.
 
 The requested scope is open/closed status. Existing incoming imports remain;
 outbound title, body, assignment, labels, comments, dates, relationships, and
-issue creation are excluded. Kata gains no in-progress state. GitHub Projects
+issue creation are excluded from status sync. Explicit initial title/body
+publication is implemented separately through
+[issue publishing](../reference/cli.md#publish-a-native-issue); it preserves this
+status-sync mode. Kata gains no in-progress state. GitHub Projects
 board fields and Notion task-database/schema creation are excluded.
 
 Notion's existing workflow groups define completion. Operators should not have
@@ -240,7 +243,7 @@ rather than option names, colors, or top-level group order, defines completion.
 
 One-way bindings keep content-driven status: content imports apply the
 provider status, no status sweep runs, and a local close or reopen stays until
-the provider item changes. In two-way mode, content imports leave status alone
+the provider's status changes. In two-way mode, content imports leave status alone
 and a bounded rotating sweep of existing issue mappings applies it. Persist a mapping-ID
 cursor in existing binding config, advance it after each attempted observation,
 and wrap at the end. Capture a lap high-water mapping ID so continuous new
@@ -333,6 +336,8 @@ requests retire; they revoke admission for further requests. Never admit a
 replacement worker while an older worker still has an active request. After
 an ambiguous write, stop further writes and retain the claim until recovery
 through the existing stale-claim horizon (30 minutes from claim acquisition).
+A content import renews its claim as it makes progress, but a run with an
+ambiguous write never does, so that wait is neither shortened nor extended.
 A crash already leaves the same durable claim behind. Success/error finalizers
 must preserve a retained claim after ambiguity. Recovery starts with a
 fresh provider read, never a blind PATCH retry. Bound runs and requests below
@@ -421,8 +426,12 @@ provider pacing/cooldowns and `Retry-After`; redact response bodies, transport
 diagnostics, credentials, and content from errors. Notion documents committed
 writes that return 503. [Notion retry guidance](https://developers.notion.com/reference/request-limits#retry-a-write-that-returns-503).
 
-Ordinary per-object errors advance the scan cursor and retry next lap. Store
-no per-object retry schedule or error history. Existing binding status records
+Ordinary per-object errors advance the scan cursor and retry next lap. A server
+error also ends the current lap, because the provider may be down, and the next
+run continues after that object. The sweep still runs when a pending object
+ended the delivery lap. An outage thus costs at most one failing object per lap
+in each run. A rate limit ends the pass and leaves its object for the next run.
+Store no per-object retry schedule or error history. Existing binding status records
 retain the latest sanitized run error. A blocked status attempt still advances
 the successfully imported content cursor and releases its claim, without
 recording overall success. Successful content imports must not hide

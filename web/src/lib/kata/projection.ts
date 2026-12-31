@@ -40,15 +40,15 @@ export interface KataUISnapshotProjection {
   readonly selected_pending?: boolean
 }
 
-export function normalizeKataUISnapshot(
-  snapshot: UISnapshot,
+export function normalizeKataUIList(
+  snapshot: Pick<UISnapshot, 'catalog' | 'collection' | 'collection_links'>,
   fetchedAt = new Date().toISOString(),
-): KataUISnapshotProjection {
+) {
   const projects = (snapshot.catalog ?? []).map(({ project, stats }) => ({
     id: project.id,
     uid: project.uid,
     name: project.name,
-    metadata: { ...(project.metadata ?? {}) },
+    metadata: immutableCopy(project.metadata ?? {}),
     revision: project.revision,
     created_at: project.created_at ?? undefined,
     deleted_at: project.deleted_at,
@@ -58,35 +58,46 @@ export function normalizeKataUISnapshot(
   const issues = (snapshot.collection ?? []).map((issue) => normalizeIssue(issue, projectsByID))
   enrichRelationships(issues, snapshot.collection_links ?? [])
   const memberIssueUIDs = Object.freeze(issues.map((issue) => issue.uid))
+  return {
+    fetched_at: fetchedAt,
+    projects: freezeInPlace(projects) as readonly KataProjectSummary[],
+    issues: freezeInPlace(issues) as readonly KataTaskSummary[],
+    member_issue_uids: memberIssueUIDs,
+    member_issue_uid_set: immutableSet(memberIssueUIDs),
+  }
+}
+
+export function normalizeKataUISnapshot(
+  snapshot: UISnapshot,
+  fetchedAt = new Date().toISOString(),
+  list = normalizeKataUIList(snapshot, fetchedAt),
+): KataUISnapshotProjection {
+  const projectsByID = new Map(list.projects.map((project) => [project.id, project]))
   const selectedIssue = snapshot.selected?.issue
     ? normalizeIssue(snapshot.selected.issue, projectsByID)
     : undefined
   if (selectedIssue) enrichRelationships([selectedIssue], snapshot.selected?.links ?? [])
   const selectedDetail = selectedIssue
-    ? normalizeSelectedDetail(selectedIssue, snapshot.selected!, issues)
+    ? normalizeSelectedDetail(selectedIssue, snapshot.selected!, list.issues)
     : undefined
   const selectedGraph = selectedIssue
     ? normalizeGraph(snapshot.graph, selectedIssue.uid, projectsByID, fetchedAt)
     : undefined
 
   return Object.freeze({
-    fetched_at: fetchedAt,
-    projects: immutableCopy(projects) as readonly KataProjectSummary[],
-    issues: immutableCopy(issues) as readonly KataTaskSummary[],
-    member_issue_uids: memberIssueUIDs,
-    member_issue_uid_set: immutableSet(memberIssueUIDs),
+    ...list,
     ...(snapshot.selected ? { selected_state: snapshot.selected.state } : {}),
     ...(selectedIssue ? { selected_revision: `"rev-${selectedIssue.revision}"` } : {}),
-    ...(selectedDetail ? { selected_detail: immutableCopy(selectedDetail) as KataTaskDetail } : {}),
+    ...(selectedDetail ? { selected_detail: freezeInPlace(selectedDetail) as KataTaskDetail } : {}),
     selected_recurrences: immutableCopy(
       snapshot.selected?.recurrences ?? [],
     ) as unknown as readonly KataRecurrence[],
-    selected_history: immutableCopy(
+    selected_history: freezeInPlace(
       (snapshot.selected?.history ?? []).map(normalizeEvent),
     ) as readonly KataTaskEvent[],
     ...(selectedGraph
       ? {
-          selected_graph: immutableCopy(selectedGraph) as KataReachableGraphResponse,
+          selected_graph: freezeInPlace(selectedGraph) as KataReachableGraphResponse,
         }
       : {}),
   })
@@ -116,7 +127,7 @@ export function withPendingSelection(
     member_issue_uid_set: projection.member_issue_uid_set,
     selected_state: 'available',
     selected_revision: `"rev-${issue.revision}"`,
-    selected_detail: immutableCopy(detail) as KataTaskDetail,
+    selected_detail: freezeInPlace(detail) as KataTaskDetail,
     selected_recurrences: Object.freeze([]),
     selected_history: Object.freeze([]),
     selected_pending: true,
@@ -181,7 +192,7 @@ function normalizeGraph(
   }
 }
 
-// Keep in sync with markTransitiveBlockLayout in internal/daemon/handlers_graph.go.
+// Keep in sync with markTransitiveBlockLayout in internal/daemon/issueapi/handlers_graph.go.
 function markTransitiveBlockLayout(edges: KataReachableGraphEdge[]): void {
   const ids = new Map<string, number>()
   const idOf = (uid: string): number => {
@@ -366,6 +377,10 @@ function normalizeEvent(
     related_issue_uid: event.related_issue_uid,
     related_issue_short_id: event.related_issue_short_id,
     actor: event.actor,
+    ...(event.attributed_teammate === undefined
+      ? {}
+      : { attributed_teammate: event.attributed_teammate }),
+    ...(event.transcript_url === undefined ? {} : { transcript_url: event.transcript_url }),
     payload: parseEventPayload(event.payload),
     created_at: event.created_at,
   }
@@ -387,8 +402,8 @@ function normalizeSelectedDetail(
   selected: NonNullable<UISnapshot['selected']>,
   collection: readonly KataTaskSummary[],
 ): KataTaskDetail {
-  const issuesByUID = new Map(collection.map((issue) => [issue.uid, issue]))
-  const parent = selectedIssue.parent ? issuesByUID.get(selectedIssue.parent.uid) : undefined
+  const parentUID = selectedIssue.parent?.uid
+  const parent = parentUID ? collection.find((issue) => issue.uid === parentUID) : undefined
   return {
     issue: { ...selectedIssue, body: selectedIssue.body ?? '' },
     ...(selected.effective_close_event
@@ -408,6 +423,9 @@ function normalizeSelectedDetail(
         : { backlinks_truncated: comment.backlinks_truncated }),
       issue_id: comment.issue_id,
       author: comment.author,
+      ...(comment.attributed_teammate === undefined
+        ? {}
+        : { attributed_teammate: comment.attributed_teammate }),
       ...creationFields(comment),
       body: comment.body,
       created_at: comment.created_at,
@@ -420,8 +438,13 @@ function normalizeSelectedDetail(
         {
           id: link.id,
           project_id: selectedIssue.project_id,
-          from: linkEndpoint(link.from_issue_uid, link.from_qualified_id, link.from_status),
-          to: linkEndpoint(link.to_issue_uid, link.to_qualified_id, link.to_status),
+          from: linkEndpoint(
+            link.from_issue_uid,
+            link.from_qualified_id,
+            link.from_status,
+            link.from_title,
+          ),
+          to: linkEndpoint(link.to_issue_uid, link.to_qualified_id, link.to_status, link.to_title),
           type,
           author: link.author,
           created_at: link.created_at,
@@ -469,7 +492,7 @@ function normalizeIssue(
       issue.project_name || project?.name || projectNameFromQualifiedID(issue.qualified_id),
     scheduled_on_date: issue.scheduled_on_date,
     deadline_on_date: issue.deadline_on_date,
-    metadata: { ...issue.metadata },
+    metadata: immutableCopy(issue.metadata ?? {}),
     revision: issue.revision,
     content_revision: issue.content_revision,
     owner: issue.owner,
@@ -477,6 +500,7 @@ function normalizeIssue(
     author: issue.author,
     ...creationFields(issue),
     priority: issue.priority,
+    comment_count: issue.comment_count ?? 0,
     labels: [...(issue.labels ?? [])],
     blocks: [],
     blocked_by: [],
@@ -546,7 +570,12 @@ function linkPeer(uid: string, qualifiedID: string): KataLinkPeer {
   return { uid, short_id: separator === -1 ? qualifiedID : qualifiedID.slice(separator + 1) }
 }
 
-function linkEndpoint(uid: string, qualifiedID: string, status: string): KataTaskLink['from'] {
+function linkEndpoint(
+  uid: string,
+  qualifiedID: string,
+  status: string,
+  title: string | undefined,
+): KataTaskLink['from'] {
   if (status !== 'open' && status !== 'closed') {
     throw new Error(`Invalid Kata snapshot link endpoint status: ${status}`)
   }
@@ -555,6 +584,7 @@ function linkEndpoint(uid: string, qualifiedID: string, status: string): KataTas
     uid,
     short_id: separator === -1 ? qualifiedID : qualifiedID.slice(separator + 1),
     qualified_id: qualifiedID,
+    ...(title === undefined ? {} : { title }),
     status,
   }
 }
@@ -579,13 +609,52 @@ function normalizeClosedReason(value: string | undefined): KataTaskSummary['clos
 
 function immutableCopy<T>(value: T): Immutable<T> {
   if (Array.isArray(value)) {
-    return Object.freeze(value.map((item) => immutableCopy(item))) as Immutable<T>
+    const items: readonly unknown[] = value
+    const copy = new Array<unknown>(items.length)
+    for (let index = 0; index < items.length; index++) {
+      copy[index] = immutableCopy(items[index])
+    }
+    return Object.freeze(copy) as Immutable<T>
   }
   if (typeof value === 'object' && value !== null) {
-    const entries = Object.entries(value).map(([key, item]) => [key, immutableCopy(item)])
-    return Object.freeze(Object.fromEntries(entries)) as Immutable<T>
+    const record = value as Record<string, unknown>
+    const copy: Record<string, unknown> = {}
+    for (const key of Object.keys(record)) {
+      const copied = immutableCopy(record[key])
+      if (key === '__proto__') {
+        Object.defineProperty(copy, key, {
+          value: copied,
+          enumerable: true,
+          configurable: true,
+          writable: true,
+        })
+      } else {
+        copy[key] = copied
+      }
+    }
+    return Object.freeze(copy) as Immutable<T>
   }
   return value as Immutable<T>
+}
+
+// Freezes freshly allocated normalization output in place without allocating a
+// second copy of every record and array. Already-frozen subtrees (such as
+// immutableCopy(metadata)) are skipped in O(1).
+function freezeInPlace<T>(value: T): Immutable<T> {
+  if (typeof value !== 'object' || value === null || Object.isFrozen(value)) {
+    return value as Immutable<T>
+  }
+  if (Array.isArray(value)) {
+    for (let index = 0; index < value.length; index++) {
+      freezeInPlace(value[index])
+    }
+    return Object.freeze(value) as Immutable<T>
+  }
+  const record = value as Record<string, unknown>
+  for (const key of Object.keys(record)) {
+    freezeInPlace(record[key])
+  }
+  return Object.freeze(value) as Immutable<T>
 }
 
 function immutableSet<T>(values: readonly T[]): ReadonlySet<T> {

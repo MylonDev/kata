@@ -15,6 +15,7 @@ import (
 	"go.kenn.io/kata/internal/cron"
 	"go.kenn.io/kata/internal/db"
 	"go.kenn.io/kata/internal/testenv"
+	"go.kenn.io/kata/internal/tui/tuiclient"
 	katauid "go.kenn.io/kata/internal/uid"
 )
 
@@ -33,15 +34,22 @@ type cronWriteTestAPI struct {
 	shown         db.CronJob
 	showErr       error
 	issueUIDs     map[string]string
+	archives      []tuiclient.CronArchiveChange
+	archiveErr    error
 }
 
-func (a *cronWriteTestAPI) ShowCronJob(context.Context, int64, string) (db.CronJob, error) {
-	return a.shown, a.showErr
+func (a *cronWriteTestAPI) ShowCronJob(context.Context, int64, string) (tuiclient.CronJobRead, error) {
+	return tuiclient.CronJobRead{Job: a.shown}, a.showErr
 }
 
 func (a *cronWriteTestAPI) PutCronJob(_ context.Context, _ int64, uid string, w kataapi.PutCronJobBody) error {
 	a.puts = append(a.puts, cronPut{uid, w})
 	return a.nextPutError(kataapi.CronJobFrom(a.shown))
+}
+
+func (a *cronWriteTestAPI) ArchiveCronDefinition(_ context.Context, _ int64, change tuiclient.CronArchiveChange) error {
+	a.archives = append(a.archives, change)
+	return a.archiveErr
 }
 
 type workflowPut struct {
@@ -64,7 +72,7 @@ func (a *cronWriteTestAPI) nextPutError(current any) error {
 	}
 	err := a.putErrs[0]
 	a.putErrs = a.putErrs[1:]
-	var apiErr *APIError
+	var apiErr *tuiclient.APIError
 	if errors.As(err, &apiErr) && apiErr.Code == "cron_conflict" {
 		raw, marshalErr := json.Marshal(struct {
 			Current any `json:"current"`
@@ -77,12 +85,12 @@ func (a *cronWriteTestAPI) nextPutError(current any) error {
 	return err
 }
 
-func (a *cronWriteTestAPI) readIssue(_ context.Context, _ int64, ref string) (*IssueDetail, error) {
+func (a *cronWriteTestAPI) ReadIssue(_ context.Context, _ int64, ref string) (*tuiclient.IssueDetail, error) {
 	uid, ok := a.issueUIDs[ref]
 	if !ok {
-		return nil, &APIError{Status: http.StatusNotFound, Code: "not_found"}
+		return nil, &tuiclient.APIError{Status: http.StatusNotFound, Code: "not_found"}
 	}
-	return &IssueDetail{Issue: &Issue{UID: uid}}, nil
+	return &tuiclient.IssueDetail{Issue: &tuiclient.Issue{UID: uid}}, nil
 }
 
 func cronWriteFixture(t *testing.T) (Model, *cronWriteTestAPI) {
@@ -166,7 +174,7 @@ func TestCronCreateResendKeepsUID(t *testing.T) {
 
 func TestCronCtrlSSavesEditedJob(t *testing.T) {
 	env := testenv.New(t)
-	c := NewClient(env.URL, env.HTTP)
+	c := tuiclient.NewClient(env.URL, env.HTTP)
 	project, err := c.EnsureProject(t.Context(), "cron-save-example", "alice")
 	require.NoError(t, err)
 	rec := executeRecord(`{}`)
@@ -177,8 +185,9 @@ func TestCronCtrlSSavesEditedJob(t *testing.T) {
 	require.NoError(t, err)
 	_, err = env.DB.ExecContext(t.Context(), `UPDATE cron_jobs SET definition_json=? WHERE uid=?`, string(raw), rec.UID)
 	require.NoError(t, err)
-	rec, err = c.ShowCronJob(t.Context(), project.ID, rec.UID)
+	read, err := c.ShowCronJob(t.Context(), project.ID, rec.UID)
 	require.NoError(t, err)
+	rec = read.Job
 	m := cronFixture(t)
 	m.api, m.scope.projectID, m.list.actor = c, project.ID, "alice"
 	m.cron.form, err = cronFormFor(rec, nil)
@@ -188,7 +197,7 @@ func TestCronCtrlSSavesEditedJob(t *testing.T) {
 	require.Nil(t, refused)
 	unchanged, err := c.ShowCronJob(t.Context(), project.ID, rec.UID)
 	require.NoError(t, err)
-	require.Equal(t, rec.DefinitionEventUID, unchanged.DefinitionEventUID)
+	require.Equal(t, rec.DefinitionEventUID, unchanged.Job.DefinitionEventUID)
 	m.cron.form.val[cfCron] = "0 0 28 2 *"
 	m.cron.form.val[cfName] = "Renamed"
 	m, cmd := press(m, ctrlKey('s'))
@@ -197,9 +206,9 @@ func TestCronCtrlSSavesEditedJob(t *testing.T) {
 	}
 	saved, err := c.ShowCronJob(t.Context(), project.ID, rec.UID)
 	require.NoError(t, err)
-	require.Equal(t, "Renamed", saved.Name)
-	require.NotEqual(t, rec.DefinitionEventUID, saved.DefinitionEventUID)
-	require.Equal(t, "0 0 28 2 *", saved.Definition.Trigger.Cron)
+	require.Equal(t, "Renamed", saved.Job.Name)
+	require.NotEqual(t, rec.DefinitionEventUID, saved.Job.DefinitionEventUID)
+	require.Equal(t, "0 0 28 2 *", saved.Job.Definition.Trigger.Cron)
 	require.Nil(t, m.cron.form)
 }
 
@@ -242,7 +251,7 @@ func TestCronEditConflictKeepsDraftAndAppliesToCurrent(t *testing.T) {
 	api.shown.Definition.Enabled = false
 	api.shown.Definition.Trigger = cron.Trigger{Kind: "cron", Cron: "0 0 30 2 *"}
 	api.showErr = errors.New("current job must come from the conflict response")
-	api.putErrs = []error{&APIError{Status: http.StatusConflict, Code: "cron_conflict"}, nil}
+	api.putErrs = []error{&tuiclient.APIError{Status: http.StatusConflict, Code: "cron_conflict"}, nil}
 
 	m, cmd := press(m, ctrlKey('o'))
 	m = settle(t, m, cmd)
@@ -268,7 +277,7 @@ func TestCronConflictRefusesFutureVersion(t *testing.T) {
 	opened := m.cron.form.expected
 	api.shown.Definition.Version = 2
 	api.shown.DefinitionEventUID = "01ARZ3NDEKTSV4RRFFQ69G5FB8"
-	api.putErrs = []error{&APIError{Status: http.StatusConflict, Code: "cron_conflict"}}
+	api.putErrs = []error{&tuiclient.APIError{Status: http.StatusConflict, Code: "cron_conflict"}}
 	m, cmd := press(m, ctrlKey('o'))
 	m = settle(t, m, cmd)
 	require.NotNil(t, m.cron.form)
@@ -327,7 +336,7 @@ func TestCronEscAsksBeforeDiscardingADirtyDraft(t *testing.T) {
 
 func TestCronEditDefinitionRoundTripsThroughDaemon(t *testing.T) {
 	env := testenv.New(t)
-	c := NewClient(env.URL, env.HTTP)
+	c := tuiclient.NewClient(env.URL, env.HTTP)
 	project, err := c.EnsureProject(t.Context(), "cron-ui-example", "alice")
 	require.NoError(t, err)
 	const options = `{"future":{"keep":[1,2]},"big":12345678901234567890123,"exact":1.10}`
@@ -343,9 +352,9 @@ func TestCronEditDefinitionRoundTripsThroughDaemon(t *testing.T) {
 	m.api = c
 	m.list.actor = "alice"
 	m = sendRune(m, '2')
-	jobs, err := c.ListCronJobs(t.Context(), project.ID)
+	list, err := c.ListCronJobs(t.Context(), project.ID, false)
 	require.NoError(t, err)
-	m, _ = updateModel(m, cronLoadedMsg(cronData{conn: m.connGen, scope: m.scopeGen, jobs: jobs}))
+	m, _ = updateModel(m, cronLoadedMsg(cronData{conn: m.connGen, scope: m.scopeGen, jobs: list.Jobs}))
 
 	m, cmd := press(m, keyRune('e'))
 	m = settle(t, m, cmd)
@@ -355,8 +364,9 @@ func TestCronEditDefinitionRoundTripsThroughDaemon(t *testing.T) {
 	m = settle(t, m, cmd)
 	require.Nil(t, m.cron.form)
 
-	after, err := c.ShowCronJob(t.Context(), project.ID, jobUID)
+	read, err := c.ShowCronJob(t.Context(), project.ID, jobUID)
 	require.NoError(t, err)
+	after := read.Job
 	require.Equal(t, "Digest of the day", after.Definition.Issue.Title)
 	require.JSONEq(t, options, string(after.Definition.Options))
 	require.Contains(t, string(after.Definition.Options), "12345678901234567890123")
@@ -416,7 +426,7 @@ func TestCronFormTakesPaste(t *testing.T) {
 
 func TestCronEditShowsTheReasonWhenTheJobCannotBeRead(t *testing.T) {
 	m, api := cronWriteFixture(t)
-	api.showErr = &APIError{Status: http.StatusNotFound, Code: "not_found", Message: "cron not found"}
+	api.showErr = &tuiclient.APIError{Status: http.StatusNotFound, Code: "not_found", Message: "cron not found"}
 	m, cmd := press(m, keyRune('e'))
 	m = settle(t, m, cmd)
 	require.Nil(t, m.cron.form)
@@ -449,7 +459,7 @@ func TestCronConflictShowsCurrentDefinition(t *testing.T) {
 	api.shown.DefinitionEventUID = "01ARZ3NDEKTSV4RRFFQ69G5FB8"
 	api.shown.Definition.Action.Prompt = "Current prompt"
 	api.shown.Definition.Options = []byte(`{"current_option":12345678901234567890}`)
-	api.putErrs = []error{&APIError{Status: http.StatusConflict, Code: "cron_conflict"}}
+	api.putErrs = []error{&tuiclient.APIError{Status: http.StatusConflict, Code: "cron_conflict"}}
 	m, cmd := press(m, ctrlKey('o'))
 	m = settle(t, m, cmd)
 	require.Equal(t, "My draft", m.cron.form.val[cfTitle])
@@ -522,10 +532,10 @@ func TestCronTextFieldsUseExternalEditorWithoutChangingStoredText(t *testing.T) 
 func TestCronNativeCreateRefreshesParentActivity(t *testing.T) {
 	useInstantTicks(t)
 	env := testenv.New(t)
-	c := NewClient(env.URL, env.HTTP)
+	c := tuiclient.NewClient(env.URL, env.HTTP)
 	project, err := c.EnsureProject(t.Context(), "cron-parent-example", "alice")
 	require.NoError(t, err)
-	parent, err := c.CreateIssue(t.Context(), project.ID, CreateIssueBody{Title: "Parent", Actor: "alice"})
+	parent, err := c.CreateIssue(t.Context(), project.ID, tuiclient.CreateIssueBody{Title: "Parent", Actor: "alice"})
 	require.NoError(t, err)
 	m := newTestModel()
 	m.api, m.scope, m.list.actor = c, scope{projectID: project.ID}, "alice"
@@ -552,8 +562,9 @@ func TestCronNativeCreateRefreshesParentActivity(t *testing.T) {
 	require.NotNil(t, m.cron.form)
 	require.NotNil(t, m.cron.form.conflict)
 	require.Equal(t, f.uid, m.cron.form.conflict.UID)
-	jobs, err := c.ListCronJobs(t.Context(), project.ID)
+	list, err := c.ListCronJobs(t.Context(), project.ID, false)
 	require.NoError(t, err)
+	jobs := list.Jobs
 	require.Len(t, jobs, 1)
 	require.Equal(t, f.uid, jobs[0].UID)
 }

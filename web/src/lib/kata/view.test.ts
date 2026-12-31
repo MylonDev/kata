@@ -1,7 +1,34 @@
 import { describe, expect, test } from 'vitest'
 
-import { buildKataTaskView, httpURL } from './view'
+import parity from '../../../../internal/db/dbtest/testdata/ui_view_parity.json'
+
+import type { UISnapshot } from '../state/snapshot'
+import { buildKataTaskView, httpURL, newestTopLevel } from './view'
 import type { KataProjectSummary, KataTaskSummary } from './types'
+
+test('waits for the full Inbox when every task on the first page starts later', () => {
+  const page = {
+    collection: Array.from({ length: 2 }, (_, i) => ({
+      uid: String(i),
+      scheduled_on_date: '2099-01-01',
+      metadata: {},
+    })),
+    collection_links: [],
+  } as unknown as UISnapshot
+  expect(newestTopLevel(page, true)).toBeUndefined()
+  expect(newestTopLevel(page, false)?.collection).toHaveLength(2)
+})
+
+test('shows subtasks only when their parent is outside the view', () => {
+  const page = {
+    collection: Array.from({ length: 2 }, (_, i) => ({ uid: String(i), metadata: {} })),
+    collection_links: [
+      { type: 'parent', from_issue_uid: '0', to_status: 'open' },
+      { type: 'parent', from_issue_uid: '1', to_status: 'closed' },
+    ],
+  } as unknown as UISnapshot
+  expect(newestTopLevel(page, false)?.collection).toEqual(page.collection.slice(1))
+})
 
 const today = '2026-05-15'
 const fetchedAt = '2026-05-15T16:00:00.000Z'
@@ -118,6 +145,26 @@ describe('kata task view builder', () => {
         },
       ],
     })
+  })
+
+  test.each(parity.cases)('matches store view $view on $date for default open rows', (scenario) => {
+    const issues = parity.rows
+      .filter((row) => !('closed' in row && row.closed))
+      .map((row) => ({
+        ...issue(row.title, row.title, 'project-health', row.metadata),
+        ...('scheduled_on_date' in row ? { scheduled_on_date: row.scheduled_on_date } : {}),
+        ...('deadline_on_date' in row ? { deadline_on_date: row.deadline_on_date } : {}),
+      }))
+    const view = buildKataTaskView({
+      view: scenario.view as 'today' | 'delegated',
+      issues,
+      projects,
+      today: scenario.date,
+      fetched_at: fetchedAt,
+    })
+    expect(view.groups.flatMap((group) => group.issues.map((item) => item.title)).sort()).toEqual(
+      [...scenario.open].sort(),
+    )
   })
 
   test('sorts visible issues by priority before title', () => {

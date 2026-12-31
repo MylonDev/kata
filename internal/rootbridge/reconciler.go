@@ -25,7 +25,8 @@ type ReconcilerConfig struct {
 	Now             func() time.Time
 	ClaimStaleAfter time.Duration
 	RetryAt         func(db.ExternalRootBinding, time.Time) time.Time
-	DefaultTimezone string
+	// DefaultTimezone is read at each run. Nil means UTC.
+	DefaultTimezone func() string
 }
 
 // Reconciler synchronizes one durable external-root binding at a time.
@@ -123,7 +124,7 @@ func NewReconciler(store db.Storage, registry *Registry, config ReconcilerConfig
 		retryAt = func(_ db.ExternalRootBinding, now time.Time) time.Time { return now }
 	}
 	codecs := fieldCodecs
-	if strings.TrimSpace(config.DefaultTimezone) != "" {
+	if config.DefaultTimezone != nil {
 		codecs = fieldCodecsForTimezone(config.DefaultTimezone)
 	}
 	return &Reconciler{
@@ -144,6 +145,8 @@ type RunOptions struct {
 // Manual bypasses only the durable due time. ClaimToken enters with a claim
 // already committed by the caller, as required by the bind path.
 func (r *Reconciler) Run(ctx context.Context, bindingID int64, options RunOptions) (RunResult, error) {
+	// Reconciliation events describe connector actions, even when a request starts the run.
+	ctx = db.WithoutEventTeammate(ctx)
 	if strings.TrimSpace(options.ClaimToken) != "" {
 		return r.runClaimedByID(ctx, bindingID, options.ClaimToken, options.EventSink)
 	}
@@ -772,7 +775,7 @@ func (r *Reconciler) readCurrent(
 	snapshot.publishReady = descriptionSupportsPublishing(description)
 	snapshot.root, err = instance.Client.ReadRoot(ctx, connector.ReadRootParams{RootKey: binding.ExternalRootKey})
 	if err != nil {
-		if isMissingExternalRoot(err) {
+		if errors.Is(err, ErrExternalRootMissing) {
 			return snapshot, pauseRoot("external_root_missing", err)
 		}
 		return snapshot, err

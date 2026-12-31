@@ -7,15 +7,16 @@ import (
 	"github.com/stretchr/testify/require"
 	"go.kenn.io/kata/internal/db"
 	"go.kenn.io/kata/internal/db/pgstore"
-	"go.kenn.io/kata/internal/testenv"
+	"go.kenn.io/kata/internal/testenv/pgenv"
 )
 
 func TestEventResolvedIssueIndexMigrationUpgradesVersion42(t *testing.T) {
 	if testing.Short() {
 		t.Skip("requires PostgreSQL")
 	}
+	pgstore.ParallelTestSlot(t)
 	ctx := t.Context()
-	dsn, cleanup := testenv.NewPostgresContainer(t, ctx)
+	dsn, cleanup := pgenv.NewPostgresContainer(t, ctx)
 	t.Cleanup(cleanup)
 	store, err := pgstore.OpenWithConfig(ctx, dsn, pgstore.Config{Schema: "history_upgrade", SchemaMode: pgstore.SchemaModeBootstrap})
 	require.NoError(t, err)
@@ -28,8 +29,9 @@ func TestEventResolvedIssueIndexMigrationUpgradesVersion42(t *testing.T) {
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = admin.Close() })
 	dropLaterReadyAndEventIndexes(ctx, t, admin, "history_upgrade")
-	_, err = admin.ExecContext(ctx, `DROP INDEX IF EXISTS history_upgrade.idx_events_resolved_issue_uid; DROP INDEX IF EXISTS history_upgrade.idx_events_reset_from; DROP INDEX IF EXISTS history_upgrade.idx_issues_uid_prefix; DROP INDEX IF EXISTS history_upgrade.idx_issues_project_uid_prefix; UPDATE history_upgrade.meta SET value='42' WHERE key='schema_version'`)
+	_, err = admin.ExecContext(ctx, `DROP INDEX IF EXISTS history_upgrade.idx_events_resolved_issue_uid; DROP INDEX IF EXISTS history_upgrade.idx_events_reset_from; DROP INDEX IF EXISTS history_upgrade.idx_issues_uid_prefix; DROP INDEX IF EXISTS history_upgrade.idx_issues_project_uid_prefix`)
 	require.NoError(t, err)
+	stampSchemaVersion(ctx, t, admin, "history_upgrade", "42")
 	upgraded, err := pgstore.OpenWithConfig(ctx, dsn, pgstore.Config{Schema: "history_upgrade", SchemaMode: pgstore.SchemaModeBootstrap})
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = upgraded.Close() })

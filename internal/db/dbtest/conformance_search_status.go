@@ -15,7 +15,7 @@ import (
 // exact expires-on instant ClaimOwner recorded for the issue.
 func checkSearchRoundTripsAssignmentExpiry(t *testing.T, store db.Storage) error {
 	ctx := t.Context()
-	fixture, err := createIssueFixture(ctx, store, "search-expiry-project", "searchable timed assignment", "operator", nil)
+	fixture, err := CreateIssueFixture(ctx, store, "search-expiry-project", "searchable timed assignment", "operator", nil)
 	require.NoError(t, err)
 	now := time.Date(2026, time.September, 17, 12, 0, 0, 0, time.UTC)
 	claimed, err := store.ClaimOwner(ctx, db.ClaimOwnerParams{
@@ -64,7 +64,7 @@ func checkSearchStatus(t *testing.T, store db.Storage) error {
 			require.NoError(t, err)
 		}
 		if deleted {
-			_, _, _, err := store.SoftDeleteIssue(ctx, issue.ID, "tester")
+			_, _, _, err := store.SoftDeleteIssue(ctx, issue.ID, "tester", "")
 			require.NoError(t, err)
 		}
 		return issue

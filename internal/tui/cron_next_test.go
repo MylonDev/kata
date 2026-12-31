@@ -2,6 +2,7 @@ package tui
 
 import (
 	"context"
+	"errors"
 	"testing"
 	"time"
 
@@ -9,7 +10,10 @@ import (
 	"github.com/charmbracelet/x/ansi"
 	"github.com/stretchr/testify/require"
 	"go.kenn.io/kata/internal/cron"
+	"go.kenn.io/kata/internal/db"
 	"go.kenn.io/kata/internal/testenv"
+	"go.kenn.io/kata/internal/tui/schedtext"
+	"go.kenn.io/kata/internal/tui/tuiclient"
 	"go.kenn.io/kata/pkg/client/generated"
 )
 
@@ -38,6 +42,8 @@ func nextRunsDetailParent(t *testing.T, now string, edit func(*generated.CronJob
 	m.cron.data.jobs[0].Definition = def
 	if progress != nil {
 		m.cron.data.progress = map[string]cron.RecurringProgress{nextJobUID: *progress}
+	}
+	if progress != nil || !parentOpen {
 		m.cron.data.parentOpen = map[string]bool{nextParentUID: parentOpen}
 	}
 	m = sendKey(m, tea.KeyEnter)
@@ -118,6 +124,12 @@ func TestCronJobDetailAdapterTriggerTimes(t *testing.T) {
 	}, nil)
 	require.NotContains(t, got, "Triggers:")
 	require.NotContains(t, got, "Next:")
+	got = nextRunsDetail(t, "2026-06-01T05:00:00Z", func(d *generated.CronJobDefinitionResponse) {
+		d.Trigger = generated.TriggerResponse{Kind: "interval", IntervalSeconds: new(int64(3600))}
+		d.Enabled = false
+	}, nil)
+	require.NotContains(t, got, "Triggers:")
+	require.NotContains(t, got, "Next:")
 }
 
 func TestCronJobDetailPausedJobHasNoNextRuns(t *testing.T) {
@@ -130,6 +142,12 @@ func TestCronJobDetailPausedJobHasNoNextRuns(t *testing.T) {
 	require.Regexp(t, `Next:\s+none while paused`, got)
 
 	got = nextRunsDetail(t, "2026-06-01T05:00:00Z", func(d *generated.CronJobDefinitionResponse) { d.Enabled = false }, nil)
+	require.Regexp(t, `Triggers:\s+none while paused`, got)
+
+	got = nextRunsDetail(t, "2026-06-01T05:00:00Z", func(d *generated.CronJobDefinitionResponse) {
+		d.Trigger = generated.TriggerResponse{Kind: "cron", Cron: new("0 0 30 2 *")}
+		d.Enabled = false
+	}, nil)
 	require.Regexp(t, `Triggers:\s+none while paused`, got)
 
 	for _, native := range []bool{false, true} {
@@ -151,6 +169,8 @@ func TestCronJobDetailNativeClosedParentHasNoNextRuns(t *testing.T) {
 	got := nextRunsDetailParent(t, "2026-06-01T05:00:00Z", nativeNotify(generated.TriggerResponse{Kind: "cron", Cron: new("0 7 * * *")}), &progress, false)
 	require.Regexp(t, `Next:\s+none while the parent is closed`, got)
 	require.NotContains(t, got, "2026-06-02 07:00")
+	got = nextRunsDetailParent(t, "2026-06-01T05:00:00Z", nativeNotify(generated.TriggerResponse{Kind: "cron", Cron: new("0 7 * * *")}), nil, false)
+	require.Regexp(t, `Next:\s+unavailable`, got)
 }
 
 func TestCronJobDetailAdapterCronUsesOwnGrammar(t *testing.T) {
@@ -163,6 +183,25 @@ func TestCronJobDetailAdapterCronUsesOwnGrammar(t *testing.T) {
 	}, nil)
 	require.NotContains(t, got, "Triggers:")
 	require.NotContains(t, got, "unavailable")
+}
+
+func TestCronJobDetailLocalCron(t *testing.T) {
+	previous := time.Local
+	time.Local = time.FixedZone("adapter", -4*3600)
+	t.Cleanup(func() { time.Local = previous })
+	progress := cron.RecurringProgress{Version: 1, Anchor: time.Date(2026, 6, 1, 0, 0, 0, 0, time.UTC), Through: time.Date(2026, 6, 1, 0, 0, 0, 0, time.UTC)}
+	got := nextRunsDetail(t, "2026-06-01T05:00:00Z", nativeNotify(generated.TriggerResponse{Kind: "cron", Cron: new("0 9 * * *"), Timezone: new("Local")}), &progress)
+	require.Regexp(t, `Next:\s+2026-06-01 09:00 UTC`, got)
+	require.Contains(t, got, "2026-06-02 09:00 UTC")
+	require.Contains(t, got, "2026-06-03 09:00 UTC")
+	got = nextRunsDetail(t, "2026-06-01T05:00:00Z", func(d *generated.CronJobDefinitionResponse) {
+		d.Trigger = generated.TriggerResponse{Kind: "cron", Cron: new("TZ=Local 0 9 * * *")}
+	}, nil)
+	require.Regexp(t, `Triggers:\s+unavailable`, got)
+	got = nextRunsDetail(t, "2026-06-01T05:00:00Z", func(d *generated.CronJobDefinitionResponse) {
+		d.Trigger = generated.TriggerResponse{Kind: "cron", Cron: new("0 9 * * *")}
+	}, nil)
+	require.Regexp(t, `Triggers:\s+unavailable`, got)
 }
 
 func TestCronScheduleNamesDeadlineLead(t *testing.T) {
@@ -180,10 +219,10 @@ func TestCronScheduleNamesDeadlineLead(t *testing.T) {
 		{1, "1 second"},
 	} {
 		t.Run(tc.want, func(t *testing.T) {
-			require.Equal(t, "issue-deadline, "+tc.want+" before", cronSchedule(generated.TriggerResponse{Kind: "issue-deadline", LeadSeconds: &tc.seconds}))
+			require.Equal(t, "issue-deadline, "+tc.want+" before", schedtext.Cron(generated.TriggerResponse{Kind: "issue-deadline", LeadSeconds: &tc.seconds}))
 		})
 	}
-	require.Equal(t, "issue-deadline", cronSchedule(generated.TriggerResponse{Kind: "issue-deadline"}))
+	require.Equal(t, "issue-deadline", schedtext.Cron(generated.TriggerResponse{Kind: "issue-deadline"}))
 }
 
 type cronProgressTestAPI struct {
@@ -192,9 +231,9 @@ type cronProgressTestAPI struct {
 	parents  []string
 }
 
-func (a *cronProgressTestAPI) readCronParent(_ context.Context, _ int64, parent string) (cronParent, error) {
+func (a *cronProgressTestAPI) ReadCronParent(_ context.Context, _ int64, parent string) (tuiclient.CronParent, error) {
 	a.parents = append(a.parents, parent)
-	return cronParent{open: true, progress: a.progress}, nil
+	return tuiclient.CronParent{Open: true, Progress: a.progress}, nil
 }
 
 func TestCronLoadReadsProgressOncePerParent(t *testing.T) {
@@ -247,89 +286,15 @@ func TestCronLoadReadsProgressOncePerParent(t *testing.T) {
 	}
 }
 
-func TestCronClientReportsClosedParent(t *testing.T) {
-	for _, deletedParent := range []bool{false, true} {
-		t.Run(map[bool]string{false: "closed", true: "deleted"}[deletedParent], func(t *testing.T) {
-			env := testenv.New(t)
-			c := NewClient(env.URL, env.HTTP)
-			ctx := t.Context()
-			project, err := c.EnsureProject(ctx, "cron-progress-example", "worker")
-			require.NoError(t, err)
-			parent, err := c.CreateIssue(ctx, project.ID, CreateIssueBody{Title: "Recurring parent", Actor: "worker"})
-			require.NoError(t, err)
-			client, err := c.generatedClient()
-			require.NoError(t, err)
-			created, err := client.CreateCronJobWithResponse(ctx, &generated.CreateCronJobRequestOptions{
-				PathParams: &generated.CreateCronJobPath{ProjectID: project.ID},
-				Body: &generated.CreateCronJobBody{
-					Actor: new("worker"), Name: "Review service",
-					Definition: generated.CronJobDefinition{
-						Version: 1, Kind: "job", Enabled: true,
-						Trigger: generated.Trigger{Kind: "interval", IntervalSeconds: new(int64(3600))},
-						Action:  generated.Action{Kind: "notify", Recipient: new("current-owner-or-author")},
-						Issue:   &generated.IssuePolicy{Kind: "per-run", ParentUID: &parent.Issue.UID, Title: new("Review")},
-						Overlap: "allow", Catchup: "all",
-					},
-				},
-			})
-			require.NoError(t, err)
-			require.Equal(t, 201, created.HTTPResponse.StatusCode, string(created.Body))
-			jobs, err := c.ListCronJobs(ctx, project.ID)
-			require.NoError(t, err)
-			require.Len(t, jobs, 1)
-
-			state, err := c.readCronParent(ctx, project.ID, parent.Issue.UID)
-			require.NoError(t, err)
-			require.True(t, state.open)
-			require.Contains(t, state.progress, jobs[0].UID)
-			got := state.progress[jobs[0].UID]
-			require.Equal(t, 1, got.Version)
-			require.False(t, got.Anchor.IsZero())
-			require.NoError(t, got.Validate())
-
-			if deletedParent {
-				deleted, err := client.DeleteIssueWithResponse(ctx, &generated.DeleteIssueRequestOptions{
-					PathParams: &generated.DeleteIssuePath{ProjectID: project.ID, Ref: parent.Issue.UID},
-					Body:       &generated.DeleteIssueBody{Actor: "worker"},
-					Header:     &generated.DeleteIssueHeaders{XKataConfirm: new("DELETE " + project.Name + "#" + parent.Issue.ShortID)},
-				})
-				require.NoError(t, err)
-				require.Equal(t, 200, deleted.HTTPResponse.StatusCode, string(deleted.Body))
-			} else {
-				_, err = c.Close(ctx, project.ID, parent.Issue.UID, "worker")
-				require.NoError(t, err)
-			}
-
-			state, err = c.readCronParent(ctx, project.ID, parent.Issue.UID)
-			require.NoError(t, err)
-			require.False(t, state.open)
-		})
-	}
-}
-
-func TestCronProgressSkipsOneCorruptEntry(t *testing.T) {
-	good := map[string]any{"version": 1, "anchor": "2026-06-01T00:00:00Z", "through": "2026-06-01T00:00:00Z"}
-	got := cronProgressFromMetadata(map[string]any{
-		"cron.progress." + nextJobUID: good,
-		"cron.progress.BROKEN":        map[string]any{"version": "one", "anchor": 12},
-		"cron.progress.UNKNOWN":       map[string]any{"version": 1, "anchor": "2026-06-01T00:00:00Z", "through": "2026-06-01T00:00:00Z", "future": true},
-		"cron.progress.NEWER":         map[string]any{"version": 2, "anchor": "2026-06-01T00:00:00Z", "through": "2026-06-01T00:00:00Z"},
-		"cron.occurrence":             "ignored",
-	})
-	require.Len(t, got, 1, "a corrupt checkpoint hides only its own job")
-	require.Contains(t, got, nextJobUID)
-	require.Equal(t, 1, got[nextJobUID].Version)
-}
-
 func TestCronProjectArchiveAndRestoreTogglesNextRuns(t *testing.T) {
 	env := testenv.New(t)
-	c := NewClient(env.URL, env.HTTP)
+	c := tuiclient.NewClient(env.URL, env.HTTP)
 	ctx := t.Context()
 	project, err := c.EnsureProject(ctx, "cron-archive-example", "worker")
 	require.NoError(t, err)
-	parent, err := c.CreateIssue(ctx, project.ID, CreateIssueBody{Title: "Recurring parent", Actor: "worker"})
+	parent, err := c.CreateIssue(ctx, project.ID, tuiclient.CreateIssueBody{Title: "Recurring parent", Actor: "worker"})
 	require.NoError(t, err)
-	client, err := c.generatedClient()
+	client, err := c.GeneratedClient()
 	require.NoError(t, err)
 	created, err := client.CreateCronJobWithResponse(ctx, &generated.CreateCronJobRequestOptions{
 		PathParams: &generated.CreateCronJobPath{ProjectID: project.ID},
@@ -434,4 +399,88 @@ func TestCronReloadsWhenNativeParentChanges(t *testing.T) {
 			require.Len(t, api.parents, tc.want)
 		})
 	}
+}
+
+// cronFlakyParentAPI fails reads of the parents in failing.
+type cronFlakyParentAPI struct {
+	cronReadTestAPI
+	failing map[string]bool
+	reads   int
+}
+
+func (a *cronFlakyParentAPI) ReadCronParent(_ context.Context, _ int64, parent string) (tuiclient.CronParent, error) {
+	a.reads++
+	if a.failing[parent] {
+		return tuiclient.CronParent{}, errors.New("parent read failed")
+	}
+	return tuiclient.CronParent{Open: true, Progress: map[string]cron.RecurringProgress{}}, nil
+}
+
+// One failed parent read leaves only that parent unknown, and the next refresh
+// reads parents again instead of keeping the gap.
+func TestCronParentReadFailureIsPartialAndRetried(t *testing.T) {
+	m := cronFixture(t)
+	m.sseCh = nil
+	healthy := m.cron.data.jobs[0]
+	nativeNotify(generated.TriggerResponse{Kind: "cron", Cron: new("0 7 * * *")})(&healthy.Definition)
+	broken := healthy
+	broken.UID = "01ARZ3NDEKTSV4RRFFQ69G5FBA"
+	broken.Definition.Issue = &generated.IssuePolicyResponse{Kind: "per-run", ParentUID: new("01ARZ3NDEKTSV4RRFFQ69G5FBC"), Title: new("Other")}
+	api := &cronFlakyParentAPI{failing: map[string]bool{"01ARZ3NDEKTSV4RRFFQ69G5FBC": true}}
+	api.data = *m.cron.data
+	api.data.jobs = []generated.CronJob{healthy, broken}
+	m.api = api
+	m, _ = updateModel(m, m.fetchCron()())
+	require.Equal(t, map[string]bool{nextParentUID: true}, m.cron.data.parentOpen, "the healthy parent stays known")
+	require.True(t, m.cron.data.parentsIncomplete)
+
+	api.failing = nil
+	api.reads = 0
+	m, _ = updateModel(m, m.fetchCron()())
+	require.Equal(t, 2, api.reads, "an incomplete cache is read again")
+	require.False(t, m.cron.data.parentsIncomplete)
+}
+
+// A failed job read keeps the old jobs and cutoffs on screen, and the next
+// successful refresh rebuilds the parents it could not read.
+func TestCronJobsReadFailureRetriesParents(t *testing.T) {
+	m := cronFixture(t)
+	m.sseCh = nil
+	job := m.cron.data.jobs[0]
+	nativeNotify(generated.TriggerResponse{Kind: "cron", Cron: new("0 7 * * *")})(&job.Definition)
+	api := &cronFlakyParentAPI{}
+	api.data = *m.cron.data
+	api.data.jobs = []generated.CronJob{job}
+	api.data.passovers = map[string]*db.CronPassoverState{job.UID: {Through: snapshotFixedNow}}
+	m.api = api
+	m, _ = updateModel(m, m.fetchCron()())
+	require.Equal(t, map[string]bool{nextParentUID: true}, m.cron.data.parentOpen)
+
+	api.data.jobsErr = errors.New("jobs unavailable")
+	m.cron.events++
+	m, _ = updateModel(m, m.fetchCron()())
+	require.Len(t, m.cron.data.jobs, 1)
+	require.Contains(t, m.cron.data.passovers, job.UID, "cutoffs stay with the jobs they belong to")
+	require.True(t, m.cron.data.parentsIncomplete)
+
+	api.data.jobsErr = nil
+	api.reads = 0
+	m, _ = updateModel(m, m.fetchCron()())
+	require.Equal(t, 1, api.reads)
+	require.Equal(t, map[string]bool{nextParentUID: true}, m.cron.data.parentOpen)
+}
+
+// A cron change that arrives while the first load is in flight still marks
+// the data stale, and unrelated project events do not.
+func TestCronEventsCountBeforeFirstLoad(t *testing.T) {
+	m := newTestModel()
+	m.sseCh = nil
+	m.scope.projectID = 7
+	before := m.cron.events
+	m, _ = updateModel(m, eventReceivedMsg{eventType: "comment.created", projectID: 7})
+	require.Equal(t, before, m.cron.events)
+	for _, eventType := range []string{"cron.job.updated", "project.metadata_updated"} {
+		m, _ = updateModel(m, eventReceivedMsg{eventType: eventType, projectID: 7})
+	}
+	require.Equal(t, before+2, m.cron.events)
 }

@@ -4,6 +4,7 @@ import (
 	"context"
 	"os"
 	"path/filepath"
+	"runtime"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -182,11 +183,20 @@ func TestNormalizeRemoteURL(t *testing.T) {
 		// Percent-encoded paths (Azure DevOps, spaces in org/project names)
 		{"rtstnz@vs-ssh.visualstudio.com:v3/rtstnz/AI%20Experiments/AI%20Experiments", "vs-ssh.visualstudio.com/v3/rtstnz/AI-Experiments/AI-Experiments"},
 		{"https://dev.azure.com/org/My%20Project/_git/My%20Repo.git", "dev.azure.com/org/My-Project/_git/My-Repo"},
+		{"https://dev.azure.com/org/R%26D/_git/tool", "dev.azure.com/org/R&D/_git/tool"},
+		{"git@ssh.dev.azure.com:v3/org/R&D/tool", "ssh.dev.azure.com/v3/org/R&D/tool"},
+		{"https://dev.azure.com/org/Web%20%28Legacy%29/_git/tool", "dev.azure.com/org/Web-(Legacy)/_git/tool"},
+		{"git@ssh.dev.azure.com:v3/org/Web%20(Legacy)/tool", "ssh.dev.azure.com/v3/org/Web-(Legacy)/tool"},
+		{"git@git.sr.ht:~someone/tool", "git.sr.ht/~someone/tool"},
+		{"https://dev.azure.com/org/Caf%C3%A9/_git/tool", "dev.azure.com/org/Caf\u00e9/_git/tool"},
+		// Same look, different bytes: a different path on the server.
+		{"https://dev.azure.com/org/Cafe%CC%81/_git/tool", "dev.azure.com/org/Cafe\u0301/_git/tool"},
 	}
 	for _, tc := range cases {
 		got, err := config.NormalizeRemoteURL(tc.in)
 		require.NoError(t, err, tc.in)
 		assert.Equal(t, tc.want, got, tc.in)
+		assert.NoError(t, config.ValidateIdentity(got), tc.in)
 	}
 }
 
@@ -209,6 +219,32 @@ func TestComputeAliasIdentity_RespectsCanceledContext(t *testing.T) {
 	_, err := config.ComputeAliasIdentity(ctx, config.DiscoveredPaths{GitRoot: dir})
 	require.Error(t, err)
 	assert.ErrorIs(t, err, context.Canceled)
+}
+
+func TestDeriveProjectName_GitWithoutRemoteReplacesHash(t *testing.T) {
+	parent := t.TempDir()
+	testfix.RunGit(t, parent, "init", "c#")
+	name, err := config.DeriveProjectName(t.Context(), config.DiscoveredPaths{GitRoot: filepath.Join(parent, "c#")})
+	require.NoError(t, err)
+	assert.Equal(t, "c_", name)
+}
+
+func TestLocalOriginUsesCheckout(t *testing.T) {
+	for _, origin := range []string{t.TempDir(), "../source", "source", "file:///repos/source", "/tmp/a:b"} {
+		t.Run(origin, func(t *testing.T) {
+			dir := testfix.InitGitRepo(t)
+			testfix.RunGit(t, dir, "remote", "add", "origin", origin)
+			paths := config.DiscoveredPaths{GitRoot: dir}
+
+			alias, err := config.ComputeAliasIdentity(t.Context(), paths)
+			require.NoError(t, err)
+			assert.Equal(t, "local://"+dir, alias.Identity)
+			assert.Equal(t, "local", alias.Kind)
+			name, err := config.DeriveProjectName(t.Context(), paths)
+			require.NoError(t, err)
+			assert.Equal(t, filepath.Base(dir), name)
+		})
+	}
 }
 
 func TestComputeAliasIdentity_GitNoRemote(t *testing.T) {
@@ -246,6 +282,9 @@ func TestValidateIdentity(t *testing.T) {
 		{"  spaces in middle  ", false, "whitespace"},
 		{"has space", false, "whitespace"},
 		{"https://u:p@host/x", false, "credential"},
+		{"u:p@host/x", false, "disallowed"},
+		{"host/a$(id)", false, "disallowed"},
+		{"host/a\u202eb", false, "disallowed"}, // bidi override
 	}
 	for _, tc := range cases {
 		err := config.ValidateIdentity(tc.in)
@@ -403,5 +442,30 @@ func TestValidateAliasInfo(t *testing.T) {
 			require.Error(t, err)
 			assert.Contains(t, err.Error(), tc.hint)
 		})
+	}
+}
+
+func TestLocalNameCandidates(t *testing.T) {
+	root := filepath.Join(string(filepath.Separator), "t", "work", "api")
+	assert.Equal(t, []string{"api", "work-api", "t-work-api"}, config.LocalNameCandidates(root))
+	filesystemRoot := filepath.VolumeName(root) + string(filepath.Separator)
+	assert.Equal(t, []string{filepath.Base(filepath.Clean(filesystemRoot))}, config.LocalNameCandidates(filesystemRoot))
+
+	if runtime.GOOS != "windows" {
+		assert.Equal(t, []string{"service\\api", "t-service\\api"}, config.LocalNameCandidates(`/t/service\api`))
+		assert.Equal(t, []string{"api", "work-api", "t-work-api"}, config.LocalNameCandidates("/t/ work / api "))
+	}
+
+	hashRoot := filepath.Join(string(filepath.Separator), "fix-#12", "c#")
+	assert.Equal(t, []string{"c_", "fix-_12-c_"}, config.LocalNameCandidates(hashRoot))
+	assert.Equal(t, []string{"_12"}, config.LocalNameCandidates("#12"))
+
+	controlRoot := filepath.Join(string(filepath.Separator), "work\nspace", "api")
+	candidates := config.LocalNameCandidates(controlRoot)
+	require.GreaterOrEqual(t, len(candidates), 2)
+	assert.Equal(t, "api", candidates[0])
+	assert.Equal(t, "work-space-api", candidates[1])
+	for _, candidate := range candidates {
+		assert.NoError(t, config.ValidateProjectName(candidate))
 	}
 }

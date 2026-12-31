@@ -11,6 +11,7 @@ import (
 	"github.com/charmbracelet/x/ansi"
 	"github.com/mattn/go-runewidth"
 	"go.kenn.io/kata/internal/textsafe"
+	"go.kenn.io/kata/internal/tui/tuiclient"
 )
 
 // viewChrome carries the cross-cutting render inputs that lm.View
@@ -46,6 +47,9 @@ type viewChrome struct {
 	moveStep      moveStep         // the Move form step, for its footer
 	deleteHidden  bool             // the connected credentials cannot delete
 	moveHidden    bool             // move is not on offer (credentials, saved context, or a pending lookup)
+	writesHidden  bool             // the connected credentials cannot write
+	daemonSearch  daemonSearchHint // the search bar can ask the daemon (one project in scope)
+	statusOnInfo  bool             // the info line draws the list's status (full list, or split with list focus)
 }
 
 // View renders the list under the M3.5 chrome layer:
@@ -65,7 +69,8 @@ func (lm listModel) View(width, height int, chrome viewChrome) string {
 		return lm.renderTinyFallback(width, height, chrome)
 	}
 	title := renderTitleBar(width, chrome.scope, chrome.version, chrome.daemon)
-	stats := renderStatsLine(width, lm.issueCounts(), lm.filter, chrome.input)
+	chrome.statusOnInfo = true
+	stats := renderStatsLine(width, lm.issueCounts(), lm.filter, chrome.input, lm.statsNote(chrome))
 	helpRows := listHelpRows(lm, chrome)
 	footerLines := helpLines(helpRows, width)
 	footer := renderFooterHelpTable(helpRows, width)
@@ -95,8 +100,17 @@ func (lm listModel) View(width, height int, chrome viewChrome) string {
 // title-bar / info-line / footer are composed by renderSplit, not
 // here — this returns just the body region.
 func (lm listModel) ViewBody(width, bodyRows int, chrome viewChrome) string {
-	return renderStatsLine(width, lm.issueCounts(), lm.filter, chrome.input) + "\n" +
+	return renderStatsLine(width, lm.issueCounts(), lm.filter, chrome.input, lm.statsNote(chrome)) + "\n" +
 		lm.renderBodyArea(width, bodyRows-1, chrome)
+}
+
+// statsNote is the daemon-search note for the stats line. A failure before
+// any answer is left off while the info line draws that failure in full.
+func (lm listModel) statsNote(chrome viewChrome) string {
+	if chrome.statusOnInfo && lm.ranked.err != nil && !lm.rankedShown() && lm.status == searchFailedStatus(lm.ranked.err) {
+		return ""
+	}
+	return lm.rankedNote()
 }
 
 // listMinHeight is the smallest height for the full list chrome.
@@ -126,7 +140,7 @@ func (lm listModel) renderTinyFallback(width, height int, chrome viewChrome) str
 	if height <= 1 {
 		return title
 	}
-	rows := []string{title, renderStatsLine(width, lm.issueCounts(), lm.filter, chrome.input)}
+	rows := []string{title, renderStatsLine(width, lm.issueCounts(), lm.filter, chrome.input, lm.rankedNote())}
 	if height > 2 {
 		rows = append(rows, lm.renderBodyArea(width, height-2, chrome))
 	}
@@ -148,7 +162,7 @@ func (lm listModel) renderBodyArea(width, bodyRows int, chrome viewChrome) strin
 	case lm.loading:
 		body = statusStyle.Render("loading…")
 	case lm.err != nil:
-		body = errorStyle.Render(lm.err.Error())
+		body = errorStyle.Render(sanitizeProse(lm.err.Error()))
 	default:
 		body = lm.renderBody(width, bodyRows-1 /* header */, chrome)
 	}
@@ -162,19 +176,22 @@ func (lm listModel) renderBodyArea(width, bodyRows int, chrome viewChrome) strin
 	return strings.Join(rendered, "\n")
 }
 
-// renderTitleBar formats the top brand strip:
-//
-//	Project: {name}                         kata カタ · vX.Y.Z
-//
-// Project context lives on the left because it's what the user is
-// actually working in; brand + version are window-chrome and pin to
-// the right. `カタ` is katakana for "form/pattern" — the romaji
-// disambiguator for the brand vs. a project that happens to also be
-// named "kata". All-projects scope and the empty-scope hint render
-// in the project slot so the left side is never blank.
+// renderTitleBar is the shared navigation header for issue browsing.
 func renderTitleBar(width int, sc scope, version string, daemon ...string) string {
-	left := titleBarLeft(sc)
-	right := titleBarRight(version, firstDaemonLabel(daemon))
+	return renderTabHeader(width, cronKata, sc, version, firstDaemonLabel(daemon))
+}
+
+// Navigation has priority on small terminals; project and daemon context use
+// the remaining right-hand space instead of occupying a permanent status row.
+func renderTabHeader(width, tab int, sc scope, version, daemon string) string {
+	left := cronTabs(tab)
+	right := titleBarLeft(sc)
+	if clean := sanitizeForLine(daemon); clean != "" {
+		right += " · Daemon: " + clean
+	}
+	if version != "" {
+		right += " · " + sanitizeForLine(version)
+	}
 	body := padLeftRightInside(left, right, titleBarInnerWidth(width))
 	return titleBarStyle.Render(body)
 }
@@ -202,24 +219,6 @@ func titleBarLeft(sc scope) string {
 	return "Project: " + clean
 }
 
-// titleBarRight is the brand + version cluster pinned to the right
-// of the title bar. Version is omitted (gracefully) on builds that
-// didn't stamp it so the right side is just the brand.
-func titleBarRight(version, daemon string) string {
-	parts := []string{}
-	cleanDaemon := sanitizeForLine(daemon)
-	if cleanDaemon != "" {
-		parts = append(parts, "Daemon: "+cleanDaemon)
-	}
-	brand := "kata カタ"
-	if version == "" {
-		parts = append(parts, brand)
-		return strings.Join(parts, " · ")
-	}
-	parts = append(parts, brand, version)
-	return strings.Join(parts, " · ")
-}
-
 func firstDaemonLabel(labels []string) string {
 	if len(labels) == 0 {
 		return ""
@@ -241,7 +240,7 @@ func titleBarInnerWidth(width int) int {
 // SSE state and the actor used to live here in M1; both are gone
 // (SSE surfaces as a flash on the info line when degraded; actor
 // stays in lm.actor for mutation dispatch but isn't surfaced).
-func renderStatsLine(width int, c issueCounts, f ListFilter, input inputState) string {
+func renderStatsLine(width int, c issueCounts, f tuiclient.ListFilter, input inputState, note string) string {
 	left := "/ search"
 	if f.Search != "" {
 		left = "/" + sanitizeForLine(f.Search)
@@ -254,17 +253,30 @@ func renderStatsLine(width int, c issueCounts, f ListFilter, input inputState) s
 	if chips := renderChips(f); chips != "" {
 		right += " · " + chips
 	}
+	if note != "" {
+		right = note + " · " + right
+	}
 	body := padLeftRightInside(left, right, titleBarInnerWidth(width))
 	return statsLineStyle.Render(body)
 }
 
 // statsCountsText reads the open/closed/all counts from issueCounts
-// and renders them as `open: N · closed: N · all: N`. Empty issues
-// renders as "no issues" so the line never goes blank when the user
-// has the empty-state hint visible.
+// and labels counts from a truncated working set as loaded. A complete
+// empty list renders as "no issues" instead of a blank stats line, while
+// an initial load or failed load with no rows shows its state instead.
 func statsCountsText(c issueCounts) string {
 	if c.all == 0 {
-		return "no issues"
+		switch {
+		case c.loading:
+			return "loading…"
+		case c.failed:
+			return "issues not loaded"
+		default:
+			return "no issues"
+		}
+	}
+	if c.truncated {
+		return fmt.Sprintf("loaded: %d · open: %d · closed: %d", c.all, c.open, c.closed)
 	}
 	return fmt.Sprintf("open: %d · closed: %d · all: %d", c.open, c.closed, c.all)
 }
@@ -276,7 +288,7 @@ func statsCountsText(c issueCounts) string {
 //  2. SSE-degraded indicator when sseStatus != connected.
 //  3. A toast (e.g. "resynced").
 //  4. A truncation notice when the loaded issue set hit its limit.
-//  5. Tabs on the left, with the scroll or cursor indicator on the right.
+//  5. The scroll or cursor indicator on the right.
 //
 // dataBudget is the actual data-row budget the table renders into;
 // the scroll indicator only fires when the visible list exceeds it.
@@ -294,9 +306,9 @@ func renderListInfoLine(width int, chrome viewChrome, lm listModel, dataBudget i
 	case chrome.sseStatus != sseConnected:
 		body = sseDegradedFlash(chrome.sseStatus)
 	case chrome.toast != nil:
-		body = chrome.toast.text
+		body = sanitizeProseLine(chrome.toast.text)
 	case lm.truncated:
-		body = fmt.Sprintf("showing first %d issues; refine filters", queueWorkingSetLimit)
+		body = fmt.Sprintf("showing first %d issues; refine filters or raise [tui] limit", lm.workingSetLimit())
 	default:
 		visible := lm.visibleRows()
 		position := ""
@@ -306,7 +318,7 @@ func renderListInfoLine(width int, chrome viewChrome, lm listModel, dataBudget i
 		} else if n > 0 {
 			position = footerPositionIndicator(lm.cursor, n)
 		}
-		body = padLeftRightInside(cronTabs(cronKata), position, titleBarInnerWidth(width))
+		body = rightAlignInside(position, titleBarInnerWidth(width))
 	}
 	return statsLineStyle.Render(padToWidth(body, titleBarInnerWidth(width)))
 }
@@ -355,13 +367,13 @@ func footerPositionIndicator(cursor, totalRows int) string {
 
 // padLeftRightInside places left text on the left and right text on
 // the right of an `innerWidth`-cell-wide line, padding with spaces
-// in between. Wide-character aware via runewidth.StringWidth so the
+// in between. Wide-character aware via ansi.StringWidth so the
 // `カタ` glyphs in the title bar align correctly. When the right
 // text would overflow, it's truncated to fit (the left side wins
 // because it carries the brand/identity).
 func padLeftRightInside(left, right string, innerWidth int) string {
-	lw := runewidth.StringWidth(stripANSI(left))
-	rw := runewidth.StringWidth(stripANSI(right))
+	lw := ansi.StringWidth(left)
+	rw := ansi.StringWidth(right)
 	if lw >= innerWidth {
 		// ANSI-aware cut: renderStatsLine and several callers pass
 		// styled chips here; runewidth.Truncate would slice inside an
@@ -375,18 +387,17 @@ func padLeftRightInside(left, right string, innerWidth int) string {
 			return left + " "
 		}
 		right = ansi.Truncate(right, availableForRight, "…")
-		rw = runewidth.StringWidth(stripANSI(right))
+		rw = ansi.StringWidth(right)
 	}
 	gap := max(innerWidth-lw-rw, 1)
 	return left + strings.Repeat(" ", gap) + right
 }
 
 // rightAlignInside returns s right-aligned within innerWidth cells.
-// Used by the scroll indicator. ANSI-aware: stripANSI for measurement,
-// ansi.Truncate for the cut so escape sequences are never sliced
-// mid-byte when the indicator carries styling.
+// Used by the scroll indicator. It measures and cuts with the ansi
+// package, so escape sequences are never sliced mid-byte.
 func rightAlignInside(s string, innerWidth int) string {
-	w := runewidth.StringWidth(stripANSI(s))
+	w := ansi.StringWidth(s)
 	if w >= innerWidth {
 		return ansi.Truncate(s, innerWidth, "…")
 	}
@@ -395,14 +406,13 @@ func rightAlignInside(s string, innerWidth int) string {
 
 // padToWidth right-pads s with spaces so the rendered cell fills
 // `width` cells. Used for chrome lines that need a uniform width.
-// ANSI-aware on the truncate path: stripANSI for measurement, then
-// ansi.Truncate for the cut so escape sequences are never sliced
-// mid-byte. The previous implementation used runewidth.Truncate
+// The ansi package measures and cuts, so escape sequences are never
+// sliced mid-byte. The previous implementation used runewidth.Truncate
 // which sliced inside SGR sequences when the input carried ANSI —
 // the terminal then rendered the dangling escape fragment as a
 // stray suffix and chopped most of the title bar off the screen.
 func padToWidth(s string, width int) string {
-	w := runewidth.StringWidth(stripANSI(s))
+	w := ansi.StringWidth(s)
 	if w == width {
 		return s
 	}
@@ -422,10 +432,12 @@ func stripANSI(s string) string { return textsafe.StripANSI(s) }
 // lm.issues slice. Used by the title bar.
 type issueCounts struct {
 	open, closed, deleted, all int
+	truncated                  bool
+	loading, failed            bool
 }
 
 func (lm listModel) issueCounts() issueCounts {
-	c := issueCounts{all: len(lm.issues)}
+	c := issueCounts{all: len(lm.issues), truncated: lm.truncated, loading: lm.loading, failed: lm.err != nil}
 	for _, iss := range lm.issues {
 		if iss.DeletedAt != nil {
 			c.deleted++
@@ -712,7 +724,10 @@ func renderToast(t *toast) string {
 	if t == nil {
 		return ""
 	}
-	return toastStyle.Render(t.text)
+	if t.level == toastError {
+		return errorStyle.Render(sanitizeProseLine(t.text))
+	}
+	return toastStyle.Render(sanitizeProseLine(t.text))
 }
 
 // renderChips returns one chip per active filter slot. Inactive
@@ -724,7 +739,7 @@ func renderToast(t *toast) string {
 // "search" chip prefix changed from `q:` to `search:` in M3.5: the
 // `q` letter collided with the global Quit binding and read as if
 // the chip itself was bound to q.
-func renderChips(f ListFilter) string {
+func renderChips(f tuiclient.ListFilter) string {
 	chips := []string{}
 	if f.Status != "" {
 		chips = append(chips, chipActive.Render("status:"+f.Status))
@@ -916,12 +931,12 @@ func buildRows(queueRows []queueRow, cursor, titleW int, narrow bool, chrome vie
 //
 // In single-project scope the prefix is omitted — every row belongs to
 // the same project so repeating the name on every line is noise.
-func titleForRow(iss Issue, chrome viewChrome, titleW int) string {
-	clean := sanitizeForDisplay(iss.Title)
+func titleForRow(iss tuiclient.Issue, chrome viewChrome, titleW int) string {
+	clean := sanitizeProse(iss.Title)
 	if chrome.scope.allProjects {
 		clean = projectPrefix(iss.ProjectID, chrome.projectsByID) + clean
 	}
-	if iss.marksRowForAttention() {
+	if iss.MarksRowForAttention() {
 		clean = "! " + clean
 	}
 	dates := rowDatesText(iss)
@@ -940,7 +955,7 @@ const rowDatesMinTitle = 15
 // rowDatesText renders an issue's resolved dates as "s:MM-DD d:MM-DD",
 // dropping the year for dates in the current year. A missing date is
 // omitted, and an issue with neither renders "".
-func rowDatesText(iss Issue) string {
+func rowDatesText(iss tuiclient.Issue) string {
 	year := renderNow().Format("2006") + "-"
 	short := func(d string) string { return strings.TrimPrefix(d, year) }
 	var parts []string
@@ -1127,7 +1142,7 @@ func disclosureGlyph(hasChildren, expanded bool) string {
 	return "▸"
 }
 
-func childCountCell(counts *ChildCounts) string {
+func childCountCell(counts *tuiclient.ChildCounts) string {
 	if counts == nil || counts.Total == 0 {
 		return ""
 	}
@@ -1146,7 +1161,7 @@ func priorityCell(p *int64) string {
 
 // statusChip picks the right colored chip text for the issue.
 // Soft-deleted rows win over closed.
-func statusChip(iss Issue) string {
+func statusChip(iss tuiclient.Issue) string {
 	switch {
 	case iss.DeletedAt != nil:
 		return deletedStyle.Render("[deleted]")
@@ -1170,7 +1185,8 @@ func ownerText(owner *string) string {
 // is measured in visible cells (ANSI escape sequences and wide
 // East-Asian glyphs are handled correctly), and the cut itself is
 // ANSI-aware via ansi.Truncate so escape sequences are never sliced
-// in half. The previous implementation used runewidth.Truncate which
+// in half. The ansi package measures too: runewidth counts an emoji such
+// as a red heart as one cell, and the cut counts it as two. The previous implementation used runewidth.Truncate which
 // counted every byte of an escape sequence as a cell — passing a
 // styled string would over-count the width, then the cut would slice
 // mid-sequence, leaving the terminal to render `�` glyphs and
@@ -1180,7 +1196,7 @@ func truncate(s string, w int) string {
 	if w <= 0 {
 		return s
 	}
-	if runewidth.StringWidth(stripANSI(s)) <= w {
+	if ansi.StringWidth(s) <= w {
 		return s
 	}
 	return ansi.Truncate(s, w, "…")
